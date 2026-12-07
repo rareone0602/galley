@@ -10,7 +10,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from ..services import worktree
-from ..services.agent import Selection, SessionLimitReached
+from ..services.agent import Selection, SessionLimitReached, UnknownProvider
 from .deps import Deps
 
 
@@ -31,16 +31,21 @@ def register(app: FastAPI, d: Deps) -> None:
             raise HTTPException(400, "a session needs a prompt")
         try:
             row = d.agents.create(
-                prompt, body.get("slug"), Selection.from_request(body.get("selection"))
+                prompt,
+                body.get("slug"),
+                Selection.from_request(body.get("selection")),
+                provider=body.get("provider") or None,
             )
         except SessionLimitReached as exc:
             raise HTTPException(429, str(exc)) from exc
+        except UnknownProvider as exc:
+            raise HTTPException(400, str(exc)) from exc
         d.note(
             "session.create",
             # How a session begins is the question: from a passage you
             # highlighted, or from the box with the whole paper in mind.
             {"from": "selection" if body.get("selection") else "prompt",
-             "prompt": prompt},
+             "prompt": prompt, "provider": row.get("provider")},
         )
         if body.get("start", True):
             try:
@@ -49,7 +54,9 @@ def register(app: FastAPI, d: Deps) -> None:
                 # The worktree exists but nothing is using it. Leaving it behind
                 # would silently claim the slug, so the next session with the
                 # same prompt would be "-2" for no reason a human can see.
-                worktree.remove(d.cfg.paths.paper_repo, row["slug"], keep_branch=False)
+                worktree.remove(
+                    d.cfg.paths.paper_repo, row["slug"], keep_branch=False, branch=row["branch"]
+                )
                 d.db.update_session(row["id"], status="error", error=str(exc))
                 raise HTTPException(500, f"could not start the agent: {exc}") from exc
         return row
@@ -72,12 +79,13 @@ def register(app: FastAPI, d: Deps) -> None:
         if not text:
             raise HTTPException(400, "an empty message goes nowhere")
         d.require_session(session_id)
-        d.note("session.message", {"text": text})
         try:
-            d.agents.start(session_id, text)
+            # A working agent is told mid-turn, not refused: see `send`.
+            how = await d.agents.send(session_id, text)
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
-        return {"ok": True}
+        d.note("session.message", {"text": text, "how": how})
+        return {"ok": True, "how": how}
 
     @app.post("/api/sessions/{session_id}/compact")
     async def compact_session(session_id: str) -> dict:
@@ -101,7 +109,9 @@ def register(app: FastAPI, d: Deps) -> None:
     async def remove_session(session_id: str, keep_branch: bool = True) -> dict:
         row = d.require_session(session_id)
         await d.agents.stop(session_id)
-        worktree.remove(d.cfg.paths.paper_repo, row["slug"], keep_branch=keep_branch)
+        worktree.remove(
+            d.cfg.paths.paper_repo, row["slug"], keep_branch=keep_branch, branch=row["branch"]
+        )
         d.db.update_session(session_id, status="removed", ended_at=time.time())
         d.note("session.remove", {"kept_branch": keep_branch})
         return {"ok": True, "branch_kept": keep_branch}
@@ -111,13 +121,18 @@ def register(app: FastAPI, d: Deps) -> None:
         d.require_session(session_id)
 
         async def stream():
-            # Replay from the durable log first, so a reconnect rebuilds the
-            # whole conversation rather than resuming mid-sentence.
+            # Subscribe first, then replay from the durable log, so a reconnect
+            # rebuilds the whole conversation rather than resuming
+            # mid-sentence. In the other order an event written between the
+            # replay and the subscription was in neither, and the tab missed
+            # it until the next reload — a `turn_end` lost that way left the
+            # chat saying "working" over a finished turn. The cursor below
+            # drops whatever arrives twice.
             last = after
-            for event in d.db.session_events(session_id, after=last):
-                last = event["id"]
-                yield _sse(event)
             async with d.bus.subscribe(f"session:{session_id}") as queue:
+                for event in d.db.session_events(session_id, after=last):
+                    last = event["id"]
+                    yield _sse(event)
                 while True:
                     if await request.is_disconnected():
                         return

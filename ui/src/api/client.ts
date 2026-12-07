@@ -1,3 +1,11 @@
+/** A refusal from the server, with its status, so a caller can tell "this
+ *  changed under you" (409) from "this went wrong". */
+export class HttpError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+  }
+}
+
 /** The one place a request is made and an error is unwrapped. */
 export async function json<T>(input: string, init?: RequestInit): Promise<T> {
   const res = await fetch(input, {
@@ -11,7 +19,7 @@ export async function json<T>(input: string, init?: RequestInit): Promise<T> {
     } catch {
       /* the body was not JSON; the status line will do */
     }
-    throw new Error(detail)
+    throw new HttpError(detail, res.status)
   }
   return res.json() as Promise<T>
 }

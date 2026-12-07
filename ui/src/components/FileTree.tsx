@@ -55,10 +55,22 @@ export default function FileTree({
 
   const refresh = useCallback(() => setNonce((n) => n + 1), [])
 
+  // Files can be moved or deleted outside Galley while the page stays open.
   useEffect(() => {
+    const timer = window.setInterval(refresh, 5000)
+    window.addEventListener('focus', refresh)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refresh)
+    }
+  }, [refresh])
+
+  useEffect(() => {
+    let stale = false
     api
       .tree()
       .then((body) => {
+        if (stale) return
         setTree(body.tree)
         setError(null)
         // The folds belong to the project the server is serving, so they are
@@ -66,9 +78,11 @@ export default function FileTree({
         setFolds((was) => (was.project === body.root ? was : loadFolds(body.root)))
       })
       .catch((e) => {
+        if (stale) return
         record('error.shown', { where: 'rail', reason: 'tree' })
         setError(String(e))
       })
+    return () => { stale = true }
   }, [reloadKey, nonce])
 
   useEffect(() => saveFolds(folds), [folds])
@@ -167,19 +181,29 @@ export default function FileTree({
     if (clashing.length) setQuestion({ kind: 'replace', parent, files: clashing })
   }
 
+  /** The unsaved file at this path or anywhere under it. A folder holds the
+   *  files it is moving or deleting, and an unsaved buffer inside one used to
+   *  be stranded at a path that no longer existed — Save then recreated it
+   *  there, beside the moved copy. */
+  function unsavedIn(path: string): string | undefined {
+    return [...dirty].find((p) => p === path || p.startsWith(path + '/'))
+  }
+
   function askRename(row: Row) {
-    if (dirty.has(row.node.path)) {
+    const unsaved = unsavedIn(row.node.path)
+    if (unsaved) {
       record('error.shown', { where: 'rail', reason: 'unsaved' })
-      setError(`${row.node.path} has unsaved changes — save it before moving it.`)
+      setError(`${unsaved} has unsaved changes — save it before moving it.`)
       return
     }
     setQuestion({ kind: 'rename', path: row.node.path })
   }
 
   function askDelete(row: Row) {
-    if (dirty.has(row.node.path)) {
+    const unsaved = unsavedIn(row.node.path)
+    if (unsaved) {
       record('error.shown', { where: 'rail', reason: 'unsaved' })
-      setError(`${row.node.path} has unsaved changes — save it before deleting it.`)
+      setError(`${unsaved} has unsaved changes — save it before deleting it.`)
       return
     }
     setQuestion({
@@ -241,12 +265,12 @@ export default function FileTree({
   function menuFor(row: Row | null): MenuItem[] {
     const parent = targetFolder(row)
     const items: MenuItem[] = [
-      { label: 'New file', run: () => setQuestion({ kind: 'file', parent }) },
-      { label: 'New folder', run: () => setQuestion({ kind: 'folder', parent }) },
+      { label: 'new file', run: () => setQuestion({ kind: 'file', parent }) },
+      { label: 'new folder', run: () => setQuestion({ kind: 'folder', parent }) },
     ]
     if (row) {
-      items.push({ label: 'Rename', hint: 'F2', run: () => askRename(row) })
-      items.push({ label: 'Delete', hint: 'Del', danger: true, run: () => askDelete(row) })
+      items.push({ label: 'rename', hint: 'F2', run: () => askRename(row) })
+      items.push({ label: 'delete', hint: 'Del', danger: true, run: () => askDelete(row) })
     }
     return items
   }
@@ -360,7 +384,7 @@ export default function FileTree({
           disabled={busy}
           onClick={() => setQuestion({ kind: 'file', parent: targetFolder() })}
         >
-          {'\u{1f4c4}'}
+          new file
         </button>
         <button
           className="tool"
@@ -369,7 +393,7 @@ export default function FileTree({
           disabled={busy}
           onClick={() => setQuestion({ kind: 'folder', parent: targetFolder() })}
         >
-          {'\u{1f4c1}'}
+          folder
         </button>
         <button
           className="tool"
@@ -378,7 +402,7 @@ export default function FileTree({
           disabled={busy}
           onClick={() => picker.current?.click()}
         >
-          ↑
+          upload
         </button>
         <input
           ref={picker}
@@ -396,7 +420,8 @@ export default function FileTree({
       <div className="filetree-search">
         <input
           value={filter}
-          placeholder="Filter files"
+          placeholder="filter files"
+          aria-label="filter files"
           spellCheck={false}
           onChange={(e) => setFilter(e.target.value)}
           onKeyDown={(e) => e.key === 'Escape' && setFilter('')}

@@ -37,12 +37,11 @@ loads only once it does.
 
 ## One constraint worth knowing
 
-**The agent has no shell.** Galley denies Bash on purpose — `echo x > ../file`
-is a write by another name, and a shell would undo the guard that keeps the
-agent inside its own worktree. So a skill here cannot tell it to run a script.
-Everything in these files has to be doable with Read, Grep and Glob, which is
-more than it sounds: those tools search the whole codebase mounted beside the
-paper, at local speed.
+**The shell depends on the config.** With `[agent] shell` at its default the
+agent can run commands, confined by a sandbox to its checkout and the writable
+directories, so a skill may tell it to run a script. With `shell = "off"` it has
+Read, Grep, Glob and Edit only, so a skill that runs something should say what
+to do without one. These skills are loaded by Claude; Codex does not read them.
 
 The other constraint is the one that costs money: **everything the agent reads
 stays in its context for the rest of the turn**, and a follow-up turn pays for

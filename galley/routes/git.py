@@ -12,16 +12,19 @@ def register(app: FastAPI, d: Deps) -> None:
     @app.get("/api/git/status")
     def git_status() -> dict:
         repo = d.cfg.paths.paper_repo
+        # A repository with no commits yet has a branch name and nothing else;
+        # its first commit is made from this panel like any other.
+        born = git.has_commits(repo)
         return {
             "branch": git.current_branch(repo),
-            "head": git.head_sha(repo)[:10],
+            "head": git.head_sha(repo)[:10] if born else None,
             "clean": git.is_clean(repo),
             "files": [
                 {"path": s.path, "index": s.index, "worktree": s.worktree}
                 for s in git.status(repo)
             ],
             "worktrees": worktree.listing(repo),
-            "log": git.log(repo, 10),
+            "log": git.log(repo, 10) if born else [],
             "publish": publish.status(d.cfg),
         }
 

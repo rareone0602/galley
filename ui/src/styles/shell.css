@@ -18,7 +18,9 @@
   font-size: var(--fs);
   color: var(--white);
   letter-spacing: 0.01em;
+  text-decoration: none;
 }
+a.brand:hover { text-decoration: underline; }
 .toolbar .project { color: var(--white); font-weight: 600; }
 .toolbar .meta { color: var(--neutral-40); }
 .toolbar .spacer { flex: 1; }

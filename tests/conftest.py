@@ -11,6 +11,17 @@ import pytest
 for _var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
     os.environ.pop(_var, None)
 
+@pytest.fixture(autouse=True)
+def _sandbox_is_installed(monkeypatch):
+    """Treat Claude Code's sandbox as installed.
+
+    Whether bubblewrap and socat exist depends on the machine, and the tests
+    that run a turn replace the CLI anyway. The refusal itself is tested in
+    `test_agent.py`, which undoes this.
+    """
+    monkeypatch.setattr("galley.services.agent.sandbox_problem", lambda: None)
+
+
 PAPER = """\\documentclass{article}
 \\begin{document}
 We evaluate on three benchmarks (\\S4.1).
@@ -119,3 +130,15 @@ def client(config):
 @pytest.fixture
 def git_helper():
     return _git
+
+
+async def opening(prompt) -> str:
+    """The first thing a turn says to the SDK.
+
+    A Claude turn hands the SDK a stream of prompts rather than one string, so
+    that a message sent mid-turn can join it. A fake reads the first one.
+    """
+    if isinstance(prompt, str):
+        return prompt
+    first = await anext(aiter(prompt))
+    return first["message"]["content"]

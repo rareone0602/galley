@@ -1,0 +1,161 @@
+/* A working notebook: the house paper surrounds the source and printed page.
+   Rules are decorative; code, figures, and PDFs keep their own surfaces. */
+.ide { isolation: isolate; }
+.toolbar {
+  height: 64px;
+  padding: 0 24px;
+  gap: 20px;
+  border-bottom: 1px solid var(--margin);
+  background: var(--paper);
+  color: var(--ink);
+}
+.toolbar .brand {
+  color: var(--ink);
+  font-size: 28px;
+  font-weight: 300;
+  letter-spacing: -.04em;
+  transform: rotate(-1deg);
+  filter: url(#graphite);
+}
+.toolbar .project { color: var(--ink); font-weight: 300; font-size: var(--fs); }
+.toolbar .meta { color: var(--ink-2); }
+.toolbar button, .toolbar button:hover:not(:disabled) { background: transparent; border-color: transparent; }
+/* The shared kit also has .meta and .note for document furniture. */
+.ide .meta { margin: 0; padding: 0; position: static; top: auto; clip-path: none; }
+.ide .note { position: static; top: auto; line-height: inherit; }
+.rail, .rail-section { background: var(--paper); }
+.rail-head {
+  height: 40px;
+  padding: 7px 16px;
+  border: 0;
+  font-size: var(--fs);
+  font-weight: 300;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--ink-2);
+}
+.filetree-tools { gap: 6px; padding: 0 12px; flex-wrap: wrap; }
+.filetree-tools .tool { padding: 2px 3px; font-size: var(--fs-sm); }
+.filetree-tools .tool:hover:not(:disabled) { background: transparent; border-color: transparent; }
+.filetree-search { padding: 8px 16px 12px; }
+.filetree-search input { font-size: var(--fs-sm); padding: 4px 2px 8px; background: var(--mark-line) left bottom / 100% 5px no-repeat; }
+.filetree .scroll {
+  background: repeating-linear-gradient(transparent 0 31px, color-mix(in srgb, var(--rule) 60%, transparent) 31px 32px);
+}
+.fnode { min-height: 32px; padding-block: 4px; border-left-width: 2px; font-size: var(--fs-sm); }
+.fnode.on, .session.on { background: var(--bg-secondary); border-left-color: var(--ink-2); font-weight: 600; }
+.fnode .twist { display: inline-flex; width: 14px; align-items: center; }
+.tree-caret { width: 11px; height: 10px; background: var(--mark-caret) center / contain no-repeat; }
+.twist.shut .tree-caret { rotate: -90deg; }
+.fnode.cursor, .fnode.droptarget { box-shadow: none; outline: 1px dashed var(--ink-2); outline-offset: -2px; }
+.new-session { padding: 0 16px 12px; border-bottom: 0; }
+.new-session .agent-pick { gap: 12px; }
+.new-session .agent-pick button { flex: none; padding-inline: 12px; }
+.new-session .agent-pick button.on { background: var(--mark-ring) center / 100% 100% no-repeat; font-weight: 300; }
+.new-session textarea { min-height: 76px; }
+.new-session > button.primary { margin-top: 12px; }
+.session { padding: 8px 16px; border-left-width: 2px; }
+.session .title { font-size: var(--fs-sm); }
+.session .meta { font-size: 12px; flex-wrap: wrap; gap: 6px; }
+.session .meta .ago { font-size: 12px; }
+.session .title .glyph { color: var(--ink-2); }
+.chip, .badge.amber, .session .meta .chip {
+  background: transparent;
+  border-radius: 0;
+  padding: 0;
+  font-family: var(--font);
+  font-size: 12px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.chip + .chip::before { content: '· '; }
+.dot { background: transparent; border: 1px solid var(--ink-3); }
+.dot.running { background: var(--mark-drawing) center / contain no-repeat; border: 0; border-radius: 0; width: 22px; height: 9px; animation: none; }
+.dot.error { border-color: var(--red); background: var(--red); }
+.tabs { height: 44px; gap: 8px; padding-inline: 14px; }
+.tabs button { height: 34px; padding-inline: 14px; border: 0; font-size: var(--fs-sm); font-weight: 300; }
+.tabs button:hover:not(:disabled) { background: transparent; }
+.tabs button.on { background: var(--mark-ring) center / 100% 100% no-repeat; font-weight: 300; }
+.tabs button .count, .filepicker button .count { background: transparent; color: inherit; border-radius: 0; padding: 0; font-size: 12px; font-weight: 600; }
+.seg { gap: 4px; border: 0; overflow: visible; }
+.seg button { background: transparent; padding: 4px 10px; }
+.seg button + button { border: 0; }
+.seg button.on { background: var(--mark-ring) center / 100% 100% no-repeat; font-weight: 300; }
+.editor-bar, .pdf-bar, .merge-bar { min-height: 40px; height: auto; padding: 5px 12px; background: var(--paper); flex-wrap: wrap; gap: 6px; }
+.editor-bar { min-height: 44px; }
+.editor-bar .path { flex: 1; min-width: 80px; }
+.editor-bar .hint { display: none; }
+.pdf-pane { background: var(--bg-secondary); }
+.pdf-body { padding: 12px; }
+.pdf-page, iframe.pdf, .binary-view img { background: #fff; border-radius: 0; box-shadow: none; }
+.pdf-page-number { color: #6d6a63; background: #fff; border-radius: 0; }
+.preview-body, .log {
+  background: repeating-linear-gradient(transparent 0 31px, color-mix(in srgb, var(--rule) 45%, transparent) 31px 32px);
+  background-attachment: local;
+}
+.preview-body { padding: 24px 28px 48px; }
+.md { max-width: 42em; font-size: var(--fs); line-height: 32px; }
+/* Notebook title geometry belongs to a page, not to a document preview. */
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
+  height: auto;
+  width: auto;
+  position: static;
+  top: auto;
+  transform: none;
+  filter: none;
+  white-space: normal;
+  font-family: var(--font);
+  font-weight: 300;
+  line-height: 32px;
+}
+.md h1 { font-size: 30px; }
+.md h2 { font-size: 24px; border: 0; }
+.md h3 { font-size: 20px; }
+.md p, .md ul, .md ol, .md pre.md-code { margin-bottom: 16px; }
+.md em, .md i, .ev.thinking, .ev.compact, .drow .fold, .drow.change .nothing { font-style: normal; }
+.md pre.md-code { background: transparent; border: 0; padding-left: 16px; }
+.md code { background: transparent; padding: 0 2px; }
+.md blockquote { border: 0; background: var(--mark-side) left top / 4px 100% no-repeat; }
+.md a, .md button.md-link { color: var(--ink); }
+.md th, .md td, .table-view th, .table-view td { border: 0; }
+.md th, .table-view th { border-bottom: 1px solid var(--ink-2); background: var(--paper); }
+.table-view tbody tr:nth-child(even) { background: transparent; }
+.card { border: 0; border-radius: 0; padding: 12px 0; }
+.card + .card { border-top: 1px solid var(--border-divider); }
+.card h3, th, .ev .who, .col-head, .drow.change .cell .tag { text-transform: none; letter-spacing: 0; font-weight: 300; font-size: var(--fs-sm); }
+.notice { background: transparent; border: 0; border-left: 2px solid var(--ink-3); padding: 6px 12px; }
+.notice.warn, .notice.good, .notice.info { background: transparent; color: var(--ink-2); border-color: var(--ink-3); }
+.notice.bad { background: transparent; color: var(--red); border-color: var(--red); }
+.empty { position: static; top: auto; min-height: 0; font: 300 var(--fs)/32px var(--font); padding: 24px 16px; text-align: left; }
+.tree-menu, .ask-popover, .shortcuts, .save-plan, .catch-up { box-shadow: none; }
+.tree-menu, .ask-popover { border: 1px solid var(--ink-3); background: var(--paper); }
+.ask-bubble { background: var(--paper); color: var(--ink); border-color: var(--ink-2); box-shadow: none; }
+.ask-bubble:hover:not(:disabled) { background: var(--paper); }
+.tiny.stop, .ask-fix { color: var(--ink); border-color: transparent; }
+.tree-ask.danger, .tree-ask button.danger { color: var(--ink); border-color: var(--ink-2); background: transparent; }
+.tree-ask button.danger:hover:not(:disabled) { background: var(--bg-secondary); }
+.tree-ask button.danger:disabled { background: transparent; color: var(--ink-3); border-color: transparent; }
+.ev.text.assistant, .ev.tool, .ev.sub .who { border-color: var(--ink-3); color: var(--ink-2); }
+.ev.text .md { line-height: 1.8; }
+.merge-bar.second { gap: 4px; }
+.diff-head, .drow { grid-template-columns: minmax(0, 1fr) 34px minmax(0, 1fr); }
+.drow .gutter { border-inline: 0; gap: 4px; }
+button.take { width: 26px; min-height: 26px; height: auto; font-family: var(--font); font-size: 12px; }
+button.take.on, button.take.keep.on, button.take.pen.on { color: var(--ink); background: var(--mark-ring) center / 100% 100% no-repeat; border-color: transparent; font-weight: 600; }
+.drow.change .cell.old, .diff.inline .line.old { color: var(--diff-old); background: var(--diff-old-bg); }
+.drow.change .cell.new, .diff.inline .line.new { color: var(--diff-new); background: var(--diff-new-bg); }
+mark.del { color: var(--diff-old); background: color-mix(in srgb, var(--diff-old) 15%, transparent); border-radius: 0; }
+mark.ins { color: var(--diff-new); background: color-mix(in srgb, var(--diff-new) 15%, transparent); border-radius: 0; }
+.oname .lines .minus, .orow .note.gone { color: var(--diff-old); }
+.oname .lines .plus { color: var(--diff-new); }
+.drow.change:not(.editing) .cell:is(.old, .new, .rewritten):hover { box-shadow: none; outline: 1px dashed var(--ink-2); outline-offset: -1px; }
+@keyframes jump-flash { 0%, 45% { background-color: var(--jump-highlight); } 100% { background-color: transparent; } }
+@keyframes pdf-jump-flash { 0%, 45% { background-color: rgb(109 106 99 / 20%); } 100% { background-color: transparent; } }
+@media (max-width: 1000px) { .toolbar { padding-inline: 16px; gap: 12px; } .toolbar .meta.model { display: none; } .editor-bar .seg { margin-left: auto; } }
+@media (prefers-reduced-motion: reduce) { .dot.running { background-image: var(--mark-squiggle); } .cm-jump-flash, .pdf-mark, .caret { animation: none; } }
+@media (forced-colors: active) {
+  button.primary { border: 1px solid ButtonText; }
+  .tabs button.on, .seg button.on, .agent-pick button.on, button.take.on { outline: 1px solid Highlight; }
+  .tree-caret { background: none; border-right: 1px solid; border-bottom: 1px solid; rotate: 45deg; width: 7px; height: 7px; }
+}
+@media print { body { overflow: visible; } body::before, body::after { display: none; } }

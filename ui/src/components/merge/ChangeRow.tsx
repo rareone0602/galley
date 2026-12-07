@@ -164,14 +164,14 @@ export function ChangeRow({
       <button
         className={`take${state === 'taken' ? ' on' : ''}`}
         onClick={() => onAnswer({ kind: 'theirs' })}
-        title={`Take ${whose}'s wording (${chordFor('theirs')})`}
+        title={`Accept ${whose}'s wording (${chordFor('theirs')})`}
       >
         ✓
       </button>
       <button
         className={`take keep${state === 'kept' ? ' on' : ''}`}
         onClick={() => onAnswer({ kind: 'keep' })}
-        title={`Keep your wording (${chordFor('keep')})`}
+        title={`Reject it and keep yours (${chordFor('keep')})`}
       >
         ✗
       </button>
@@ -211,21 +211,21 @@ export function ChangeRow({
           onClick={() => onType(op.new)}
           title={`Replace the box with ${whose}'s sentence, then edit that`}
         >
-          Start from {whose}'s
+          start from {whose}'s
         </button>
         <button
           className="tiny"
           onClick={() => onType(op.old)}
           title="Replace the box with your original sentence"
         >
-          Start from yours
+          start from yours
         </button>
         <span className="grow" />
         <button className="tiny" onClick={onDiscard}>
-          Discard
+          discard
         </button>
         <button className="tiny primary" onClick={onDone}>
-          Done
+          done
         </button>
       </div>
     </div>

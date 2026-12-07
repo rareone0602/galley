@@ -19,6 +19,14 @@
 }
 .new-session { padding: 8px 10px; border-bottom: 1px solid var(--border-divider); flex: none; }
 .new-session button { width: 100%; margin-top: 6px; }
+.new-session .agent-pick { display: flex; gap: 4px; margin-bottom: 6px; }
+.new-session .agent-pick button { width: auto; flex: 1; margin-top: 0; }
+.new-session .agent-pick button.on {
+  background: var(--bg-accent-soft);
+  color: var(--green-60);
+  font-weight: 600;
+}
+.session .meta .chip.agent { background: var(--bg-tertiary); }
 .rail-section .scroll { overflow-y: auto; flex: 1; min-height: 0; }
 .rail-foot {
   padding: 8px 12px;

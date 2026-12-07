@@ -149,7 +149,7 @@ export default function PdfViewer({
   )
 
   if (error) return <div className="notice bad">{error}</div>
-  if (!doc) return <div className="empty small">Opening the PDF…</div>
+  if (!doc) return <div className="empty small">opening the PDF…</div>
 
   return (
     <>

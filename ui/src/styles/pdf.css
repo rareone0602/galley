@@ -78,7 +78,7 @@ iframe.pdf {
   color: inherit;
 }
 .pdf-problems.failed .pdf-problems-head { color: var(--content-danger); }
-.pdf-problems-head .caret { color: var(--content-disabled); }
+.pdf-problems-head .fold-caret { color: var(--content-disabled); }
 /* The action on a failure, wherever it appears — in the head above, or inside
    the notice for a failure nothing could be pinned to. */
 .ask-fix {

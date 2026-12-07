@@ -75,6 +75,9 @@ reviewed a point at a time.
 
 ### 2. The codebase is mounted read-only, and the agent has no shell
 
+*Superseded by §35: the agent now has a sandboxed shell. Kept for the reasoning
+it replaced.*
+
 **Design:** "scoped to that worktree with the code mirror mounted read-write",
 so Claude "reads and edits it with real Grep/Glob/Edit tools".
 
@@ -1237,6 +1240,40 @@ first now, and the directory gives way.
 else's branch. `worktree.create` seeds from the *main* working copy, which is
 wrong when forking from a foreign branch, so it is a real design question rather
 than a missing wire. `create()` already takes a `base`, so the seam is there.
+
+## 35. Claude and Codex, with a shell
+
+Galley was built to help with research, and research needs the experiments run,
+not only described. An agent that could only read and edit prose had to guess
+at what a number was, or ask someone to run the script for it. So the agent
+now has a shell, and the agent can be Claude or Codex.
+
+What did not change is the part that protects the paper: each session works in
+its own checkout on its own branch, the merge pane is the only way prose reaches
+the main tree, and publishing is the human's. `git push` is refused to Claude by
+name in `decide()`; Codex is told so.
+
+What replaced "no shell" as the boundary on writes is a sandbox, not the guard,
+because no guard can read a command and know what it writes. `[agent] shell`
+picks it: `sandboxed` (Claude Code's sandbox; Codex's `workspace-write`),
+`full` (your own permissions, for cluster jobs and GPUs the sandbox blocks), or
+`off` (the old behaviour; Codex cannot run). `[paths] writable` names the
+directories outside the checkout a command may write; everything else mounted
+stays read-only, enforced for Claude's sandbox by `Edit` deny rules and for
+Codex by leaving it out of `writable_roots`.
+
+Two findings from running both for real on this machine:
+
+- Claude Code's sandbox silently turned itself off: `socat` is not installed,
+  and the CLI said so once and ran every command unsandboxed. A sandboxed turn
+  now checks for `bwrap` and `socat` first and refuses with the fix.
+- Codex's sandbox held: `touch` outside its roots failed with "Read-only file
+  system". It leaves `/tmp` writable, which the agent is told.
+
+Codex runs as `codex exec --json`, one process per turn; a later turn resumes the
+thread by id. Its events map onto the kinds the chat log already renders — a
+command is a `Bash` call, a file change an `Edit` — so the log has one renderer.
+A Codex turn has no price: the ChatGPT plan has none per turn.
 
 ## What has been exercised, and what has not
 

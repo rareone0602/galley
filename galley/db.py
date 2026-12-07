@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterable
@@ -72,6 +73,10 @@ ADDED_COLUMNS = {
         # the last call — the two numbers that say whether to compact it.
         "context_tokens": "INTEGER",
         "cost_usd": "REAL",
+        # Which agent the session runs: "claude" or "codex". A session made
+        # before there was a choice is Claude's. `claude_session_id` keeps its
+        # name and holds whichever agent's conversation id this is.
+        "provider": "TEXT NOT NULL DEFAULT 'claude'",
     }
 }
 
@@ -81,6 +86,11 @@ class Database:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(path, check_same_thread=False)
+        # One connection, used from the event loop (the agent writing its log)
+        # and from FastAPI's worker threads (every sync route) at once. sqlite3
+        # serialises single calls but not a statement and its commit, so two
+        # writers could interleave and one commit the other's half-done work.
+        self._lock = threading.RLock()
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
@@ -100,15 +110,18 @@ class Database:
     # -- generic ----------------------------------------------------------
 
     def execute(self, sql: str, args: Iterable[Any] = ()) -> sqlite3.Cursor:
-        cur = self._conn.execute(sql, tuple(args))
-        self._conn.commit()
-        return cur
+        with self._lock:
+            cur = self._conn.execute(sql, tuple(args))
+            self._conn.commit()
+            return cur
 
     def query(self, sql: str, args: Iterable[Any] = ()) -> list[dict]:
-        return [dict(r) for r in self._conn.execute(sql, tuple(args)).fetchall()]
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, tuple(args)).fetchall()]
 
     def one(self, sql: str, args: Iterable[Any] = ()) -> dict | None:
-        row = self._conn.execute(sql, tuple(args)).fetchone()
+        with self._lock:
+            row = self._conn.execute(sql, tuple(args)).fetchone()
         return dict(row) if row else None
 
     # -- sessions ---------------------------------------------------------
@@ -169,10 +182,11 @@ class Database:
         """
         if not rows:
             return 0
-        self._conn.executemany(
-            "INSERT INTO usage (at, kind, detail_json) VALUES (?, ?, ?)", rows
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.executemany(
+                "INSERT INTO usage (at, kind, detail_json) VALUES (?, ?, ?)", rows
+            )
+            self._conn.commit()
         return len(rows)
 
     def usage_since(self, since: float) -> list[dict]:

@@ -39,8 +39,8 @@ export default function FileOverview({
       <div className="overview-head">
         <h2>{files.length} files changed</h2>
         <p className="muted small">
-          Open one to answer it sentence by sentence, or answer a whole file here. Nothing is
-          written until you Save.
+          Open one to decide it sentence by sentence, or decide a whole file here. Nothing is
+          written to your files until you apply.
         </p>
       </div>
 
@@ -98,14 +98,14 @@ export default function FileOverview({
                     <button
                       className="take"
                       onClick={() => onAnswerAll(file.path, 'theirs')}
-                      title={`Take ${theirs}'s wording for the whole file`}
+                      title={`Accept all of ${theirs}'s changes in this file`}
                     >
                       ✓
                     </button>
                     <button
                       className="take keep"
                       onClick={() => onAnswerAll(file.path, 'keep')}
-                      title="Keep your wording for the whole file"
+                      title="Reject all of its changes in this file"
                     >
                       ✗
                     </button>

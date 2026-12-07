@@ -88,15 +88,18 @@ def register(app: FastAPI, d: Deps) -> None:
         # while the review was open is overwritten and nothing is said. The
         # caller hands back the fingerprint it was given; a file that no longer
         # matches is refused, and the pane can offer you a reload.
+        with _refusals():
+            # The same refusal the rail's own writes make: `.git/config` is
+            # inside the project as far as containment goes.
+            files._refuse_plumbing(path)
+            target = files.resolve(d.cfg.paths.paper_repo, path)
         expected = body.get("if_match")
-        if isinstance(expected, str) and expected != files.digest(d.read_working(path)):
+        if isinstance(expected, str) and expected not in files.fingerprints(target):
             raise HTTPException(
                 409,
                 f"{path} changed on disk after this was read, so writing it now "
                 "would throw that change away. Reload and look again.",
             )
-        with _refusals():
-            target = files.resolve(d.cfg.paths.paper_repo, path)
         target.parent.mkdir(parents=True, exist_ok=True)
         # Bytes, not characters, and UTF-8 named rather than left to the
         # process locale. A paper is full of non-ASCII: `len(content)` on a
@@ -105,7 +108,9 @@ def register(app: FastAPI, d: Deps) -> None:
         written = content.encode("utf-8")
         target.write_bytes(written)
         d.db.append_event("file_written", {"path": path, "bytes": len(written)})
-        return {"ok": True, "path": path, "bytes": len(written)}
+        # The fingerprint of what is on disk now, so a writer that writes the
+        # same file twice in one sitting can guard its second write too.
+        return {"ok": True, "path": path, "bytes": len(written), "sha": files.digest(content)}
 
     # -- the four things Overleaf's rail can do ---------------------------
 

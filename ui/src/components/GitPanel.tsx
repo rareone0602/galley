@@ -13,7 +13,7 @@ import { api, type GitStatus, type SyncResult } from '../api'
  * Why Sync is unavailable is the backend's sentence, not one written twice
  * here: `publish.blocked` is exactly what pressing it would have refused with.
  */
-export default function GitPanel() {
+export default function GitPanel({ onOpenFile }: { onOpenFile?: (path: string) => void }) {
   const [status, setStatus] = useState<GitStatus | null>(null)
   const [picked, setPicked] = useState<Set<string>>(new Set())
   const [message, setMessage] = useState('')
@@ -23,7 +23,12 @@ export default function GitPanel() {
 
   async function reload() {
     try {
-      setStatus(await api.gitStatus())
+      const next = await api.gitStatus()
+      setStatus(next)
+      // A ticked file that has since been committed or reverted elsewhere
+      // would make the next commit fail on a path with nothing to stage.
+      const present = new Set(next.files.map((f) => f.path))
+      setPicked((prev) => new Set([...prev].filter((p) => present.has(p))))
       setError(null)
     } catch (e) {
       setError(String(e))
@@ -34,8 +39,22 @@ export default function GitPanel() {
     void reload()
   }, [])
 
-  if (error) return <div className="notice bad">{error}</div>
-  if (!status) return <div className="empty">Reading the repository…</div>
+  // A failed commit or sync is a notice above the panel, not a replacement for
+  // it: the panel is what you need in order to fix whatever went wrong.
+  const failure = error && <div className="notice bad">{error}</div>
+  if (!status) return failure || <div className="empty">reading the repository…</div>
+
+  async function act(fn: () => Promise<unknown>) {
+    setBusy(true)
+    try {
+      await fn()
+      await reload()
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const pub = status.publish
   const canSync = pub.blocked === null && !busy
@@ -44,10 +63,11 @@ export default function GitPanel() {
 
   return (
     <>
+      {failure}
       <div className="card">
-        <h3>Working tree — {status.branch} @ {status.head}</h3>
+        <h3>working tree — {status.branch} @ {status.head ?? 'no commits yet'}</h3>
         {status.files.length === 0 ? (
-          <div className="muted small">Clean.</div>
+          <div className="muted small">clean.</div>
         ) : (
           <>
             <table>
@@ -85,19 +105,13 @@ export default function GitPanel() {
               />
               <button
                 disabled={!message.trim() || picked.size === 0 || busy}
-                onClick={async () => {
-                  setBusy(true)
-                  try {
+                onClick={() =>
+                  act(async () => {
                     await api.commit(message, [...picked])
                     setMessage('')
                     setPicked(new Set())
-                    await reload()
-                  } catch (e) {
-                    setError(String(e))
-                  } finally {
-                    setBusy(false)
-                  }
-                }}
+                  })
+                }
               >
                 Commit {picked.size} file{picked.size === 1 ? '' : 's'}
               </button>
@@ -110,7 +124,7 @@ export default function GitPanel() {
       </div>
 
       <div className="card">
-        <h3>Publish — {target}</h3>
+        <h3>publish — {target}</h3>
         <div className="row small" style={{ marginBottom: 8 }}>
           <span className={pub.on_main ? 'muted' : ''} style={{ color: pub.on_main ? undefined : 'var(--del)' }}>
             on {pub.branch}
@@ -132,14 +146,26 @@ export default function GitPanel() {
         {pub.conflicts.length > 0 && (
           <div className="notice warn">
             <strong>The remote moved and these files conflict:</strong>{' '}
-            {pub.conflicts.join(', ')}. Resolve them in the merge pane — it is the same
-            sentence-level tool — then continue the rebase.
+            {pub.conflicts.map((path, i) => (
+              <span key={path}>
+                {i > 0 && ', '}
+                {onOpenFile ? (
+                  <a href="#" className="mono" onClick={(e) => { e.preventDefault(); onOpenFile(path) }}>
+                    {path}
+                  </a>
+                ) : (
+                  <span className="mono">{path}</span>
+                )}
+              </span>
+            ))}
+            . Open each one, keep the text you want, delete the conflict markers and save —
+            Continue stages every file that has none left.
             <div className="row" style={{ marginTop: 8 }}>
-              <button className="tiny" onClick={() => api.rebase('continue').then(setSync).then(reload)}>
-                Continue rebase
+              <button className="tiny" disabled={busy} onClick={() => act(async () => setSync(await api.rebase('continue')))}>
+                continue rebase
               </button>
-              <button className="tiny" onClick={() => api.rebase('abort').then(setSync).then(reload)}>
-                Abort rebase
+              <button className="tiny" disabled={busy} onClick={() => act(async () => setSync(await api.rebase('abort')))}>
+                abort rebase
               </button>
             </div>
           </div>
@@ -155,17 +181,9 @@ export default function GitPanel() {
           <button
             className="primary"
             disabled={!canSync}
-            onClick={async () => {
-              setBusy(true)
-              try {
-                setSync(await api.sync(true))
-                await reload()
-              } finally {
-                setBusy(false)
-              }
-            }}
+            onClick={() => act(async () => setSync(await api.sync(true)))}
           >
-            Sync
+            sync
           </button>
           <span className="muted small">
             {pub.blocked
@@ -176,7 +194,7 @@ export default function GitPanel() {
       </div>
 
       <div className="card">
-        <h3>Recent commits</h3>
+        <h3>recent commits</h3>
         <table>
           <tbody>
             {status.log.map((c) => (

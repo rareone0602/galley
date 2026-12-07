@@ -11,6 +11,32 @@
 # and a different [paths] state_dir, or the two will fight over the database.
 
 [agent]
+# Which agent a new session runs unless you pick the other: "claude" (the Claude
+# Agent SDK, on your Claude subscription) or "codex" (the Codex CLI, on your
+# ChatGPT subscription — run `codex login` first).
+provider       = "claude"
+
+# How much of a shell the agent gets.
+#
+#   "auto"       (the default) Claude runs commands with your permissions,
+#                each judged first by Claude Code's auto-mode classifier.
+#                Codex has no classifier, so it stays sandboxed as below.
+#   "sandboxed"  commands may write only in the session's checkout, the
+#                [paths] writable directories and the temporary directory.
+#                Claude needs bubblewrap and socat on Linux for this; without
+#                them a turn is refused rather than run unsandboxed.
+#   "full"       commands run with your own permissions — for cluster jobs or
+#                GPUs a sandbox blocks.
+#   "off"        no shell; Claude edits with its file tools, Codex cannot run.
+#
+# Whatever the mode, `git push` is the human's.
+shell          = "auto"
+
+# Codex's model and reasoning effort. Unset means the Codex CLI's own default
+# model and the `effort` below ("max" becomes Codex's "xhigh").
+# codex_model  = "gpt-6.1-sol"
+# codex_effort = "high"
+
 # Which Claude your sessions talk to.
 #
 # An alias — "opus", "sonnet", "haiku" — keeps meaning the current model of
@@ -99,6 +125,12 @@ state_dir   = ".galley"
 # filesystem, usually behind a symlink, and a symlink resolves outside anything
 # the codebase granted. Name the trees worth reading, not the whole filesystem.
 # artefacts   = ["/scratch/datasets/my-project/runs"]
+
+# Optional. Directories outside the checkout the agent may write: a scratch area
+# for runs, a results directory, or the codebase itself when the research needs
+# the agent to change it. A directory listed here is readable too. Nothing
+# outside the checkout is writable unless it is named here.
+# writable    = ["/scratch/my-project/agent-runs"]
 
 # Optional. Habits you want the agent to have, written down once. Defaults to
 # Galley's own `galley-skills/`, which ships three and is meant to be edited —

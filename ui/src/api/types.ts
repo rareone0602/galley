@@ -51,6 +51,8 @@ export type Branch = {
   label: string
   base: string
   session_id: string | null
+  /** Galley made it for a chat, still here or not. Only these can be deleted here. */
+  made_here: boolean
   /** Files changed in its checkout that nobody has committed yet. */
   uncommitted: number
   updated_at: number
@@ -108,6 +110,12 @@ export type SourceView = {
   areas: PageArea[]
 }
 
+/** The agents a session can run. */
+export type Agent = 'claude' | 'codex'
+
+/** How each agent is named on screen. */
+export const AGENT_NAMES: Record<Agent, string> = { claude: 'Claude', codex: 'Codex' }
+
 export type Session = {
   id: string
   slug: string
@@ -126,6 +134,8 @@ export type Session = {
   /** The CLI's own id for the conversation. Null until the first turn has
    *  started, which is also when there is nothing yet to compact. */
   claude_session_id: string | null
+  /** Which agent the session runs. */
+  provider: Agent
   /** How big the conversation was on the agent's last call, in tokens — what
    *  a follow-up pays for again on every call. Null after a compaction until
    *  the next turn says. */
@@ -138,7 +148,7 @@ export type Session = {
 
 export type GitStatus = {
   branch: string
-  head: string
+  head: string | null
   clean: boolean
   files: { path: string; index: string; worktree: string }[]
   worktrees: { path: string; branch: string }[]
@@ -177,6 +187,14 @@ export type Config = {
   max_concurrent_sessions: number
   /** Which Claude answers — an alias like `opus`, or a pinned model id. */
   agent_model: string
+  /** Each agent, with the reason it cannot be used here, or null when it can. */
+  providers: Record<Agent, string | null>
+  /** The agent a new session uses unless you pick another. */
+  default_provider: Agent
+  /** The hub that started this Galley, or null when it was started alone. */
+  hub: string | null
+  /** How much of a shell the agents get: sandboxed, full or off. */
+  shell: 'auto' | 'sandboxed' | 'full' | 'off'
   latexdiff: boolean
   /** Whether Galley keeps a local record of how you use it. Never leaves this
    *  machine; `[usage] enabled` in the config is the switch. */

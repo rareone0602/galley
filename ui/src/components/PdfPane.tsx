@@ -8,12 +8,14 @@ type Mode = 'accepted' | 'branch' | 'review'
 /** The build on screen, as against the one you last asked for. They come apart
  *  while latexmk runs, and stay apart if it fails: the paper you were reading
  *  is better company than an empty pane. */
-type Shown = { mode: Mode; stamp: number }
+type Shown = { mode: Mode; stamp: number; branch: string | null }
 
-/** Which session's PDF a shown build is, if any. `accepted` is the paper
- *  itself, so it belongs to no session even when one is open. */
-const shownBranch = (shown: Shown, branch: string | null) =>
-  shown.mode === 'accepted' ? null : branch
+/** Which branch's PDF a shown build is, if any. `accepted` is the paper
+ *  itself, so it belongs to no branch even when one is open. Recorded when the
+ *  build lands rather than read from the current pick: after you pick another
+ *  branch the pane still shows the one that was built, and SyncTeX has to ask
+ *  about that one. */
+const shownBranch = (shown: Shown) => (shown.mode === 'accepted' ? null : shown.branch)
 
 /**
  * The right-hand pane: the paper as it will look in print, always on screen.
@@ -25,16 +27,23 @@ const shownBranch = (shown: Shown, branch: string | null) =>
  */
 export default function PdfPane({
   branch,
+  theirs,
   latexdiffAvailable,
   onCollapse,
   onJump,
   onFix,
+  agentName = 'Claude',
   sessionBusy,
   showInPdf,
   buildsPdf,
   savedAt,
+  onBuilt,
 }: {
+  /** The chat on screen, whose copy of the paper can be shown instead of
+   *  yours. Null when the middle shows anything else. */
   branch: string | null
+  /** Who wrote that copy, as it is named on screen. */
+  theirs: string
   latexdiffAvailable: boolean
   onCollapse: () => void
   onJump: (where: SourceLocation) => void
@@ -43,6 +52,8 @@ export default function PdfPane({
    *  forked from the working copy and would not contain the change that broke
    *  it, so it would go looking for an error that is not there. */
   onFix: (prompt: string, onBranch: boolean) => Promise<void>
+  /** Who a failed build is handed to, as it is named on screen. */
+  agentName?: string
   /** Whether the open session's agent is mid-turn. It cannot be told anything
    *  while it is, so the button says why rather than failing on the click. */
   sessionBusy: boolean
@@ -55,6 +66,8 @@ export default function PdfPane({
   /** When you last saved a file the paper is built from. Changing it is the
    *  gesture, the way `showInPdf`'s nonce is: two saves are two builds. */
   savedAt?: number
+  /** Your paper built: the PDF beside its source has just been rewritten. */
+  onBuilt?: () => void
 }) {
   const [work, setWork] = useState<Work | null>(null)
   const [mode, setMode] = useState<Mode>('accepted')
@@ -64,18 +77,37 @@ export default function PdfPane({
   const [note, setNote] = useState<string | null>(null)
   const [asking, setAsking] = useState(false)
   const poll = useRef<number | null>(null)
+  /** Which run is current. Two runs can overlap — two saves in quick
+   *  succession — and the older one's interval, installed after the newer one
+   *  had already cleared `poll`, used to tick forever and reload the PDF
+   *  every two seconds. Every run checks it is still the latest. */
+  const generation = useRef(0)
   /** A save that arrived while a build was running, still to be built. */
   const missed = useRef(false)
+  /* A build outlives the render that started it; tell whoever is listening now. */
+  const onBuiltNow = useRef(onBuilt)
+  onBuiltNow.current = onBuilt
 
   function stopPolling() {
     if (poll.current) window.clearInterval(poll.current)
     poll.current = null
   }
-  useEffect(() => stopPolling, [])
+  useEffect(
+    () => () => {
+      generation.current++
+      stopPolling()
+    },
+    [],
+  )
 
   async function run(which: Mode, auto = false) {
     setMode(which)
     stopPolling()
+    // Whatever was written before this run is in it. Only a write that lands
+    // while it runs is missed by it.
+    missed.current = false
+    const mine = ++generation.current
+    const built = which === 'accepted' ? null : branch
     // The build itself is recorded by the server, which knows its real
     // duration and its real outcome and does not stop knowing them when this
     // tab closes. What is recorded here is only what the server cannot see:
@@ -90,11 +122,15 @@ export default function PdfPane({
         : api.compileStatus(which === 'branch' && branch ? branch : undefined)
 
     const settle = (result: Work) => {
+      if (mine !== generation.current) return
       setWork(result)
       // Only a build that produced a PDF replaces the one on screen. A failed
       // recompile leaves the last good paper where it was, which is what the
       // errors beside it are about.
-      if (result.state === 'done' && result.ok) setShown({ mode: which, stamp: Date.now() })
+      if (result.state === 'done' && result.ok) {
+        setShown({ mode: which, stamp: Date.now(), branch: built })
+        if (which === 'accepted') onBuiltNow.current?.()
+      }
       /* A save that landed while this build was running is not in it: asking
        * to compile while latexmk runs joins the run already going, and that
        * run read the file before you saved. So the save is remembered and
@@ -108,23 +144,29 @@ export default function PdfPane({
 
     try {
       const first = await kick()
+      if (mine !== generation.current) return
       setWork(first)
       if (first.state !== 'running') return settle(first)
-      poll.current = window.setInterval(async () => {
+      const id = window.setInterval(async () => {
+        if (mine !== generation.current) return window.clearInterval(id)
         try {
           const next = await check()
+          if (mine !== generation.current) return window.clearInterval(id)
           setWork(next)
           if (next.state !== 'running') {
-            stopPolling()
+            window.clearInterval(id)
             settle(next)
           }
         } catch (e) {
-          stopPolling()
+          window.clearInterval(id)
+          if (mine !== generation.current) return
           record('error.shown', { where: 'pdf', reason: 'build' })
           setWork({ state: 'failed', elapsed_seconds: null, error: String(e) })
         }
       }, 2000)
+      poll.current = id
     } catch (e) {
+      if (mine !== generation.current) return
       record('error.shown', { where: 'pdf', reason: 'build' })
       setWork({ state: 'failed', elapsed_seconds: null, error: String(e) })
     }
@@ -154,7 +196,7 @@ export default function PdfPane({
       .synctexView(
         showInPdf.path,
         showInPdf.line,
-        shown.mode === 'accepted' ? undefined : (branch ?? undefined),
+        shownBranch(shown) ?? undefined,
         shown.mode === 'review',
       )
       .then((view) => {
@@ -201,6 +243,25 @@ export default function PdfPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [savedAt])
 
+  /* The paper is built as soon as it is on screen. "Compile to see the
+   * paper" was one more thing to know before the page showed anything. */
+  useEffect(() => {
+    if (buildsPdf) void run('accepted', true)
+    // Once, on the way in.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [buildsPdf])
+
+  /* Leaving a chat — for a file, another chat, anything — brings your paper
+   * back. Its copy stayed up otherwise, and you could type into your file
+   * while reading someone else's version of it without anything saying so. */
+  const lastBranch = useRef(branch)
+  useEffect(() => {
+    if (branch === lastBranch.current) return
+    lastBranch.current = branch
+    if (mode !== 'accepted') void run('accepted')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [branch])
+
   /* A failed build, with the words to ask about it. The server writes those
    * words and withholds them when there is nothing to ask — a build that
    * worked, or the marked-up review, whose line numbers are in generated
@@ -236,58 +297,59 @@ export default function PdfPane({
             : 'Start a session on the errors above, with the log'
       }
     >
-      {asking ? 'Asking…' : 'Ask Claude to fix'}
+      {asking ? 'asking…' : `ask ${agentName} to fix`}
     </button>
   )
 
   return (
     <section className="pane-column pdf-pane">
       <header className="pdf-bar">
-        <button className="tiny" onClick={onCollapse} title="Hide the PDF pane">
-          ‹
-        </button>
         <button
           className="primary tiny"
           onClick={() => run(mode)}
-          disabled={busy}
-          title={
-            mode === 'accepted'
-              ? 'Build the paper again. Saving a file does this for you.'
-              : 'Build this version of the paper again'
-          }
+          disabled={busy || !buildsPdf}
+          title="Build this version of the paper again. Writing a file does this for you."
         >
-          {busy ? 'Compiling…' : 'Recompile'}
+          {busy ? 'compiling…' : 'compile'}
         </button>
-        <div className="seg">
-          <button
-            className={mode === 'accepted' ? 'on' : ''}
-            onClick={() => run('accepted')}
-            disabled={busy}
-            title="The paper as it stands, with everything you have accepted"
-          >
-            Accepted
-          </button>
-          <button
-            className={mode === 'branch' ? 'on' : ''}
-            onClick={() => run('branch')}
-            disabled={busy || !branch}
-            title="The paper as this branch has it"
-          >
-            Proposed
-          </button>
-          <button
-            className={mode === 'review' ? 'on' : ''}
-            onClick={() => run('review')}
-            disabled={busy || !branch || !latexdiffAvailable}
-            title={
-              !latexdiffAvailable
-                ? 'latexdiff is not installed'
-                : 'Marked up: accepted state against this branch. Takes a few minutes.'
-            }
-          >
-            Marked up
-          </button>
-        </div>
+        {/* Which paper this is. Only with a chat open, when there is a
+            choice; otherwise it is yours, and saying so would be noise. */}
+        {branch && (
+          <div className="seg" role="radiogroup" aria-label="Which version of the paper">
+            <button
+              role="radio"
+              aria-checked={mode === 'accepted'}
+              className={mode === 'accepted' ? 'on' : ''}
+              onClick={() => run('accepted')}
+              disabled={busy}
+              title="Your files, as they are"
+            >
+              yours
+            </button>
+            <button
+              role="radio"
+              aria-checked={mode === 'branch'}
+              className={mode === 'branch' ? 'on' : ''}
+              onClick={() => run('branch')}
+              disabled={busy}
+              title={`${theirs}'s copy, with everything it changed`}
+            >
+              {theirs}'s
+            </button>
+            {latexdiffAvailable && (
+              <button
+                role="radio"
+                aria-checked={mode === 'review'}
+                className={mode === 'review' ? 'on' : ''}
+                onClick={() => run('review')}
+                disabled={busy}
+                title={`Yours, with ${theirs}'s changes marked in it. Takes a few minutes.`}
+              >
+                marked up
+              </button>
+            )}
+          </div>
+        )}
         <span className="spacer" />
         {busy && (
           <span className="muted small">
@@ -297,6 +359,9 @@ export default function PdfPane({
         {!busy && work?.state === 'done' && work.ok && (
           <span className="muted small">built in {work.elapsed_seconds}s</span>
         )}
+        <button className="tiny" onClick={onCollapse} title="Hide the PDF">
+          hide
+        </button>
       </header>
 
       <div className="pdf-body">
@@ -308,13 +373,13 @@ export default function PdfPane({
         )}
         {work?.state === 'failed' && (
           <div className="notice bad">
-            <strong>Could not build.</strong>
+            <strong>could not build.</strong>
             <pre style={{ marginTop: 6 }}>{work.error}</pre>
           </div>
         )}
         {work?.state === 'done' && !work.ok && errors === 0 && (
           <div className="notice bad">
-            <strong>Compile failed</strong>, and the log says nothing this reader
+            <strong>compile failed</strong>, and the log says nothing this reader
             could pin down. The end of it is in the terminal Galley is running in.
             {/* Nothing to click through to, which is precisely when handing the
                 log to someone who can read it is worth the most. */}
@@ -326,7 +391,7 @@ export default function PdfPane({
           <div className={`pdf-problems${errors ? ' failed' : ''}`}>
             <div className="pdf-problems-head">
               <button className="fold" onClick={() => setListing((open) => !open)}>
-                <span className="caret">{listing ? '▾' : '▸'}</span>
+                <span className="fold-caret">{listing ? '▾' : '▸'}</span>
                 <span>
                   {errors > 0 && <strong>{errors === 1 ? '1 error' : `${errors} errors`}</strong>}
                   {errors > 0 && warnings > 0 && ', '}
@@ -371,8 +436,8 @@ export default function PdfPane({
 
         {shown ? (
           <PdfViewer
-            src={api.pdfUrl(shownBranch(shown, branch), shown.mode === 'review', shown.stamp)}
-            branch={shownBranch(shown, branch)}
+            src={api.pdfUrl(shownBranch(shown), shown.mode === 'review', shown.stamp)}
+            branch={shownBranch(shown)}
             review={shown.mode === 'review'}
             // Recorded here rather than where the jump lands: the viewer calls
             // this only for a double-click that found its source, which is the
@@ -385,23 +450,25 @@ export default function PdfPane({
             mark={mark}
           />
         ) : busy ? (
-          <div className="empty small">Building the paper…</div>
+          <div className="empty small">building the paper…</div>
         ) : (
           <div className="empty">
             {buildsPdf ? (
               <>
-                Compile to see the paper.
+                {work?.state === 'done' && !work.ok
+                  ? 'No PDF: the build failed. What LaTeX said is above.'
+                  : 'The paper has not been built yet.'}
                 <div style={{ marginTop: 10 }}>
                   <button className="primary" onClick={() => run('accepted')}>
-                    Compile
+                    compile
                   </button>
                 </div>
               </>
             ) : (
               <>
-                This project builds no PDF.
+                this project builds no PDF.
                 <div className="small" style={{ marginTop: 8 }}>
-                  Nothing here matches <span className="mono">[paper] main_tex</span>.
+                  nothing here matches <span className="mono">[paper] main_tex</span>.
                   Point it at the file latexmk should build, or leave it — the
                   editor, the rail, Claude and the merge pane all work without one.
                 </div>

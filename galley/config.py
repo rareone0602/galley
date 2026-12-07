@@ -23,6 +23,29 @@ CONFIG_NAME = "galley.local.toml"
 # inherits it and bills per token instead of using the logged-in subscription.
 BILLING_ENV_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
+#: The Codex counterpart. `codex exec` honors `CODEX_API_KEY` ahead of the
+#: ChatGPT login, which would bill the API instead of the subscription. It is
+#: stripped from Codex's environment, and `forced_login_method` makes the CLI
+#: refuse to run on anything but the ChatGPT login.
+CODEX_BILLING_ENV_VARS = ("CODEX_API_KEY",)
+
+#: The agents Galley can run. "claude" goes through the Claude Agent SDK and
+#: "codex" through the Codex CLI. Both work in a session's own worktree.
+PROVIDERS = ("claude", "codex")
+
+#: How much of a shell the agent gets.
+#:
+#: - "auto": Claude runs commands with your permissions, each one first judged
+#:   by Claude Code's auto-mode classifier; Codex, which has no classifier,
+#:   stays in its `workspace-write` sandbox.
+#: - "sandboxed": a shell whose writes are confined to the worktree and the
+#:   `[paths] writable` directories, by Claude Code's sandbox or Codex's
+#:   `workspace-write` policy.
+#: - "full": a shell with your own permissions, for work the sandbox blocks,
+#:   such as submitting cluster jobs or using the GPU.
+#: - "off": no shell. Claude keeps only its file tools; Codex cannot run.
+SHELL_MODES = ("auto", "sandboxed", "full", "off")
+
 #: Variables that describe *another* Claude Code session — the one you started
 #: Galley from, if you started it from inside one. The agent here is its own
 #: session and must not inherit someone else's identity, its message channel,
@@ -68,17 +91,27 @@ class Paths:
     #: behind a symlink, which resolves outside anything the codebase grants.
     #: A paper whose numbers are typed in by hand has none of these.
     artefacts: tuple[Path, ...] = ()
+    #: Directories outside the worktree the agent may write to: a scratch
+    #: area for runs, a results directory, the codebase itself when the
+    #: research needs the agent to change it. Empty by default, so nothing
+    #: outside the worktree is writable unless it is named here.
+    writable: tuple[Path, ...] = ()
 
     @property
     def readable(self) -> tuple[Path, ...]:
         """Everything outside the worktree the agent may read.
 
-        One owner of that list. `add_dirs` is what grants access, and both the
-        SDK options and the sentence the agent is told about its surroundings
-        are built from here, so they cannot drift apart.
+        This is the single owner of that list. `add_dirs` is what grants access,
+        and both the SDK options and the sentence the agent is told about its
+        surroundings are built from here, so they cannot drift apart. A
+        writable directory is readable as well.
         """
         mirror = (self.code_mirror,) if self.code_mirror is not None else ()
-        return (*mirror, *self.artefacts)
+        found: list[Path] = []
+        for directory in (*mirror, *self.artefacts, *self.writable):
+            if directory not in found:
+                found.append(directory)
+        return tuple(found)
 
 
 @dataclass(frozen=True)
@@ -156,6 +189,23 @@ class Agent:
     #: skill offered costs a line of the agent's attention. "all" is everything
     #: the CLI can find, "none" is nothing, or name them yourself.
     skills: str | tuple[str, ...] = "workbench"
+    #: Which agent a new session uses unless the request names one.
+    provider: str = "claude"
+    #: How much of a shell the agent gets. See `SHELL_MODES`.
+    shell: str = "auto"
+    #: The Codex model, or None for the Codex CLI's own default.
+    codex_model: str | None = None
+    #: The Codex reasoning effort, or None to follow `effort`.
+    codex_effort: str | None = None
+
+    @property
+    def codex_reasoning(self) -> str | None:
+        """The reasoning effort to pass to Codex.
+
+        Codex has no "max" level, so "max" maps to its highest, "xhigh".
+        """
+        effort = self.codex_effort or self.effort
+        return "xhigh" if effort == "max" else effort
 
     @property
     def thinking_config(self) -> dict:
@@ -333,6 +383,22 @@ def _skills(value: object) -> str | tuple[str, ...]:
     return text if text in ("all", "none", "workbench") else (text,)
 
 
+def _choice(value: object, key: str, allowed: tuple[str, ...], source: Path) -> str:
+    """One of `allowed`, defaulting to the first."""
+    if value is None:
+        return allowed[0]
+    if value is True and key == "shell":
+        return "auto"
+    if value is False and key == "shell":
+        return "off"
+    text = str(value).strip().lower()
+    if text not in allowed:
+        raise ConfigError(
+            f"{source}: [agent] {key} must be one of {', '.join(allowed)}, not {text!r}"
+        )
+    return text
+
+
 def _text(value: object) -> str | None:
     """A setting that is either a real string or genuinely absent."""
     text = str(value).strip() if value is not None else ""
@@ -401,6 +467,7 @@ def load(path: Path | None = None) -> Config:
             BUNDLED_SKILLS if BUNDLED_SKILLS.is_dir() else None
         ),
         artefacts=_path_list(paths_raw, "artefacts"),
+        writable=_path_list(paths_raw, "writable"),
     )
 
     p = raw.get("paper", {})
@@ -435,6 +502,10 @@ def load(path: Path | None = None) -> Config:
         fan_out_depth=_depth(a.get("fan_out_depth"), path),
         web=bool(a.get("web", True)),
         skills=_skills(a.get("skills")),
+        provider=_choice(a.get("provider"), "provider", PROVIDERS, path),
+        shell=_choice(a.get("shell"), "shell", SHELL_MODES, path),
+        codex_model=_text(a.get("codex_model")),
+        codex_effort=_effort(a.get("codex_effort"), path),
     )
 
     cfg = Config(paths, paper, server, limits, path, usage, agent)
@@ -478,6 +549,9 @@ def validate(cfg: Config, raw_paper: dict | None = None) -> None:
         # cannot is worse than one it was never offered.
         if not artefacts.is_dir():
             raise ConfigError(f"[paths] artefacts names {artefacts}, which does not exist")
+    for writable in cfg.paths.writable:
+        if not writable.is_dir():
+            raise ConfigError(f"[paths] writable names {writable}, which does not exist")
     if cfg.server.bind not in ("127.0.0.1", "localhost", "::1"):
         # Not fatal, but this port can spawn agents and write files in the
         # paper repo, so it should never be a surprise.
@@ -495,12 +569,12 @@ def validate(cfg: Config, raw_paper: dict | None = None) -> None:
 def child_env() -> dict[str, str]:
     """The environment an agent is spawned with: yours, minus two kinds of thing.
 
-    The billing keys, which would charge the API instead of your subscription.
-    And anything naming the Claude Code session Galley itself was started from
+    The billing keys, which would charge the API instead of your subscription,
+    for Claude and for Codex alike. And anything naming the Claude Code session Galley itself was started from
     — start Galley from inside one and the agent would otherwise inherit that
     session's id, its message socket and its effort level.
     """
     env = os.environ.copy()
-    for var in (*BILLING_ENV_VARS, *SESSION_ENV_VARS):
+    for var in (*BILLING_ENV_VARS, *CODEX_BILLING_ENV_VARS, *SESSION_ENV_VARS):
         env.pop(var, None)
     return env

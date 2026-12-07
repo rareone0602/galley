@@ -16,6 +16,15 @@ uv sync --extra dev
 ./run.sh                                   # http://127.0.0.1:8124
 ```
 
+**Every repository on this machine:** `deploy/install.sh` installs the `galley`
+command, and `galley hub --port 8120` serves a page listing every git repository
+under your home directory. Open one and the hub starts its own Galley on a free
+port and sends you there; the toolbar's **Galley** goes back to the list. A
+repository without a `galley.local.toml` gets a generated config under
+`~/.local/share/galley/`, so nothing is written into the repository; edit that
+file to set `writable`, `shell` and the rest. `deploy/galley-hub.service` keeps
+the hub running as a systemd user service.
+
 Working on Galley itself: `./dev.sh` runs it with the UI hot-reloading from
 source and the backend restarting on change, and `./check.sh` runs everything
 that can be checked without a browser. [`docs/development.md`](docs/development.md)
@@ -38,10 +47,10 @@ Galley is the smallest thing that addresses both.
 
 | | |
 |---|---|
-| **Isolation** | One git worktree per Claude session. Claude edits and commits on `claude/<slug>` in its own checkout; your main working tree is never touched by an agent. |
-| **Diffing** | Git is the diff substrate; the UI is a view. The merge pane renders the diff from where the session forked to `claude/<slug>` — no shadow copies, no bespoke patch format. |
-| **Scope** | The only AI part is the SDK writing a patch. Claude has its ordinary file tools inside its own worktree and nothing else — no tool server, no scheduler, no credentials. |
-| **Authority** | Merges are manual. You accept every sentence by hand, and you are free to rewrite it instead. Committing, pushing and publishing are yours alone. |
+| **Isolation** | One git worktree per session. The agent — Claude or Codex — works on `claude/<slug>` or `codex/<slug>` in its own checkout; your main working tree is never touched by an agent. |
+| **Diffing** | Git is the diff substrate; the UI is a view. The merge pane renders the diff from where the session forked to the session's branch — no shadow copies, no bespoke patch format. |
+| **Scope** | The agent does research, not just prose: it reads, runs code and drives a pipeline, in a shell: Claude's commands are each judged first by Claude Code's auto-mode classifier, and Codex's are confined by its sandbox to its own checkout and the directories you name as writable. Galley commits its checkout when each turn ends. |
+| **Authority** | Merges are manual. You accept every sentence by hand, and you are free to rewrite it instead. Committing on your branch, pushing and publishing are yours alone; `git push` is refused to the agent by name. |
 
 ## Topology
 
@@ -73,21 +82,25 @@ dividers you can drag.
 The editor is CodeMirror 6 — the same editor Overleaf uses — and it picks its
 highlighting from the file: LaTeX for the paper, and the right mode for the
 scripts, configs and `.bib` beside it. A file it has no mode for stays plain
-text and says so, because wrong colours are worse than none. `Cmd/Ctrl-S`
-writes the file, and `Ctrl` with `+`, `-` or `0`
-sizes the text (the editor's, not the whole page's). What appears in the file tree is
+text and says so, because wrong colours are worse than none. `Ctrl` with `+`,
+`-` or `0` sizes the text (the editor's, not the whole page's). What appears in the file tree is
 git's answer (`git ls-files` plus untracked-but-not-ignored), so build output and
 session worktrees never show up, and the rail is exactly the set of files that
 can reach Overleaf. The rail also does what Overleaf's does — new file, new
 folder, rename, delete, drag a figure in — and refuses the things that would
 quietly break the paper, `main.tex` and ignored paths among them.
 
-**Nothing you type is lost by leaving.** Every file you have open keeps its own
-buffer, cursor, scroll position and undo history, so switching files or tabs is
-a move rather than a discard, and the browser warns before you close the window
-on unsaved work. If something else writes a file while you have unsaved changes
-in it — a merge, usually — your text stays and the bar offers to reload,
-which is itself undoable.
+**Typing is saving.** There is no Save button. What you type is written to disk
+a moment after you stop, and at once when you open another file, a chat, or
+another window — so the file on disk, the PDF built from it and the copy a new
+chat starts from are always the text on your screen. A file of the paper
+rebuilds the PDF when it is written, and each good build also writes the PDF
+beside the main `.tex` (`main.pdf` for `main.tex`), where latexmk run by hand
+would leave it — a failed one leaves the last good PDF there. The bar says `saving…`, `saved`, or why it
+is not saved; every file keeps its cursor, scroll position and undo history
+when you leave it. Writes are guarded: if something else wrote the file since
+the editor read it, nothing is overwritten, and the bar asks whether to use the
+disk's version (undoable) or keep yours.
 
 **`\cite{`, `\ref{` and your own macros complete.** Read from the project's
 own `.bib` and `.tex` — and from `.sty` and `.cls`, which is where a paper
@@ -98,13 +111,68 @@ section or caption beside a label, the argument count beside a macro.
 **Select a passage and Claude can rewrite just that passage.** A bubble appears
 on the selection, the way Overleaf's offers a comment. Ask for what you want;
 Galley quotes the passage verbatim to the agent, names its file and lines, and
-asks for the rest of the file back unchanged. The answer arrives on a branch, in
-Review, as a diff you accept a sentence at a time.
+asks for the rest of the file back unchanged. That starts a chat, whose changes
+you accept a sentence at a time.
 
-A session forks from your *working copy*, not your last commit: uncommitted work
+## Chats
+
+The left rail lists your files and your **chats**. A chat is one conversation
+with an agent and one copy of the paper — its own git branch and checkout —
+that the agent works in, so nothing it does touches your files. Pick a file and
+the middle is the editor; pick a chat and it is the conversation, with
+**changes** one click away. Start one with **+ new chat**, from a selected
+passage, or from a failed build's **ask Claude to fix**.
+
+A chat forks from your *working copy*, not your last commit: uncommitted work
 is carried into the new checkout and committed there first. Otherwise the agent
 opens a file without the sentence you typed a minute ago, and the merge pane
-reads your own unsaved paragraphs as changes Claude wants to make.
+reads your own paragraph as a change Claude wants to make.
+
+**You can write while it works.** Claude reads a message sent mid-turn after the
+step it is on — a command finishing, a file written — and carries on with it in
+mind; the log shows the message as waiting until then, and puts it where Claude
+read it. Codex cannot be told anything mid-turn, so a message to a working
+Codex stops its turn (what it changed is kept) and starts the next one with
+your message; the box says so before you send. **Stop** sits beside **send**.
+
+**Right-click a chat to stop or delete it.** Deleting asks first, and says what
+goes: the conversation, the checkout and the branch. What you already accepted
+is in your files and stays. Branches with no chat are listed apart, under
+*other branches*, and can be reviewed the same way. One left behind by a chat
+deleted earlier can be right-clicked and deleted too; one Galley did not make —
+another agent's checkout, your own — is yours to delete, with git.
+
+## Two agents
+
+A session runs **Claude** (the Claude Agent SDK, on your Claude subscription)
+or **Codex** (the Codex CLI, on your ChatGPT subscription). Pick one above the
+new-chat box; the choice is remembered, and each chat keeps the agent it
+started with. Both strip their API-key variables at spawn, so neither bills
+per token: Codex is run with `forced_login_method = "chatgpt"` and refuses
+anything but the ChatGPT login, so run `codex login` once first.
+
+How much of a shell they get is one setting, `[agent] shell`:
+
+| | Claude | Codex |
+|---|---|---|
+| `auto` (default) | Bash with your permissions, each command judged first by Claude Code's auto-mode classifier | `workspace-write` sandbox (Codex has no classifier) |
+| `sandboxed` | Bash in Claude Code's sandbox (needs `bubblewrap` and `socat` on Linux; without them the turn is refused rather than run unsandboxed) | `workspace-write` sandbox |
+| `full` | Bash with your permissions | `danger-full-access` |
+| `off` | file tools only | unavailable |
+
+Under `auto`, the classifier judges each command against what the session was
+asked to do and refuses one that goes beyond it or would be hard to undo; what
+it refuses is kept in the session's log. It does not ban commands outright: a
+destructive command you asked for in so many words is allowed. Use `sandboxed`
+where a hard boundary matters more than a working shell — on Ubuntu 24.04 and
+later Claude's sandbox cannot run commands at all (see `docs/development.md`).
+
+Either way a sandboxed command may write in the session's checkout, the
+directories listed in `[paths] writable`, and the temporary directory — and
+nowhere else. The codebase and `artefacts` stay read-only unless you list them
+as writable. Claude's tool calls also pass Galley's own guard, which refuses
+`git push` and writes outside those places; Codex has no per-tool hook, so its
+sandbox and its instructions are its boundary.
 
 ## Merge UX
 
@@ -134,23 +202,26 @@ real paper sections.
 The pane's shape follows [Diffchecker](https://www.diffchecker.com/): your text
 in the left column, Claude's in the right, changed passages tinted, and the words
 that moved marked inside them. The middle column is the merge control — one
-button per change, `→` to take Claude's wording, `✓` once taken. Whichever side
-loses is dimmed, so the solid column is always the file **Save** would write.
+button per change: `✓` accepts Claude's wording, `✗` rejects it and keeps
+yours. Whichever side loses is dimmed, so the solid column is always the file
+**apply** would write.
 
 It is a review tool rather than a long scroll: a keyboard for stepping and
 deciding (with the keys shown in the pane, not buried in a docstring), a header
-that reads `Change 3 of 17 · 5 taken · 2 rewritten`, ticks down the side showing
-where the changes are and which are decided, take-all and keep-all per file with
-an undo stack, and a **Save** that first says which files it would write and
-what size each becomes.
+that reads `change 3 of 17 · 5 accepted · 2 rewritten`, ticks down the side
+showing where the changes are and which are decided, accept-all and reject-all
+per file with an undo stack, and an **apply** that first says which files it
+would write and what size each becomes.
 
 **There are three answers per change, not two.** Double-click either side, or
 press the pencil, and the row becomes a text box seeded from the side you were
 reading; what you type wins over both. Claude's draft is a suggestion, and the
 sentence that lands is the one you decided on.
 
-A second review surface catches meaning rather than wording: `latexdiff` between
-the accepted and proposed states, compiled and shown beside the merge pane.
+A second review surface catches meaning rather than wording. With a chat open,
+the PDF pane can show **yours**, the agent's copy, or — when `latexdiff` is
+installed — yours with its changes **marked up**. Leaving the chat brings your
+paper back, so the PDF beside the editor is always the one you are editing.
 
 ## The PDF
 
@@ -180,8 +251,9 @@ Overleaf is the remote this was built against, and it is a dumb single-branch
 remote with a second writer attached — one branch, force-push unreliable, and
 you in the web editor moving it while you are not looking. So there is one
 compound **Sync** button: refuse unless you are on the main branch with a clean
-tree, `pull --rebase`, route any conflict into the same sentence-level merge
-pane, then push. Never a force. Claude's branches stay local, so the remote
+tree, `pull --rebase`, stop on a conflict with each file a link to open — take
+the markers out, save, and **Continue** stages whatever has none left — then
+push. Never a force. Claude's branches stay local, so the remote
 only ever sees prose you already accepted.
 
 Any ordinary remote behaves the same way, so the config calls it
@@ -247,7 +319,7 @@ work regardless.
 
 - **Backend** — FastAPI, Python 3.11+ via `uv`
 - **Frontend** — Vite, React, TypeScript, CodeMirror 6, PDF.js
-- **Agent** — `claude-agent-sdk`, subscription auth
+- **Agent** — `claude-agent-sdk` or the `codex` CLI, subscription auth for both
 - **State** — SQLite (`sessions`, `events`)
 - **Git** — plain `subprocess` around real `git`, not GitPython or pygit2
 

@@ -8,6 +8,20 @@ type Written = { ok: boolean; path: string }
 const asUrl = (path: string) => path.split('/').map(encodeURIComponent).join('/')
 
 /**
+ * `files.digest` on the backend, computed here: SHA-1 of the UTF-8 text, the
+ * first sixteen hex digits. Undefined where the browser keeps `crypto.subtle`
+ * from the page — anything but localhost over plain HTTP — and a write
+ * without a fingerprint is simply unguarded, as every write used to be.
+ */
+export async function textDigest(text: string): Promise<string | undefined> {
+  if (!globalThis.crypto?.subtle) return undefined
+  const hash = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(text))
+  return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0'))
+    .join('')
+    .slice(0, 16)
+}
+
+/**
  * The project rail and the editor: what is in the paper, and its contents.
  *
  * The four that change the project always act on the main worktree — the
@@ -19,14 +33,16 @@ export const filesApi = {
     json<{ root: string; tree: TreeNode[] }>('/api/tree' + qs({ session_id: sessionId })),
   file: (path: string, sessionId?: string) =>
     json<FileBody>('/api/file' + qs({ path, session_id: sessionId })),
-  blobUrl: (path: string, sessionId?: string) =>
-    '/api/blob' + qs({ path, session_id: sessionId }),
+  /** `version` changes the address when the file does, or the browser keeps
+   *  showing the copy it already has. */
+  blobUrl: (path: string, sessionId?: string, version?: number) =>
+    '/api/blob' + qs({ path, session_id: sessionId, v: version }),
   /** `ifMatch` is the fingerprint the caller was given for what was on disk.
    *  A review holds a file for as long as it takes to answer it, and writes the
    *  whole buffer back; without this, a sentence typed in the editor meanwhile
    *  is overwritten in silence. A write that no longer matches is refused. */
   writeFile: (path: string, content: string, ifMatch?: string) =>
-    json<{ ok: boolean; bytes: number }>(`/api/files/${asUrl(path)}`, {
+    json<{ ok: boolean; bytes: number; sha: string }>(`/api/files/${asUrl(path)}`, {
       method: 'PUT',
       body: JSON.stringify({ content, ...(ifMatch ? { if_match: ifMatch } : {}) }),
     }),

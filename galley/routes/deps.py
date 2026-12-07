@@ -17,7 +17,7 @@ from fastapi import HTTPException
 from ..bus import EventBus
 from ..config import Config
 from ..db import Database
-from ..services import source, usage
+from ..services import files, source, usage
 from ..services.agent import AgentService
 from ..services.source import Source
 from ..services.work import WorkTable
@@ -104,6 +104,12 @@ class Deps:
         The encoding is named rather than left to the process locale: a paper
         is full of non-ASCII, and a server started from a different shell must
         not read the same file differently.
+
+        Through `files.resolve`, like every other route that names a file: a
+        `../` here read anything on the machine into a segmentation.
         """
-        path = self.cfg.paths.paper_repo / rel
+        try:
+            path = files.resolve(self.cfg.paths.paper_repo, rel)
+        except ValueError as exc:
+            raise HTTPException(400, "path escapes the project") from exc
         return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""

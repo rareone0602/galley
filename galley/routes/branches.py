@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
+from ..services import git, source
 from .deps import Deps
 
 
@@ -33,3 +34,27 @@ def register(app: FastAPI, d: Deps) -> None:
                 }
             )
         return out
+
+    @app.delete("/api/branches")
+    def delete_branch(branch: str) -> dict:
+        """Delete a branch left behind by a chat that is already gone.
+
+        A chat's own branch goes with the chat, so it is deleted from there. A
+        branch Galley did not make is not Galley's to delete: it could be the
+        only copy of somebody's work, and `git branch -D` is one command away.
+        """
+        src = d.source_for(branch)
+        if src is None:
+            raise HTTPException(400, "name a branch")
+        if src.session_id is not None:
+            raise HTTPException(409, f"{branch} still has its chat; delete the chat instead")
+        if not src.made_here:
+            raise HTTPException(
+                409, f"Galley did not make {branch}, so it leaves deleting it to you: git branch -D {branch}"
+            )
+        try:
+            source.delete(src)
+        except git.GitError as exc:
+            raise HTTPException(409, exc.stderr.strip() or str(exc)) from exc
+        d.note("branch.remove")
+        return {"ok": True}

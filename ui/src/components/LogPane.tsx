@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { api, type LogEvent, type Session } from '../api'
+import { AGENT_NAMES, api, type LogEvent, type Session } from '../api'
+import Composer from './chat/Composer'
 import Markdown from './preview/Markdown'
 
 /** Event kinds that are written down. Each arrives once, with an id, and is
@@ -14,7 +15,7 @@ const tokens = (n: number) =>
   n >= 10000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n)
 
 /** Where the next word will appear. A character, not an element — see `Live`. */
-const CARET = '\u258c'
+const CARET = '▌'
 
 /**
  * What the agent writes is Markdown, so it is drawn as Markdown.
@@ -23,9 +24,6 @@ const CARET = '\u258c'
  * the text into React elements rather than into an HTML string, so a `<script>`
  * in something the agent quoted back is shown as the text it is. Galley's page
  * is same-origin with the paper and can write to it, so that is not a nicety.
- *
- * There is no file behind chat text, so links to project files render as plain
- * words rather than as buttons that would not know what to open.
  */
 function Prose({ text }: { text: string }) {
   const drawn = useMemo(() => <Markdown text={text} path="" />, [text])
@@ -42,23 +40,33 @@ type LiveBlock = { index: number; role: 'text' | 'thinking'; text: string; agent
  *  time as the agent starts at index 0 too, so the index alone is not enough. */
 const at = (agent: string | null, index: number) => `${agent ?? 'you'}:${index}`
 
-/** The agent's live log: text, thinking, and every tool call it makes. */
+/**
+ * A conversation with an agent, and the box to say the next thing.
+ *
+ * You can write while it works. Claude reads what you send after the step it
+ * is on — a command finishing, a file written — and carries on with it in
+ * mind; until then the message waits at the bottom of the log, marked as
+ * waiting, and moves into place when Claude has read it. Codex cannot be told
+ * anything mid-turn, so sending stops its turn first, and the box says so
+ * before you send rather than after.
+ */
 export default function LogPane({
   session,
   onChanged,
+  onShowChanges,
 }: {
   session: Session
-  /** Something here changed the session — it was stopped, or folded. The rail
-   *  polls every few seconds anyway; this is so it does not have to be waited
-   *  for after a button you just pressed. */
+  /** Something here changed the session — it was stopped, told something,
+   *  or folded. The rail polls anyway; this saves waiting for it. */
   onChanged?: () => void
+  /** Open this chat's changes, from the line a turn leaves when it wrote some. */
+  onShowChanges?: () => void
 }) {
   const [events, setEvents] = useState<LogEvent[]>([])
   const [live, setLive] = useState<LiveBlock[]>([])
-  const [draft, setDraft] = useState('')
-  const [sending, setSending] = useState(false)
+  /** Sent mid-turn and not yet read by the agent, oldest first. */
+  const [waiting, setWaiting] = useState<string[]>([])
   const [compacting, setCompacting] = useState(false)
-  const [stopping, setStopping] = useState(false)
   const [trouble, setTrouble] = useState<string | null>(null)
   const scroller = useRef<HTMLDivElement>(null)
   /** Whether the log is following the agent. True while you are at the
@@ -66,10 +74,12 @@ export default function LogPane({
   const [following, setFollowing] = useState(true)
   /** Something arrived while you were reading further up. */
   const [behind, setBehind] = useState(false)
+  const name = AGENT_NAMES[session.provider ?? 'claude']
 
   useEffect(() => {
     setEvents([])
     setLive([])
+    setWaiting([])
     setFollowing(true)
     setBehind(false)
     setTrouble(null)
@@ -79,7 +89,25 @@ export default function LogPane({
     // so the half-written copy goes at the same moment the whole one arrives.
     const keep = (e: Event) => {
       const next = JSON.parse((e as MessageEvent).data)
-      setLive([])
+      // Only the speaker's own half-written text is superseded. A helper
+      // finishing a tool call used to wipe the main agent's sentence mid-word,
+      // and the rest of it then streamed in as a new block. The end of a turn
+      // supersedes everyone's.
+      const who = next.payload?.agent ?? null
+      setLive((prev) =>
+        next.kind === 'turn_end' || next.kind === 'result' || next.kind === 'error'
+          ? []
+          : prev.filter((b) => (b.agent ?? null) !== who),
+      )
+      if (next.kind === 'prompt' && next.payload?.while_working) {
+        // Read at last: it leaves the waiting line and takes its place in
+        // the conversation, where the agent read it.
+        setWaiting((prev) => {
+          const i = prev.indexOf(next.payload.text)
+          return i < 0 ? prev : [...prev.slice(0, i), ...prev.slice(i + 1)]
+        })
+      }
+      if (next.kind === 'turn_end') setWaiting([])
       setEvents((prev) => (prev.some((p) => p.id === next.id) ? prev : [...prev, next]))
     }
     source.onmessage = keep
@@ -100,27 +128,32 @@ export default function LogPane({
     return () => source.close()
   }, [session.id])
 
-  // What each helper was started as. The events carry the id of the tool call
-  // that started them, which is not a name anybody wants to read; the call
-  // itself is in the log and says which kind it asked for.
-  const helpers = new Map<string, string>()
-  for (const e of events) {
-    if (e.kind === 'tool_use' && e.payload?.id && e.payload?.input?.subagent_type) {
-      helpers.set(e.payload.id, String(e.payload.input.subagent_type))
+  /* What each helper was started as, and each tool call's result, by the id
+   * of the call. A call and its result are drawn as one line: two rows for
+   * every `ls` made the log a wall of "input" and "tool result". */
+  const { helpers, results } = useMemo(() => {
+    const helpers = new Map<string, string>()
+    const results = new Map<string, LogEvent>()
+    for (const e of events) {
+      if (e.kind === 'tool_use' && e.payload?.id && e.payload?.input?.subagent_type) {
+        helpers.set(e.payload.id, String(e.payload.input.subagent_type))
+      }
+      if (e.kind === 'tool_result' && e.payload?.id) results.set(e.payload.id, e)
     }
-  }
+    return { helpers, results }
+  }, [events])
+  const calls = useMemo(
+    () => new Set(events.filter((e) => e.kind === 'tool_use').map((e) => e.payload?.id)),
+    [events],
+  )
 
   /* Follow the agent, unless you are reading.
    *
    * Scrolling up is the whole of the gesture: the log stops moving, and a
-   * button appears saying there is more below. It used to drag you to the
-   * bottom on every fragment of every sentence, which made the log unreadable
-   * for exactly as long as there was something worth reading in it.
-   *
-   * The jump is instant rather than smooth on purpose. A smooth scroll is
-   * still animating when the next fragment arrives, so the handler below sees
-   * a position part-way up and concludes you scrolled away — and the log
-   * detaches itself a second after it starts. */
+   * button appears saying there is more below. The jump is instant rather
+   * than smooth on purpose: a smooth scroll is still animating when the next
+   * fragment arrives, and the handler below would take that for you
+   * scrolling away. */
   const toBottom = (behavior: ScrollBehavior = 'auto') => {
     const el = scroller.current
     if (el) el.scrollTo({ top: el.scrollHeight, behavior })
@@ -130,14 +163,10 @@ export default function LogPane({
   useEffect(() => {
     if (following) toBottom()
     else if (events.length || written) setBehind(true)
-    // `following` is deliberately not a dependency: turning it back on scrolls
-    // through the button below, and re-running here on every change of it
-    // would fight the scroll that turned it off.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [events.length, written])
+  }, [events.length, written, waiting.length])
 
-  /** At the bottom, near enough. A few pixels of slack covers a half-rendered
-   *  line and a trackpad that stops just short. */
+  /** At the bottom, near enough. */
   const NEAR = 40
   function watchScroll() {
     const el = scroller.current
@@ -153,53 +182,37 @@ export default function LogPane({
     toBottom('smooth')
   }
 
-  async function send() {
-    if (!draft.trim()) return
-    setSending(true)
+  async function send(text: string) {
     setTrouble(null)
     try {
-      await api.message(session.id, draft)
-      setDraft('')
+      const { how } = await api.message(session.id, text)
+      if (how === 'steered') setWaiting((prev) => [...prev, text])
       catchUp()
+      onChanged?.()
     } catch (e) {
       setTrouble(String(e))
-    } finally {
-      setSending(false)
+      throw e
     }
   }
 
-  /* Stop, where you are standing when you want it.
-   *
-   * It was only ever on the rail, three panes away from the text that made
-   * you want it — and the rail is where you pick a session, not where you
-   * watch one. This is the button for "that is not what I meant", and it has
-   * to be under the thing that was not what you meant.
-   *
-   * What it does is end the turn: the CLI is shut down, and whatever the agent
-   * had already written is committed to the branch, so a half-finished patch
-   * is still in Review afterwards. */
+  /* Stop ends the turn: the CLI is shut down, and whatever the agent had
+   * already written is committed to its branch, so a half-finished patch is
+   * still there to review. */
   async function stop() {
-    setStopping(true)
     setTrouble(null)
     try {
       await api.stopSession(session.id)
       onChanged?.()
     } catch (e) {
       setTrouble(String(e))
-    } finally {
-      setStopping(false)
     }
   }
 
-  /* Folding the conversation so far into a summary. The session keeps its id
-   * and carries on; what changes is that every call after this pays for the
-   * summary instead of the whole transcript. The server refuses it mid-turn
-   * and before the first turn, and the button says so rather than failing. */
-  const cannotCompact = session.running
-    ? 'The agent is working. It can be compacted when it stops.'
-    : !session.claude_session_id
-      ? 'Nothing to compact until the first turn has run.'
-      : null
+  /* Folding the conversation so far into a summary. The session carries on
+   * from it, and every call after this pays for the summary instead of the
+   * whole transcript. */
+  const canCompact =
+    session.provider !== 'codex' && !session.running && !!session.claude_session_id
   async function compact() {
     setCompacting(true)
     setTrouble(null)
@@ -212,28 +225,44 @@ export default function LogPane({
       setCompacting(false)
     }
   }
-  const soFar = [
-    session.context_tokens != null ? `${tokens(session.context_tokens)} tokens in context` : null,
-    session.cost_usd != null ? `$${session.cost_usd.toFixed(2)} so far` : null,
-  ].filter(Boolean)
+
+  const removed = session.status === 'removed'
+  const hint = session.running
+    ? session.provider === 'codex'
+      ? `${name} cannot read messages mid-turn: sending stops its turn, keeps what it changed, and starts again with your message.`
+      : `${name} is working. It reads what you send after its current step.`
+    : null
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+    <div className="chat">
       <div className="log-scroll grow">
-        <div
-          className="log"
-          ref={scroller}
-          onScroll={watchScroll}
-          style={{ overflowY: 'auto', paddingRight: 6, height: '100%' }}
-        >
+        <div className="log" ref={scroller} onScroll={watchScroll}>
           {events.length === 0 && live.length === 0 && (
-            <div className="empty">Waiting for the agent…</div>
+            <div className="empty">waiting for {name}…</div>
           )}
-          {events.map((e) => (
-            <Event key={e.id} event={e} helper={helpers.get(e.payload?.agent)} />
-          ))}
+          {events.map((e) =>
+            e.kind === 'tool_result' && calls.has(e.payload?.id) ? null : (
+              <Event
+                key={e.id}
+                event={e}
+                name={name}
+                helper={helpers.get(e.payload?.agent)}
+                result={e.kind === 'tool_use' ? results.get(e.payload?.id) : undefined}
+                onShowChanges={onShowChanges}
+              />
+            ),
+          )}
           {live.map((b) => (
-            <Live key={at(b.agent, b.index)} block={b} helper={helpers.get(b.agent ?? '')} />
+            <Live key={at(b.agent, b.index)} block={b} name={name} helper={helpers.get(b.agent ?? '')} />
+          ))}
+          {session.running && live.length === 0 && (
+            <div className="ev working">{name} is working…</div>
+          )}
+          {waiting.map((text, i) => (
+            <div key={i} className="ev text you waiting">
+              <div className="who">you · waiting for {name} to finish its current step</div>
+              <p>{text}</p>
+            </div>
           ))}
         </div>
         {behind && (
@@ -243,59 +272,41 @@ export default function LogPane({
         )}
       </div>
       {trouble && <div className="notice bad">{trouble}</div>}
-      <div className="row" style={{ marginTop: 10, alignItems: 'flex-end' }}>
-        <textarea
-          rows={2}
-          value={draft}
-          placeholder={
-            session.running
-              ? 'The agent is working. Stop it below, or wait for the turn to end.'
-              : 'Reply…'
-          }
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void send()
-          }}
-        />
-        <button className="primary" onClick={send} disabled={sending || !draft.trim()}>
-          Send
-        </button>
-      </div>
-      <div className="log-foot">
-        <span className="muted small" title="what the next message pays for again, and what the session has cost">
-          {soFar.join(' · ')}
-        </span>
-        <span className="grow" />
-        {session.running ? (
-          <button
-            className="tiny stop"
-            onClick={stop}
-            disabled={stopping}
-            title="End this turn now. The CLI is shut down and whatever it has already written is committed to the branch, so anything worth keeping is still in Review."
-          >
-            {stopping ? 'Stopping…' : 'Stop'}
-          </button>
-        ) : (
-          <button
-            className="tiny compact"
-            onClick={compact}
-            disabled={compacting || !!cannotCompact}
-            title={
-              cannotCompact ??
-              'Fold the conversation so far into a short summary. The session carries on from it, and every call after this pays for the summary instead of the whole transcript.'
-            }
-          >
-            {compacting ? 'Compacting…' : 'Compact'}
-          </button>
-        )}
-      </div>
+      <Composer
+        placeholder={removed ? 'This chat was deleted.' : `Message ${name}`}
+        disabled={removed}
+        onSend={send}
+        running={session.running}
+        onStop={stop}
+        hint={hint}
+        before={
+          <span className="muted small" title="What the next message pays for again, and what the chat has cost">
+            {[
+              session.context_tokens != null ? `${tokens(session.context_tokens)} tokens in context` : null,
+              session.cost_usd ? `$${session.cost_usd.toFixed(2)}` : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+            {canCompact && (
+              <button
+                className="tiny"
+                onClick={compact}
+                disabled={compacting}
+                title="Fold the conversation so far into a short summary. The chat carries on from it, and every message after costs the summary instead of the whole transcript."
+              >
+                {compacting ? 'compacting…' : 'compact'}
+              </button>
+            )}
+          </span>
+        }
+      />
     </div>
   )
 }
 
 /** A block as it is being written. Same shape as the finished one, so nothing
  *  jumps when the two swap over — only the caret goes away. */
-function Live({ block, helper }: { block: LiveBlock; helper?: string }) {
+function Live({ block, name, helper }: { block: LiveBlock; name: string; helper?: string }) {
   const sub = block.agent ? ' sub' : ''
   if (block.role === 'thinking') {
     return (
@@ -310,22 +321,43 @@ function Live({ block, helper }: { block: LiveBlock; helper?: string }) {
       </div>
     )
   }
-  /* Drawn as Markdown while it is still being typed, so nothing reflows when
-   * the finished block arrives and replaces it. A half-written code fence is
-   * closed by the parser, which is why an unfinished block looks sensible.
-   *
-   * The caret goes into the text rather than beside it. Markdown renders as
-   * blocks, so a caret element after one would sit on a line of its own
-   * underneath; a character on the end lands where the next word will. */
+  /* The caret goes into the text rather than beside it. Markdown renders as
+   * blocks, so a caret element after one would sit on a line of its own; a
+   * character on the end lands where the next word will. */
   return (
     <div className={`ev text assistant${sub}`}>
-      <div className="who">{helper ?? 'assistant'}</div>
+      <div className="who">{helper ?? name}</div>
       <Prose text={block.text + CARET} />
     </div>
   )
 }
 
-function Event({ event, helper }: { event: LogEvent; helper?: string }) {
+/** The one thing worth reading about a tool call without opening it: the
+ *  command, the file, the search. */
+function gist(input: any): string {
+  if (!input || typeof input !== 'object') return ''
+  for (const key of ['command', 'file_path', 'path', 'pattern', 'query', 'url', 'description', 'prompt']) {
+    const value = input[key]
+    if (typeof value === 'string' && value.trim()) return value.trim().split('\n')[0]
+  }
+  if (Array.isArray(input.changes)) return input.changes.join(', ')
+  if (Array.isArray(input.items)) return `${input.items.length} items`
+  return ''
+}
+
+function Event({
+  event,
+  name,
+  helper,
+  result,
+  onShowChanges,
+}: {
+  event: LogEvent
+  name: string
+  helper?: string
+  result?: LogEvent
+  onShowChanges?: () => void
+}) {
   const p = event.payload ?? {}
   // A block a helper produced sits indented under the agent you asked, so a
   // fanned-out turn reads as one conversation with asides rather than three.
@@ -333,15 +365,15 @@ function Event({ event, helper }: { event: LogEvent; helper?: string }) {
   switch (event.kind) {
     case 'prompt':
       return (
-        <div className="ev text">
-          <div className="who">you</div>
+        <div className="ev text you">
+          <div className="who">{p.while_working ? `you · while ${name} worked` : 'you'}</div>
           <p>{p.text}</p>
         </div>
       )
     case 'text':
       return (
-        <div className={`ev text ${p.role}${sub}`}>
-          <div className="who">{helper ?? p.role}</div>
+        <div className={`ev text ${p.role === 'user' ? 'you' : 'assistant'}${sub}`}>
+          <div className="who">{helper ?? (p.role === 'user' ? 'you' : name)}</div>
           <Prose text={String(p.text ?? '')} />
         </div>
       )
@@ -354,47 +386,62 @@ function Event({ event, helper }: { event: LogEvent; helper?: string }) {
           </details>
         </div>
       )
-    case 'tool_use':
+    case 'tool_use': {
+      const r = result?.payload
+      const failed = !!r?.is_error
       return (
-        <div className={`ev tool${sub}`}>
-          <div className="name">
-            {p.name}
-            {p.input?.subagent_type ? ` → ${p.input.subagent_type}` : ''}
-          </div>
+        <div className={`ev tool${sub}${failed ? ' err' : ''}`}>
           <details>
-            <summary className="who small">input</summary>
+            <summary>
+              <span className="tool-name">
+                {p.name}
+                {p.input?.subagent_type ? ` → ${p.input.subagent_type}` : ''}
+              </span>
+              <span className="tool-gist">{gist(p.input)}</span>
+              {!r && <span className="tool-state">…</span>}
+              {failed && <span className="tool-state">failed</span>}
+            </summary>
             <pre>{JSON.stringify(p.input, null, 2)}</pre>
+            {r && <pre className="tool-out">{String(r.content).slice(0, 4000) || '(no output)'}</pre>}
           </details>
         </div>
       )
+    }
     case 'tool_result':
+      // Only reached for a result whose call is not in the log.
       return (
         <div className={`ev tool${sub}${p.is_error ? ' err' : ''}`}>
           <details>
-            <summary className="who small">{p.is_error ? 'tool error' : 'tool result'}</summary>
-            <pre>{String(p.content).slice(0, 4000)}</pre>
+            <summary>
+              <span className="tool-name">{p.is_error ? 'tool error' : 'tool result'}</span>
+            </summary>
+            <pre className="tool-out">{String(p.content).slice(0, 4000)}</pre>
           </details>
         </div>
       )
-    case 'result':
+    case 'result': {
+      const refused: { tool: string; input: any }[] = p.permission_denials ?? []
       return (
-        <div className="ev">
-          <div className="who">
-            turn finished{p.num_turns ? ` · ${p.num_turns} turns` : ''}
-            {p.duration_ms ? ` · ${(p.duration_ms / 1000).toFixed(1)}s` : ''}
-            {p.total_cost_usd ? ` · $${Number(p.total_cost_usd).toFixed(4)}` : ''}
-            {p.context_tokens ? ` · ${tokens(p.context_tokens)} in context` : ''}
+        <>
+          {refused.map((d, i) => (
+            <div key={i} className="ev err">
+              refused before it ran: {d.tool} {gist(d.input)}
+            </div>
+          ))}
+          <div className="ev done">
+            done
+            {p.duration_ms ? ` · ${(p.duration_ms / 1000).toFixed(0)}s` : ''}
+            {p.total_cost_usd ? ` · $${Number(p.total_cost_usd).toFixed(2)}` : ''}
           </div>
-        </div>
+        </>
       )
+    }
     case 'compact':
-      /* The conversation above this line is now a summary. What the next
-       * call pays is the summary plus a fixed prefix the CLI does not
-       * report, so the footer's count goes blank until that call is made. */
+      /* The conversation above this line is now a summary. */
       return (
         <div className="ev compact">
-          {p.trigger === 'auto' ? 'the context filled up, so the CLI folded' : 'folded'}
-          {p.pre_tokens ? ` ${tokens(p.pre_tokens)} tokens` : ' the conversation so far'}
+          {p.trigger === 'auto' ? 'the context filled up, so it was folded' : 'folded'}
+          {p.pre_tokens ? ` from ${tokens(p.pre_tokens)} tokens` : ''}
           {p.post_tokens ? ` into a ${tokens(p.post_tokens)}-token summary` : ' into a summary'}
         </div>
       )
@@ -402,20 +449,31 @@ function Event({ event, helper }: { event: LogEvent; helper?: string }) {
       return <RateLimit info={p} />
     case 'error':
       return <div className="ev err">{p.error}</div>
-    case 'turn_end':
-      /* Ordinary endings are silent — the result line above already says the
-       * turn finished. A stop is not ordinary: it is a thing you did, and what
-       * happened to the half-written patch is the question you will have. */
-      if (!p.stopped) return null
-      return (
-        <div className="ev compact">
-          {p.committed
-            ? 'stopped by you; what it had written is committed to the branch'
-            : 'stopped by you; it had written nothing yet'}
-        </div>
+    case 'turn_end': {
+      const review = p.committed && onShowChanges && (
+        <button className="tiny" onClick={onShowChanges}>
+          review its changes
+        </button>
       )
-    case 'session':
-      return null
+      if (p.steered)
+        return (
+          <div className="ev compact">
+            stopped to read your message{p.committed ? '; what it had changed is kept' : ''} {review}
+          </div>
+        )
+      if (p.stopped)
+        return (
+          <div className="ev compact">
+            stopped by you{p.committed ? '; what it had changed is kept' : ', before it changed anything'}{' '}
+            {review}
+          </div>
+        )
+      if (p.failed)
+        return p.committed ? (
+          <div className="ev compact">the turn broke off; what it had changed is kept {review}</div>
+        ) : null
+      return review ? <div className="ev compact">{review}</div> : null
+    }
     default:
       return null
   }

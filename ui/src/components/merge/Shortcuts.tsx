@@ -34,13 +34,13 @@ type Binding = {
 export const BINDINGS: Binding[] = [
   { action: 'next', chords: ['j', 'n'], says: 'next change' },
   { action: 'prev', chords: ['k', 'p'], says: 'previous change' },
-  { action: 'theirs', chords: ['a'], says: "take their wording, then step on" },
-  { action: 'keep', chords: ['r'], says: 'keep your wording, then step on' },
+  { action: 'theirs', chords: ['a'], says: "accept their wording, then step on" },
+  { action: 'keep', chords: ['r'], says: 'reject it and keep yours, then step on' },
   { action: 'rewrite', chords: ['e'], says: 'write your own wording instead (or click into the text)' },
-  { action: 'theirsAll', chords: ['A'], says: "take theirs for this whole file, leaving your rewrites" },
-  { action: 'keepAll', chords: ['R'], says: 'keep yours for this whole file, leaving your rewrites' },
+  { action: 'theirsAll', chords: ['A'], says: "accept every change in this file, leaving your rewrites" },
+  { action: 'keepAll', chords: ['R'], says: 'reject every change in this file, leaving your rewrites' },
   { action: 'undo', chords: ['u', 'Mod+z'], says: 'undo the last decision' },
-  { action: 'save', chords: ['Mod+s'], says: 'show what Save would write' },
+  { action: 'save', chords: ['Mod+s'], says: 'show what applying would write' },
   { action: 'help', chords: ['?'], says: 'this list' },
   { action: 'close', chords: ['Escape'], says: 'close this list, or leave a rewrite' },
 ]
@@ -91,10 +91,10 @@ export default function Shortcuts({ onClose }: { onClose: () => void }) {
   return (
     <div className="shortcuts" role="dialog" aria-label="Keyboard shortcuts">
       <div className="row">
-        <strong>Keyboard</strong>
+        <strong>keyboard</strong>
         <span className="grow" />
         <button className="tiny" onClick={onClose}>
-          Close
+          close
         </button>
       </div>
       <table>
@@ -114,7 +114,7 @@ export default function Shortcuts({ onClose }: { onClose: () => void }) {
       <div className="muted small">
         Ctrl is ⌘ on a Mac. Letters are ignored while you are typing a rewrite;
         Ctrl S still works there. You can also click into either side of a
-        change and type. Nothing here writes to the paper — only Save does.
+        change and type. Nothing here writes to your files until you apply.
       </div>
     </div>
   )

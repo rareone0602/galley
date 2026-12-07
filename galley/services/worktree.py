@@ -16,6 +16,13 @@ from pathlib import Path
 from . import git
 
 BRANCH_PREFIX = "claude/"
+
+#: The branch prefix and the commit author for each agent, so that `git log`
+#: and the branch list say which agent wrote what.
+AUTHORS = {
+    "claude": ("claude/", "Claude (galley)"),
+    "codex": ("codex/", "Codex (galley)"),
+}
 _SLUG_OK = re.compile(r"[^a-z0-9]+")
 
 
@@ -24,9 +31,14 @@ def slugify(text: str, limit: int = 40) -> str:
     return slug or "session"
 
 
-def unique_slug(repo: Path, base: str) -> str:
+def unique_slug(repo: Path, base: str, prefix: str = BRANCH_PREFIX) -> str:
+    """A slug free as a branch under `prefix` and as a checkout directory.
+
+    Checkouts of every agent share `.worktrees/`, so a slug taken by one agent's
+    session is taken for the others as well.
+    """
     slug, n = base, 2
-    while git.branch_exists(repo, BRANCH_PREFIX + slug):
+    while git.branch_exists(repo, prefix + slug) or (repo / ".worktrees" / slug).exists():
         slug = f"{base}-{n}"
         n += 1
     return slug
@@ -59,8 +71,10 @@ def ensure_ignored(repo: Path) -> None:
     exclude.write_text(current + suffix + f"{EXCLUDE_MARKER}\n.worktrees/\n")
 
 
-def create(repo: Path, slug: str, base: str, seed: bool = True) -> Worktree:
-    """Add `.worktrees/<slug>` on a new branch `claude/<slug>` off `base`.
+def create(
+    repo: Path, slug: str, base: str, seed: bool = True, provider: str = "claude"
+) -> Worktree:
+    """Add `.worktrees/<slug>` on a new branch `<agent>/<slug>` off `base`.
 
     `seed` copies your *uncommitted* work into the new checkout and commits it
     first. Without it the agent forks from the last commit, so a sentence you
@@ -70,15 +84,16 @@ def create(repo: Path, slug: str, base: str, seed: bool = True) -> Worktree:
     taken against.
     """
     ensure_ignored(repo)
-    slug = unique_slug(repo, slugify(slug))
-    branch = BRANCH_PREFIX + slug
+    prefix, author = AUTHORS[provider]
+    slug = unique_slug(repo, slugify(slug), prefix)
+    branch = prefix + slug
     path = repo / ".worktrees" / slug
     if path.exists():
         raise FileExistsError(f"{path} already exists")
 
     git.run(repo, "worktree", "add", str(path), "-b", branch, base)
     # A commit by the agent must be legible as one in `git log`.
-    git.run(path, "config", "user.name", "Claude (galley)")
+    git.run(path, "config", "user.name", author)
     git.run(path, "config", "user.email", "galley@localhost")
 
     base_sha = git.head_sha(repo, base)
@@ -167,11 +182,16 @@ def trees(repo: Path) -> list[dict]:
 
 
 def listing(repo: Path) -> list[dict]:
-    """The checkouts Galley made for its own sessions."""
-    return [t for t in trees(repo) if t.get("branch", "").startswith(BRANCH_PREFIX)]
+    """The checkouts Galley made for its own sessions.
+
+    Identified by where they live rather than by branch name, which is the same
+    rule `source` uses for who owns a checkout.
+    """
+    mine = (repo / ".worktrees").resolve()
+    return [t for t in trees(repo) if Path(t["path"]).resolve().parent == mine]
 
 
-def remove(repo: Path, slug: str, keep_branch: bool = True) -> None:
+def remove(repo: Path, slug: str, keep_branch: bool = True, branch: str | None = None) -> None:
     """Drop the checkout. The branch stays as provenance unless asked otherwise."""
     path = repo / ".worktrees" / slug
     git.run(repo, "worktree", "remove", "--force", str(path), check=False)
@@ -179,4 +199,4 @@ def remove(repo: Path, slug: str, keep_branch: bool = True) -> None:
         shutil.rmtree(path, ignore_errors=True)
     git.run(repo, "worktree", "prune")
     if not keep_branch:
-        git.run(repo, "branch", "-D", BRANCH_PREFIX + slug, check=False)
+        git.run(repo, "branch", "-D", branch or BRANCH_PREFIX + slug, check=False)

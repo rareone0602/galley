@@ -1,11 +1,10 @@
 """The project file tree, the way Overleaf's left rail shows it, and the four
 things that rail can do to it: create, rename, delete, and take an upload.
 
-Git decides what is in the project, not the filesystem: `git ls-files` plus the
-untracked-but-not-ignored files is exactly the set you would see in a fresh
-clone, so build artefacts, `.worktrees/`, and everything else `.gitignore`
-covers never appear. That also means the tree is the same set of files that can
-reach Overleaf, which is the only definition of "the project" that matters here.
+Git decides which paths belong to the project. The tree shows tracked and
+untracked-but-not-ignored files that still exist in the working copy, so a
+pending deletion does not leave a file that cannot be opened on the rail.
+Build artifacts, `.worktrees/`, and ignored files never appear.
 
 The same rule decides what may be written. A path `.gitignore` covers is
 refused rather than created, because a file that cannot reach Overleaf cannot
@@ -36,6 +35,21 @@ def digest(text: str) -> str:
     matches is refused instead of silently winning.
     """
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+def fingerprints(path: Path) -> set[str]:
+    """Every fingerprint a reader of this file could have been handed.
+
+    Two, because the file reaches the browser two ways: the editor gets its
+    bytes decoded as they are, and the merge pane gets it through
+    `read_text`, which turns CRLF into LF. A file with Windows line endings
+    would otherwise refuse every guarded write from one side or the other.
+    A file that is not there matches only a reader who saw it empty.
+    """
+    if not path.is_file():
+        return {digest("")}
+    raw = path.read_bytes().decode("utf-8", errors="replace")
+    return {digest(raw), digest(raw.replace("\r\n", "\n").replace("\r", "\n"))}
+
 
 IMAGE_SUFFIXES = frozenset(".png .jpg .jpeg .gif .svg .webp".split())
 # Not text, but the browser can draw them, so they open in their own view.
@@ -127,7 +141,10 @@ def listing(repo: Path) -> list[str]:
         repo, "ls-files", "--others", "--exclude-standard", "-z"
     ).split("\0")
     paths = {p for p in (*tracked, *untracked) if p}
-    return sorted(p for p in paths if not p.split("/")[0] in HIDDEN)
+    return sorted(
+        p for p in paths
+        if p.split("/")[0] not in HIDDEN and (repo / p).is_file()
+    )
 
 
 def empty_folders(repo: Path, files: list[str]) -> list[str]:

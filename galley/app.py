@@ -85,3 +85,10 @@ def _retire_vanished_sessions(db: Database) -> None:
             db.update_session(
                 row["id"], status="removed", error="worktree no longer exists"
             )
+        elif row["status"] == "running":
+            # Nothing is running in a process that has just started. A row
+            # still saying so was left by a quit that skipped the shutdown —
+            # the second Ctrl-C, a crash — and it counted against
+            # max_concurrent_sessions forever, so enough of them refused every
+            # new session with a cap nobody was using.
+            db.update_session(row["id"], status="stopped")

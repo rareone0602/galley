@@ -2,7 +2,7 @@ import type { EditorState } from '@codemirror/state'
 import type { EditorView } from '@codemirror/view'
 import type { FileBody } from '../../api'
 
-/* What you have typed and not saved, kept per file, outside React.
+/* Each file you have opened, kept per file, outside React.
  *
  * The editor is thrown away whenever you leave the Editor tab, and it is
  * re-used for whichever file you open next. Neither is a reason to lose work,
@@ -27,6 +27,10 @@ export type SaveStatus = {
   /** Something else — a merge, usually — wrote the file under an unsaved
    *  buffer, so what is on disk is no longer what you started from. */
   changedOnDisk: boolean
+  /** A write is on its way to disk. */
+  saving: boolean
+  /** Why the last write did not land, until one does. */
+  failed: string | null
 }
 
 export const CLEAN: SaveStatus = {
@@ -34,6 +38,8 @@ export const CLEAN: SaveStatus = {
   savedAt: null,
   savedBytes: null,
   changedOnDisk: false,
+  saving: false,
+  failed: null,
 }
 
 export type FileBuffer = {
@@ -82,7 +88,7 @@ export function updateBuffer(path: string, patch: Partial<FileBuffer>): void {
   syncUnloadGuard()
 }
 
-/** Every file with work in it, whether or not it is the one on screen. */
+/** Every file with text not yet on disk, whether or not it is on screen. */
 export function unsavedPaths(): string[] {
   return [...buffers].filter(([, buffer]) => buffer.status.dirty).map(([path]) => path)
 }

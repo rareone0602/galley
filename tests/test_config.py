@@ -143,11 +143,11 @@ def test_an_agent_with_no_codebase_is_not_told_there_is_one(bare_config, config)
     """Naming a directory that is not mounted is an instruction it cannot
     follow, and an invitation to imagine the contents."""
     told = system_appendix(config)
-    assert "You never edit what is mounted beside you" in told
+    assert "are there to be read" in told
     assert str(config.paths.code_mirror) in told
 
     bare = system_appendix(bare_config)
-    assert "mounted beside you" not in bare
+    assert "are there to be read" not in bare
     assert "never merge" in bare.lower()
 
 

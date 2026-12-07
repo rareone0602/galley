@@ -82,6 +82,7 @@ KINDS: tuple[Kind, ...] = (
     Kind("session.stop", "how often an agent is stopped part-way"),
     Kind("session.compact", "whether a long conversation is ever folded to save tokens"),
     Kind("session.remove", "how often a worktree is put away"),
+    Kind("branch.remove", "how often a branch left by a deleted chat is cleared away"),
     Kind("agent.turn", "what a turn costs, in seconds and in dollars"),
     Kind("review.open", "how much arrives to review at a time"),
     Kind("review.decide", "take Claude's, keep yours, or write a third thing"),

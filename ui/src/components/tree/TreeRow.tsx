@@ -1,4 +1,3 @@
-import type { TreeNode } from '../../api'
 import type { Row } from './rows'
 
 /** One line of the rail. Everything it knows, it is told. */
@@ -52,17 +51,11 @@ export default function TreeRow({
       aria-selected={open}
       aria-expanded={isDir ? !shut : undefined}
     >
-      <span className="twist">{isDir ? (shut ? '▸' : '▾') : ''}</span>
-      <Icon type={node.type} />
+      <span className={`twist${isDir && shut ? ' shut' : ''}`} aria-hidden="true">
+        {isDir && <span className="tree-caret" />}
+      </span>
       <span className="fname">{node.name}</span>
       {dirty && <span className="dirty" title="unsaved changes" />}
     </div>
   )
-}
-
-/** Overleaf marks file types by icon; these are the same four distinctions. */
-function Icon({ type }: { type: TreeNode['type'] }) {
-  const glyph =
-    type === 'dir' ? '\u{1f4c1}' : type === 'image' ? '\u{1f5bc}' : type === 'figure' ? '\u{1f4c4}' : type === 'tex' ? '\u{1d413}' : '•'
-  return <span className={`ficon ${type}`}>{glyph}</span>
 }

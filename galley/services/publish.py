@@ -185,9 +185,9 @@ def sync(cfg: Config, allow_push: bool = True) -> SyncResult:
                 return SyncResult(
                     False,
                     "rebase",
-                    "the remote moved and these files conflict. Resolve them in the "
-                    "merge pane — it is the same sentence-level tool you use for "
-                    "Claude's changes — then continue the rebase.",
+                    "the remote moved and these files conflict. Open each one, keep "
+                    "the text you want between the conflict markers, delete the "
+                    "markers and save — then continue the rebase.",
                     conflicts=conflicts,
                 )
             return SyncResult(False, "rebase", str(exc))
@@ -219,12 +219,29 @@ def sync(cfg: Config, allow_push: bool = True) -> SyncResult:
 
 
 def continue_rebase(cfg: Config) -> SyncResult:
-    """After you have resolved the conflicts in the merge pane."""
+    """After you have taken the conflict markers out of the files and saved.
+
+    A file that no longer has any is staged here, because nothing else would:
+    the editor writes the working tree, and git counts a path as unmerged until
+    its index says otherwise. Without this, Continue answered "still
+    conflicted" for ever and the only way out was a terminal. A file still
+    holding a marker is left alone and named back.
+    """
     repo = cfg.paths.paper_repo
-    remaining = git.conflicted(repo)
+    remaining = []
+    for rel in git.conflicted(repo):
+        if has_conflict_markers(repo / rel):
+            remaining.append(rel)
+        else:
+            git.run(repo, "add", "--", rel)
     if remaining:
         return SyncResult(
-            False, "rebase", "still conflicted", conflicts=remaining
+            False,
+            "rebase",
+            "these files still have conflict markers in them; open each one, "
+            "keep the text you want, delete the <<<<<<< ======= >>>>>>> lines "
+            "and save, then continue",
+            conflicts=remaining,
         )
     try:
         git.run(repo, "-c", "core.editor=true", "rebase", "--continue", timeout=120)
@@ -233,19 +250,29 @@ def continue_rebase(cfg: Config) -> SyncResult:
     return SyncResult(True, "rebase", "rebase continued; sync again to push")
 
 
+#: The three lines git writes into a conflicted file, at the start of a line.
+_MARKERS = ("<<<<<<< ", "=======", ">>>>>>> ")
+
+
+def has_conflict_markers(path: Path) -> bool:
+    """Does this file still hold a conflict git wrote into it?
+
+    A file the rebase deleted on one side is not on disk at all; that is a
+    decision only you can make, so it counts as unresolved.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    return any(
+        line.startswith(_MARKERS[0]) or line.rstrip() == _MARKERS[1] or line.startswith(_MARKERS[2])
+        for line in text.splitlines()
+    )
+
+
 def abort_rebase(cfg: Config) -> SyncResult:
     try:
         git.run(cfg.paths.paper_repo, "rebase", "--abort")
     except git.GitError as exc:
         return SyncResult(False, "rebase", str(exc))
     return SyncResult(True, "rebase", "rebase aborted; the tree is back where it was")
-
-
-def stage_resolution(cfg: Config, path: str) -> None:
-    """Mark one conflicted file resolved, after the merge pane wrote it.
-
-    TODO(po-hung): nothing calls this yet, and the conflict flow is unfinished
-    without it — `continue_rebase` refuses while any path is still unmerged, so
-    the merge pane's Save has to stage the file it just wrote. No route does.
-    """
-    git.run(cfg.paths.paper_repo, "add", "--", path)

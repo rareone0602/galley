@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import opening
+
 
 def test_config_reports_the_paper_and_the_backend(client) -> None:
     body = client.get("/api/config").json()
@@ -132,6 +134,36 @@ def test_removing_a_session_drops_the_worktree_and_keeps_the_branch(
     assert row["branch"] in git_helper(paper_repo, "branch", "--list", "claude/*")
 
 
+def test_a_branch_left_by_a_deleted_chat_can_be_deleted(client, paper_repo, git_helper) -> None:
+    # Chats deleted before deleting took the branch too: the branch stayed,
+    # under "other branches", with nothing on the rail that could remove it.
+    row = client.post("/api/sessions", json={"prompt": "left behind", "start": False}).json()
+    client.delete(f"/api/sessions/{row['id']}")
+    listed = {b["branch"]: b for b in client.get("/api/branches").json()}
+    assert listed[row["branch"]]["made_here"] and listed[row["branch"]]["session_id"] is None
+
+    assert client.delete("/api/branches", params={"branch": row["branch"]}).json()["ok"]
+    assert row["branch"] not in git_helper(paper_repo, "branch", "--list", "claude/*")
+
+
+def test_a_branch_is_not_deleted_out_from_under_its_chat(client, paper_repo, git_helper) -> None:
+    row = client.post("/api/sessions", json={"prompt": "still talking", "start": False}).json()
+    resp = client.delete("/api/branches", params={"branch": row["branch"]})
+    assert resp.status_code == 409
+    assert "delete the chat" in resp.json()["detail"]
+    assert row["branch"] in git_helper(paper_repo, "branch", "--list", "claude/*")
+
+
+def test_galley_does_not_delete_a_branch_it_did_not_make(client, paper_repo, git_helper) -> None:
+    git_helper(paper_repo, "branch", "mine")
+    listed = {b["branch"]: b for b in client.get("/api/branches").json()}
+    assert not listed["mine"]["made_here"]
+    resp = client.delete("/api/branches", params={"branch": "mine"})
+    assert resp.status_code == 409
+    assert "git branch -D mine" in resp.json()["detail"]
+    assert "mine" in git_helper(paper_repo, "branch", "--list", "mine")
+
+
 def test_sync_refuses_on_a_dirty_tree(client, paper_repo) -> None:
     (paper_repo / "main.tex").write_text("dirty\n")
     body = client.post("/api/git/sync", json={}).json()
@@ -185,7 +217,7 @@ def fake_agent(monkeypatch):
     seen = {}
 
     async def fake_query(prompt, options):
-        seen["prompt"] = prompt
+        seen["prompt"] = await opening(prompt)
         seen["options"] = options
         # The agent writes a file, the way a real one would.
         (Path(options.cwd) / "main.tex").write_text("Rewritten by the agent.\n")
@@ -248,6 +280,7 @@ def _turn(monkeypatch, seen: dict, *, cost: float, context: dict):
     from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, TextBlock
 
     async def fake_query(prompt, options):
+        prompt = await opening(prompt)
         seen.setdefault("prompts", []).append(prompt)
         if prompt == "/compact":
             yield SystemMessage(
@@ -439,6 +472,41 @@ async def test_compile_starts_in_the_background_and_reports_progress(client, mon
     assert state["elapsed_seconds"] is not None
 
 
+async def test_a_good_build_renews_the_pdf_beside_the_source(
+    client, config, paper_repo, monkeypatch
+) -> None:
+    # The PDF beside main.tex has the paper's name. Left as old as the last
+    # hand-run latexmk, it disagreed with every build after it.
+    import galley.services.latex as latex
+
+    stale = paper_repo / Path(config.paper.main_tex).with_suffix(".pdf")
+    stale.write_bytes(b"%PDF old")
+
+    def build(repo, main_tex, outdir, **_k):
+        outdir.mkdir(parents=True, exist_ok=True)
+        pdf = outdir / (Path(main_tex).stem + ".pdf")
+        pdf.write_bytes(b"%PDF new")
+        return latex.CompileResult(True, pdf, [], "")
+
+    monkeypatch.setattr(latex, "compile_pdf", build)
+    client.post("/api/compile", json={})
+    for _ in range(50):
+        if client.get("/api/compile").json()["state"] != "running":
+            break
+        await asyncio.sleep(0.05)
+    assert stale.read_bytes() == b"%PDF new"
+
+    # A failed build leaves it alone: the last good paper is still the paper.
+    monkeypatch.setattr(latex, "compile_pdf", lambda *a, **k: latex.CompileResult(False, None, [], ""))
+    stale.write_bytes(b"%PDF good")
+    client.post("/api/compile", json={})
+    for _ in range(50):
+        if client.get("/api/compile").json()["state"] != "running":
+            break
+        await asyncio.sleep(0.05)
+    assert stale.read_bytes() == b"%PDF good"
+
+
 async def test_review_starts_in_the_background(client, monkeypatch) -> None:
     import galley.services.latex as latex
 
@@ -557,3 +625,172 @@ def test_a_deleted_file_is_carried_in_as_a_deletion(client, paper_repo: Path, gi
 
     row = client.post("/api/sessions", json={"prompt": "gone", "start": False}).json()
     assert not (Path(row["worktree_path"]) / "old.tex").exists()
+
+
+def test_a_session_left_running_by_a_hard_quit_does_not_hold_the_cap(config) -> None:
+    """The second Ctrl-C skips the shutdown, so the row still says running.
+    A process that has just started is running nothing."""
+    from fastapi.testclient import TestClient
+
+    from galley.app import create_app
+    from galley.db import Database
+
+    with TestClient(create_app(config)) as c:
+        rows = [
+            c.post("/api/sessions", json={"prompt": f"idea {n}", "start": False}).json()
+            for n in range(config.limits.max_concurrent_sessions)
+        ]
+    db = Database(config.db_path)
+    for row in rows:
+        db.update_session(row["id"], status="running")
+
+    with TestClient(create_app(config)) as c:
+        assert {r["status"] for r in c.get("/api/sessions").json()} == {"stopped"}
+        resp = c.post("/api/sessions", json={"prompt": "after the restart", "start": False})
+        assert resp.status_code == 200
+
+
+def test_segments_cannot_read_outside_the_project(client) -> None:
+    resp = client.get("/api/segments", params={"path": "../../../../etc/passwd"})
+    assert resp.status_code == 400
+
+
+def test_a_write_into_git_plumbing_is_refused(client, paper_repo) -> None:
+    before = (paper_repo / ".git" / "config").read_text()
+    resp = client.put("/api/files/.git/config", json={"content": "oops"})
+    assert resp.status_code == 409
+    assert (paper_repo / ".git" / "config").read_text() == before
+
+
+def test_a_guarded_write_can_be_followed_by_another(client, paper_repo) -> None:
+    """The merge pane saves a file, you answer one more change, and save again.
+    The second write is guarded by the fingerprint the first one returned."""
+    from galley.services import files
+
+    first_sha = files.digest((paper_repo / "main.tex").read_text())
+    one = client.put("/api/files/main.tex", json={"content": "one\n", "if_match": first_sha})
+    assert one.status_code == 200
+    two = client.put("/api/files/main.tex", json={"content": "two\n", "if_match": one.json()["sha"]})
+    assert two.status_code == 200
+    stale = client.put("/api/files/main.tex", json={"content": "three\n", "if_match": first_sha})
+    assert stale.status_code == 409
+    assert (paper_repo / "main.tex").read_text() == "two\n"
+
+
+def test_a_crlf_file_matches_the_fingerprint_either_reader_was_given(client, paper_repo) -> None:
+    from galley.services import files
+
+    (paper_repo / "notes.txt").write_bytes(b"a\r\nb\r\n")
+    for seen in ("a\r\nb\r\n", "a\nb\n"):
+        (paper_repo / "notes.txt").write_bytes(b"a\r\nb\r\n")
+        resp = client.put(
+            "/api/files/notes.txt", json={"content": seen, "if_match": files.digest(seen)}
+        )
+        assert resp.status_code == 200, seen
+
+
+def test_a_repository_with_no_commits_opens_and_says_what_it_needs(tmp_path) -> None:
+    """`git init` and nothing else: the page must load, the first commit must
+    be possible from the Git panel, and a session must say why it cannot
+    start rather than fail with an internal error."""
+    import subprocess
+
+    from fastapi.testclient import TestClient
+
+    from galley.app import create_app
+    from galley.config import load
+
+    repo = tmp_path / "fresh"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    for key, value in (("user.email", "t@localhost"), ("user.name", "T")):
+        subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+    (repo / "report.tex").write_text("\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n")
+    path = tmp_path / "galley.toml"
+    path.write_text(
+        f'[paths]\npaper_repo = "{repo}"\nstate_dir = "{tmp_path / "state"}"\n'
+        '[paper]\nmain_branch = "main"\nmain_tex = "report.tex"\n'
+    )
+    with TestClient(create_app(load(path))) as client:
+        assert client.get("/api/branches").json() == []
+        status = client.get("/api/git/status").json()
+        assert status["branch"] == "main" and status["head"] is None
+        config = client.get("/api/config").json()
+        assert "no commits yet" in config["providers"]["claude"]
+        res = client.post("/api/sessions", json={"prompt": "fix it", "start": False})
+        assert res.status_code == 400 and "no commits yet" in res.json()["detail"]
+
+        assert client.post("/api/git/commit", json={"message": "Start", "paths": ["report.tex"]}).status_code == 200
+        assert client.get("/api/config").json()["providers"]["claude"] is None
+
+
+async def test_a_message_sent_while_claude_works_joins_the_turn(client, monkeypatch) -> None:
+    """Steering: the message goes into the running turn rather than being
+    refused, and the log puts it where Claude read it."""
+    from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, UserMessage
+
+    heard: list[str] = []
+    release = asyncio.Event()
+
+    async def fake_query(prompt, options):
+        assert options.extra_args.get("replay-user-messages", "") is None
+        stream = aiter(prompt)
+        first = (await anext(stream))["message"]["content"]
+        yield UserMessage(first)  # the CLI repeats each prompt it takes
+        yield AssistantMessage([TextBlock("Working on it.")], model="m")
+        await release.wait()
+        said = (await anext(stream))["message"]["content"]
+        heard.append(said)
+        yield UserMessage(said)
+        yield AssistantMessage([TextBlock("Changed course.")], model="m")
+        yield ResultMessage(
+            subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
+            num_turns=2, session_id="c-1",
+        )
+        # The stream ends once nothing is owed, and that ends the turn.
+        assert await anext(stream, None) is None
+
+    monkeypatch.setattr("galley.services.agent.query", fake_query)
+    row = client.post("/api/sessions", json={"prompt": "do the long thing"}).json()
+    await asyncio.sleep(0.05)
+    reply = client.post(f"/api/sessions/{row['id']}/message", json={"text": "skip section 3"}).json()
+    assert reply["how"] == "steered"
+    release.set()
+    row = await _settled(client, row["id"])
+
+    assert row["status"] == "idle" and heard == ["skip section 3"]
+    log = [(e["kind"], e["payload"]) for e in client.app.state.db.session_events(row["id"])]
+    prompts = [p for kind, p in log if kind == "prompt"]
+    assert prompts == [
+        {"text": "do the long thing"},
+        {"text": "skip section 3", "while_working": True},
+    ]
+    texts = [p["text"] for kind, p in log if kind == "text"]
+    assert texts == ["Working on it.", "Changed course."], "the echo is not shown as text"
+
+
+async def test_a_message_to_a_working_codex_stops_its_turn_and_starts_the_next(client, monkeypatch) -> None:
+    """Codex takes nothing mid-turn, so the turn is stopped — its work
+    committed — and the message is the next one."""
+    from galley.services import codex
+
+    started: list[str] = []
+
+    async def fake_run(cfg, cwd, prompt, thread):
+        started.append(prompt)
+        yield {"kind": "session", "payload": {"subtype": "init", "claude_session_id": "t-1"}}
+        if len(started) == 1:
+            (cwd / "half.tex").write_text("half\n")
+            await asyncio.sleep(3600)
+
+    monkeypatch.setattr(codex, "run", fake_run)
+    monkeypatch.setattr(codex, "available", lambda: True)
+    row = client.post("/api/sessions", json={"prompt": "long", "provider": "codex"}).json()
+    await _until(lambda: len(started) == 1)
+    await asyncio.sleep(0.05)
+    reply = client.post(f"/api/sessions/{row['id']}/message", json={"text": "stop and do this"}).json()
+    assert reply["how"] == "interrupted"
+    row = await _settled(client, row["id"])
+
+    assert started[1] == "stop and do this"
+    ends = [e["payload"] for e in client.app.state.db.session_events(row["id"]) if e["kind"] == "turn_end"]
+    assert ends[0]["stopped"] and ends[0]["steered"] and ends[0]["committed"]

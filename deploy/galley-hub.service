@@ -1,0 +1,25 @@
+# A systemd user service that keeps the Galley hub running while you are logged in.
+#
+#   cp deploy/galley-hub.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now galley-hub
+#
+# Stop it with `systemctl --user disable --now galley-hub`. It assumes the
+# install in deploy/install.sh; edit PATH if codex or latexmk live elsewhere.
+
+[Unit]
+Description=Galley hub: every repository on this machine, each in its own Galley
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/galley/venv/bin/galley hub --port 8120
+Restart=on-failure
+RestartSec=3
+# The agents must use your subscriptions, never per-token API billing.
+UnsetEnvironment=ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CODEX_API_KEY
+# git, latexmk, codex and the Claude CLI must be on this PATH. nvm installs
+# codex under ~/.nvm; name that directory here if you use it.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target

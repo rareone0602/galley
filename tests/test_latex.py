@@ -30,6 +30,30 @@ def only(problems, severity):
 
 
 @needs_latexmk
+@pytest.mark.skipif(shutil.which("lualatex") is None, reason="LuaLaTeX is not installed")
+def test_the_project_can_select_lualatex(tmp_path) -> None:
+    (tmp_path / ".latexmkrc").write_text("$pdf_mode = 4;\n")
+    (tmp_path / "main.tex").write_text(
+        "\\documentclass{article}\n\\usepackage{fontspec}\n\\begin{document}\n"
+        "\\directlua{tex.sprint('Built with LuaLaTeX.')}\n\\end{document}\n"
+    )
+    result = latex.compile_pdf(tmp_path, "main.tex", tmp_path / "out")
+    assert result.ok, result.log_tail
+    assert result.pdf is not None and result.pdf.exists()
+
+
+@needs_latexmk
+def test_a_project_without_build_setup_keeps_the_pdftex_default(tmp_path) -> None:
+    (tmp_path / "main.tex").write_text(
+        "\\documentclass{article}\n\\begin{document}\n"
+        "\\ifdefined\\directlua\\errmessage{Expected pdfTeX}\\fi\n"
+        "A plain paper.\n\\end{document}\n"
+    )
+    result = latex.compile_pdf(tmp_path, "main.tex", tmp_path / "out")
+    assert result.ok, result.log_tail
+
+
+@needs_latexmk
 def test_a_clean_paper_compiles_and_reports_nothing(tmp_path) -> None:
     (tmp_path / "ok.tex").write_text(
         "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n"

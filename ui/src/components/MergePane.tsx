@@ -20,6 +20,18 @@ import {
 /** One step you can take back: what you did, and the answers you did it to. */
 type Step = { says: string; decisions: Decisions }
 
+/** Answers given so far, per branch, kept while the pane is not on screen.
+ *
+ * The pane is unmounted whenever you leave the Review tab, and its answers
+ * went with it: thirty sentences decided, one click on the Editor tab, and
+ * nothing to Save. They come back only onto the very diff they were given
+ * against — the same branch state and the same fingerprint of every file of
+ * yours — because an answer is keyed by the position of a change, and a
+ * different diff would put it on a different sentence. */
+const kept = new Map<string, { at: string; decisions: Decisions; past: Step[] }>()
+const fingerprintOf = (state: string, files: FileDiff[]) =>
+  [state, ...files.map((f) => `${f.path}:${f.sha}`)].join('|')
+
 /**
  * Review a branch's draft the way Diffchecker shows a comparison: your text on
  * the left, theirs on the right, changed passages tinted, the exact words that
@@ -92,7 +104,7 @@ export default function MergePane({
   const [busy, setBusy] = useState(false)
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (resume = false) => {
     setBusy(true)
     try {
       const body = await api.diff(branch)
@@ -112,8 +124,12 @@ export default function MergePane({
       setReadAt(body.state)
       setOverview(body.files.length > 1)
       setDisk(Object.fromEntries(body.files.map((f) => [f.path, yoursFor(f.ops)])))
-      setDecisions({})
-      setPast([])
+      const at = fingerprintOf(body.state, body.files)
+      const before = resume ? kept.get(branch) : undefined
+      if (!before || before.at !== at) kept.delete(branch)
+      setKeptAt(at)
+      setDecisions(before?.at === at ? before.decisions : {})
+      setPast(before?.at === at ? before.past : [])
       setEditing(null)
       setActive(0)
       setCursor(0)
@@ -129,8 +145,16 @@ export default function MergePane({
   }, [branch])
 
   useEffect(() => {
-    void reload()
+    void reload(true)
   }, [reload])
+
+  const [keptAt, setKeptAt] = useState<string | null>(null)
+  useEffect(() => {
+    if (keptAt === null) return
+    const answered = Object.values(decisions).some((a) => Object.keys(a).length > 0)
+    if (answered) kept.set(branch, { at: keptAt, decisions, past })
+    else kept.delete(branch)
+  }, [branch, keptAt, decisions, past])
 
   const file = files[active] ?? null
   const changes = useMemo(() => (file ? changesIn(file) : []), [file])
@@ -192,7 +216,7 @@ export default function MergePane({
   function answerOne(id: number, answer: Answer, andStepOn: boolean) {
     const at = positions.get(id)
     if (at === undefined) return
-    remember(`${answer.kind === 'theirs' ? 'took theirs' : 'kept yours'} on change ${at + 1}`)
+    remember(`${answer.kind === 'theirs' ? 'accepted' : 'rejected'} change ${at + 1}`)
     record('review.decide', { answer: answer.kind, bulk: false })
     put(id, answer)
     if (andStepOn) goTo(at + 1)
@@ -212,7 +236,7 @@ export default function MergePane({
     const settled = every.filter((op) => already[op.id]?.kind !== 'rewrite')
     const rewritten = every.length - settled.length
     remember(
-      `${kind === 'theirs' ? 'took theirs' : 'kept yours'} on ${settled.length} changes in ` +
+      `${kind === 'theirs' ? 'accepted' : 'rejected'} ${settled.length} changes in ` +
         `${short(path)}${rewritten ? `, leaving ${rewritten} rewritten` : ''}`,
     )
     const bulk: Answers = { ...already }
@@ -297,6 +321,9 @@ export default function MergePane({
     // While the plan is up, the review keys would be changing the very thing
     // it is describing.
     if (planning && action !== 'close') return
+    // On the file list no file is open, and the per-change keys used to answer
+    // the first file in the list, out of sight.
+    if (overview && action !== 'save' && action !== 'undo' && action !== 'close') return
 
     switch (action) {
       case 'next':
@@ -353,8 +380,12 @@ export default function MergePane({
         // The fingerprint the diff was read at. If you went back to the editor
         // and typed a sentence into this file while the review was open, the
         // backend refuses rather than overwriting it, and says so.
-        await api.writeFile(item.path, item.text, item.sha)
+        const res = await api.writeFile(item.path, item.text, item.sha)
         setDisk((prev) => ({ ...prev, [item.path]: item.text }))
+        // The file on disk is now this text, so a second Save in the same
+        // sitting must be measured against it — not against the fingerprint
+        // the diff was read at, which every later write would fail with 409.
+        setFiles((prev) => prev.map((f) => (f.path === item.path ? { ...f, sha: res.sha } : f)))
         onSaved(item.path)
         done.push(item.path)
       }
@@ -387,7 +418,7 @@ export default function MergePane({
   if (!files.length)
     return (
       <div className="empty">
-        {busy ? 'Reading the diff…' : `Nothing has changed on ${branch} yet.`}
+        {busy ? 'reading the diff…' : `Nothing has changed on ${branch} yet.`}
       </div>
     )
 
@@ -402,7 +433,7 @@ export default function MergePane({
         <div className="notice warn merge-saved">
           {theirs} has changed {branch} since you opened this.{' '}
           <button className="tiny" onClick={() => void reload()}>
-            Reload
+            reload
           </button>
         </div>
       )}
@@ -416,22 +447,22 @@ export default function MergePane({
       <div className="merge">
         <div className="merge-bar">
           <span className="where">
-            Reviewing <strong>{theirs}</strong>
+            reviewing <strong>{theirs}</strong>
           </span>
           <span className="grow" />
           <span className="muted small">
             {everywhere.total - everywhere.open} of {everywhere.total} answered
           </span>
           <button className="tiny" onClick={() => void reload()} disabled={busy}>
-            Reload
+            reload
           </button>
           <button
             className="tiny primary"
             onClick={() => setPlanning(true)}
             disabled={busy || !writes.length}
-            title={`What Save would write (${chordFor('save')})`}
+            title={`See what accepting writes into your files, then write it (${chordFor('save')})`}
           >
-            Save…
+            apply…
           </button>
         </div>
         {notices}
@@ -458,14 +489,14 @@ export default function MergePane({
       </div>
     )
 
-  if (!file) return <div className="empty">Nothing to read in this file.</div>
+  if (!file) return <div className="empty">nothing to read in this file.</div>
 
   return (
     <div className="merge">
       <div className="merge-bar">
         {files.length > 1 && (
           <button className="tiny" onClick={() => setOverview(true)} title="Back to the file list">
-            ← Files
+            ← files
           </button>
         )}
         <div className="filepicker">
@@ -491,10 +522,10 @@ export default function MergePane({
         <span className="grow" />
         <div className="seg">
           <button className={view === 'split' ? 'on' : ''} onClick={() => setView('split')}>
-            Side by side
+            side by side
           </button>
           <button className={view === 'inline' ? 'on' : ''} onClick={() => setView('inline')}>
-            Inline
+            inline
           </button>
         </div>
         <button
@@ -505,7 +536,7 @@ export default function MergePane({
           ?
         </button>
         <button className="tiny" onClick={() => void reload()} disabled={busy}>
-          Reload
+          reload
         </button>
       </div>
 
@@ -528,10 +559,10 @@ export default function MergePane({
         </button>
         {changes.length ? (
           <span className="where">
-            Change <strong>{cursor + 1}</strong> of {changes.length}
+            change <strong>{cursor + 1}</strong> of {changes.length}
             <span className="muted"> · </span>
             <span className="muted small">
-              {counts.taken} taken · {counts.rewritten} rewritten · {counts.kept} kept ·{' '}
+              {counts.taken} accepted · {counts.rewritten} rewritten · {counts.kept} rejected ·{' '}
               {counts.open} to go
             </span>
           </span>
@@ -549,17 +580,17 @@ export default function MergePane({
           className="tiny"
           onClick={() => answerAll('theirs')}
           disabled={!changes.length}
-          title={`Take theirs for this whole file (${chordFor('theirsAll')})`}
+          title={`Accept every change in this file, leaving your rewrites (${chordFor('theirsAll')})`}
         >
-          Take all
+          accept all
         </button>
         <button
           className="tiny"
           onClick={() => answerAll('keep')}
           disabled={!changes.length}
-          title={`Keep yours for this whole file (${chordFor('keepAll')})`}
+          title={`Reject every change in this file, leaving your rewrites (${chordFor('keepAll')})`}
         >
-          Keep all
+          reject all
         </button>
         <button
           className="tiny"
@@ -571,15 +602,15 @@ export default function MergePane({
               : 'Nothing to undo'
           }
         >
-          Undo
+          undo
         </button>
         <button
           className="tiny primary"
           onClick={() => setPlanning(true)}
           disabled={busy}
-          title={`What Save would write (${chordFor('save')})`}
+          title={`See what accepting writes into your files, then write it (${chordFor('save')})`}
         >
-          Save…
+          apply…
         </button>
       </div>
 
@@ -604,7 +635,7 @@ export default function MergePane({
         <div className={`diff ${view}`} ref={setScroller}>
           {view === 'split' && (
             <div className="diff-head">
-              <div className="col-head yours">Yours — {file.path}</div>
+              <div className="col-head yours">yours — {file.path}</div>
               <div className="col-head gutter" />
               <div className="col-head theirs">{theirs} proposes</div>
             </div>

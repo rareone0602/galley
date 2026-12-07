@@ -299,3 +299,24 @@ def test_the_sync_route_answers_a_missing_remote_rather_than_failing(client) -> 
     assert resp.status_code == 200
     body = resp.json()
     assert not body["ok"] and body["step"] == "precondition"
+
+
+def test_continue_stages_what_you_resolved_and_names_what_you_did_not(
+    published, paper_repo: Path, git_helper, other_writer
+) -> None:
+    """Resolving a conflict in the editor is writing the file and nothing else,
+    so Continue has to do the staging. It used to refuse "still conflicted"
+    for ever, because nothing in Galley ever ran `git add`."""
+    other_writer("their rewrite of the abstract\n", "their wording")
+    _commit(paper_repo, git_helper, "my rewrite of the abstract\n", "my wording")
+    assert publish.sync(published).conflicts == ["main.tex"]
+
+    still = publish.continue_rebase(published)
+    assert not still.ok and still.conflicts == ["main.tex"]
+    assert "conflict markers" in still.message
+
+    (paper_repo / "main.tex").write_text("the rewrite we settled on\n")
+    done = publish.continue_rebase(published)
+    assert done.ok, done.message
+    assert publish.status(published)["conflicts"] == []
+    assert git_helper(paper_repo, "log", "-1", "--format=%s").strip() == "my wording"

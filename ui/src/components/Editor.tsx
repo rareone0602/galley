@@ -32,6 +32,7 @@ import { api, type FileBody, type Selection } from '../api'
 import { completionKind, latexCompletion } from '../editor/completion'
 import { languageFor } from '../editor/languages'
 import { record } from '../usage'
+import { attach, flush, schedule } from './editor/autosave'
 import {
   CLEAN,
   type SaveStatus,
@@ -42,23 +43,15 @@ import {
   updateBuffer,
 } from './editor/buffers'
 
-/* Overleaf's own source editor is CodeMirror 6, so this is the same editor,
- * with the modes from @codemirror/legacy-modes rather than their Lezer
- * grammars. Colours follow their light theme: commands green, maths blue,
- * comments grey.
- *
- * One palette serves every language rather than one palette per mode, because
- * what is being coloured is a tag and not a language — a comment is the same
- * thing in Python as it is in LaTeX, and two palettes would be two owners for
- * the question of what colour it is. The second block below is the tags the
- * other modes reach for; of those, LaTeX emits only `number`, inside maths,
- * where blue is what the surrounding maths already is. */
+/* CodeMirror uses the house inks while keeping source text in system monospace.
+ * The same semantic palette serves every language so a comment or keyword
+ * remains recognizable when switching between LaTeX, scripts, and configs. */
 const syntaxColours = HighlightStyle.define([
   { tag: t.tagName, color: 'var(--green-60)' },        // \command, and <div>
   { tag: t.bracket, color: 'var(--neutral-60)' },
   { tag: t.atom, color: 'var(--blue-50)' },            // $ maths $, and true
   { tag: t.string, color: 'var(--blue-50)' },
-  { tag: t.comment, color: 'var(--neutral-50)', fontStyle: 'italic' },
+  { tag: t.comment, color: 'var(--neutral-50)' },
   { tag: t.keyword, color: 'var(--green-60)', fontWeight: '600' },
   { tag: t.variableName, color: 'var(--content-primary)' },
   { tag: t.className, color: 'var(--yellow-50)' },
@@ -98,9 +91,9 @@ const galleyTheme = EditorView.theme({
     paddingRight: '4px',
   },
   '.cm-activeLineGutter': { backgroundColor: 'var(--bg-secondary)', color: 'var(--content-secondary)' },
-  '.cm-activeLine': { backgroundColor: 'rgba(9, 136, 66, 0.04)' },
+  '.cm-activeLine': { backgroundColor: 'var(--active-line)' },
   '.cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection': {
-    backgroundColor: 'rgba(9, 136, 66, 0.18) !important',
+    backgroundColor: 'var(--selection) !important',
   },
   '.cm-selectionMatch': { backgroundColor: 'var(--yellow-10)' },
   '&.cm-focused': { outline: 'none' },
@@ -193,12 +186,18 @@ let lastOpened: string | null = null
  *  transaction is the fix: whoever is listening, a reload is not an edit. */
 const RELOADING = Annotation.define<boolean>()
 
+/** The last jump from the PDF that has landed. Module-level, because the
+ *  editor is unmounted with its tab and the gesture must not land again when it
+ *  comes back. */
+let landedJump: number | null = null
+
 export default function Editor({
   path,
   reloadKey,
   onDirtyChange,
   onSaved,
   onAsk,
+  agentName = 'Claude',
   busy,
   jumpTo,
   onShowInPdf,
@@ -207,9 +206,14 @@ export default function Editor({
 }: {
   path: string | null
   reloadKey: number
-  onDirtyChange: (path: string, dirty: boolean) => void
+  /** Whether this file has text that could not be written — a failed write,
+   *  or a file that changed on disk underneath it. Text merely on its way to
+   *  disk is not worth a mark: it lands within the second. */
+  onDirtyChange: (path: string, stuck: boolean) => void
   onSaved: (path: string) => void
   onAsk: (selection: Selection, instruction: string) => Promise<void>
+  /** The agent a new session runs, as it is named on screen. */
+  agentName?: string
   busy: boolean
   /** A line to put the cursor on, from double-clicking the PDF. */
   jumpTo?: { path: string; line: number; nonce: number } | null
@@ -219,8 +223,8 @@ export default function Editor({
    *  you type rather than on save, because the pane is there to be watched
    *  while you write. */
   onText?: (path: string, text: string) => void
-  /** Ctrl-S pressed somewhere else in the workbench. A changing number rather
-   *  than a boolean, so two presses in a row are two saves. */
+  /** Ctrl-S pressed somewhere else in the workbench: write now rather than
+   *  in a moment. A changing number, so two presses are two writes. */
   saveNow?: number
 }) {
   const [host, setHost] = useState<HTMLDivElement | null>(null)
@@ -259,10 +263,6 @@ export default function Editor({
   showInPdf.current = onShowInPdf
   reportText.current = onText
 
-  /* Read from the store during the render because every change to it happens
-   * beside a state change here, so there is always a render to carry it. */
-  const unsavedElsewhere = unsavedPaths().filter((other) => other !== path)
-
   /* Every keystroke redraws the preview, and a paragraph of Markdown is a
    * hundred of them. A short wait collapses a burst of typing into one draw,
    * which is the difference between a pane that keeps up and one that stutters
@@ -280,45 +280,34 @@ export default function Editor({
   }, [])
   useEffect(() => () => window.clearTimeout(textTimer.current ?? undefined), [])
 
-  const save = useCallback(async () => {
-    const v = view.current
-    const rel = pathRef.current
-    if (!v || !rel || !bufferFor(rel)) return
-    const written = v.state.doc.toString()
-    try {
-      const res = await api.writeFile(rel, written)
-      record('file.save', { path: rel, bytes: res.bytes })
-      /* Typing carries on during the write. The file now holds `written`, so
-       * that is what the buffer is measured against, and anything added since
-       * is still unsaved. */
-      const live =
-        view.current === v && pathRef.current === rel ? v.state.doc.toString() : written
-      const next: SaveStatus = {
-        dirty: live !== written,
-        savedAt: Date.now(),
-        savedBytes: res.bytes,
-        changedOnDisk: false,
-      }
-      updateBuffer(rel, { saved: written, diskText: null, status: next })
+  /* Where the autosave reads the text and reports back. Set on every render,
+   * so it always reaches the editor on screen; see `./editor/autosave`. */
+  attach({
+    text: (rel) =>
+      view.current && pathRef.current === rel
+        ? view.current.state.doc.toString()
+        : bufferFor(rel)?.state.doc.toString(),
+    status: (rel, next) => {
       if (pathRef.current === rel) setStatus(next)
-      reportDirty.current(rel, next.dirty)
-      setError(null)
-      reportSaved.current(rel)
-    } catch (e) {
-      record('error.shown', { where: 'editor', reason: 'save' })
-      setError(String(e))
-    }
+      reportDirty.current(rel, next.failed !== null || next.changedOnDisk)
+    },
+    saved: (rel) => reportSaved.current(rel),
+  })
+
+  /** Write the file on screen now. */
+  const save = useCallback(() => {
+    const rel = pathRef.current
+    if (rel) void flush(rel)
   }, [])
 
-  /* Ctrl-S from anywhere else in the workbench. The keymap below has the same
-   * chord and wins whenever the caret is in the text; this is the same action
-   * arriving from the file rail, the preview pane, or the ask box — anywhere
-   * you might be standing when you reach for it. */
+  /* Ctrl-S from anywhere else in the workbench. Nothing needs it — typing is
+   * saving — but the hand reaches for it anyway, and it should do the obvious
+   * thing rather than offer to download the page. */
   const lastSaveNow = useRef(saveNow)
   useEffect(() => {
     if (saveNow === undefined || saveNow === lastSaveNow.current) return
     lastSaveNow.current = saveNow
-    void save()
+    save()
   }, [saveNow, save])
 
   /** Overleaf's arrow: put the line the cursor is on up on the printed page.
@@ -422,7 +411,7 @@ export default function Editor({
               key: 'Mod-s',
               preventDefault: true,
               run: () => {
-                void save()
+                save()
                 return true
               },
             },
@@ -446,8 +435,8 @@ export default function Editor({
                   const next = { ...buffer.status, dirty }
                   updateBuffer(rel, { status: next })
                   setStatus(next)
-                  reportDirty.current(rel, dirty)
                 }
+                if (dirty) schedule(rel)
               }
               // Accepting a completion is a decision worth recording. The
               // keystrokes that led to it are nobody's business.
@@ -502,11 +491,14 @@ export default function Editor({
     }
   }, [fontSize])
 
-  /* The rail's unsaved marks are the parent's state; the buffers are ours.
-   * Leaving the Editor tab unmounts this component, so on the way back it says
-   * again which files have work in them. */
+  /* The rail's marks are the parent's state; the buffers are ours. Leaving
+   * the editor unmounts this component, so on the way back it says again which
+   * files are stuck. */
   useEffect(() => {
-    for (const unsaved of unsavedPaths()) reportDirty.current(unsaved, true)
+    for (const rel of unsavedPaths()) {
+      const status = bufferFor(rel)?.status
+      if (status?.failed || status?.changedOnDisk) reportDirty.current(rel, true)
+    }
   }, [])
 
   // -- build the editor once the host element exists --------------------
@@ -518,7 +510,10 @@ export default function Editor({
       // The buffer is only worth keeping if it is current, and this is the
       // last moment the view exists: leaving the Editor tab lands here.
       const rel = pathRef.current
-      if (rel && bufferFor(rel)) updateBuffer(rel, { state: v.state, scroll: v.scrollSnapshot() })
+      if (rel && bufferFor(rel)) {
+        updateBuffer(rel, { state: v.state, scroll: v.scrollSnapshot() })
+        void flush(rel)
+      }
       v.destroy()
       view.current = null
     }
@@ -588,9 +583,12 @@ export default function Editor({
         reportDirty.current(rel, false)
         return
       }
-      const status = { ...remembered.status, changedOnDisk: true }
-      updateBuffer(rel, { diskText: disk, status, meta: body })
-      setStatus(status)
+      // Text of yours is still on its way to disk, so the two differ for now.
+      // Its write is guarded: if the file really did move underneath it, the
+      // server refuses and the bar asks which version to keep.
+      updateBuffer(rel, { meta: body })
+      setStatus(remembered.status)
+      void flush(rel)
     },
     [makeState, showState],
   )
@@ -638,9 +636,11 @@ export default function Editor({
       })
     return () => {
       stale = true
-      // On the way out, the buffer takes over from the view.
+      // On the way out, the buffer takes over from the view, and whatever
+      // was waiting to be written is written now.
       if (view.current === v && bufferFor(path)) {
         updateBuffer(path, { state: v.state, scroll: v.scrollSnapshot() })
+        void flush(path)
       }
     }
   }, [path, reloadKey, host, makeState, reconcile, showState])
@@ -654,10 +654,15 @@ export default function Editor({
   }, [path, file, pushText])
 
   // The file is opened by the parent; this puts the cursor on the line and
-  // holds it in the middle of the view, the way a jump should land.
+  // holds it in the middle of the view, the way a jump should land. Once per
+  // gesture: `file` changes on every re-read — a save, a merge, coming back to
+  // the tab — and each one used to pull the cursor back to the last line the
+  // PDF was double-clicked on, so the next keystroke landed there.
   useEffect(() => {
     const v = view.current
     if (!v || !jumpTo || jumpTo.path !== path || !file) return
+    if (jumpTo.nonce === landedJump) return
+    landedJump = jumpTo.nonce
     const total = v.state.doc.lines
     const line = v.state.doc.line(Math.min(Math.max(jumpTo.line, 1), total))
     v.dispatch({
@@ -676,19 +681,15 @@ export default function Editor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jumpTo?.nonce, path, file])
 
-  /** Take the file on disk, losing the unsaved buffer. Deliberately undoable:
+  /** Take the file on disk over your text. Undoable rather than confirmed:
    *  the replacement goes into the history, so Ctrl+Z brings yours back. */
   function takeDisk() {
     const v = view.current
     const rel = pathRef.current
     const buffer = rel ? bufferFor(rel) : undefined
     if (!v || !rel || !buffer || buffer.diskText === null) return
-    const ok = window.confirm(
-      `${rel} changed on disk. Replace your unsaved changes with the file on disk?\n\nCtrl+Z brings yours back.`,
-    )
-    if (!ok) return
     record('file.reload_from_disk', { path: rel })
-    const next = { ...buffer.status, dirty: false, changedOnDisk: false }
+    const next = { ...buffer.status, dirty: false, changedOnDisk: false, failed: null }
     updateBuffer(rel, { saved: buffer.diskText, diskText: null, status: next })
     v.dispatch({
       changes: { from: 0, to: v.state.doc.length, insert: buffer.diskText },
@@ -697,6 +698,19 @@ export default function Editor({
     updateBuffer(rel, { state: v.state })
     setStatus(next)
     reportDirty.current(rel, false)
+  }
+
+  /** The other answer to "changed on disk": yours wins, and is written over
+   *  it. The disk's version becomes the one the write is guarded against. */
+  function keepMine() {
+    const rel = pathRef.current
+    const buffer = rel ? bufferFor(rel) : undefined
+    if (!rel || !buffer || buffer.diskText === null) return
+    const next = { ...buffer.status, dirty: true, changedOnDisk: false }
+    updateBuffer(rel, { saved: buffer.diskText, diskText: null, status: next })
+    setStatus(next)
+    reportDirty.current(rel, false)
+    void flush(rel)
   }
 
   async function ask() {
@@ -743,38 +757,43 @@ export default function Editor({
 
   return (
     <div className="editor-wrap">
-      <div className={`editor-bar${status.dirty ? ' unsaved' : ''}`}>
+      <div className="editor-bar">
         <span className="path mono" title={path ?? undefined}>
           {path ?? 'no file open'}
         </span>
-        {status.dirty && <span className="badge amber">unsaved</span>}
-        {status.savedAt !== null && (
-          <span
-            className="muted small"
-            title={
-              status.savedBytes === null
-                ? undefined
-                : `${status.savedBytes.toLocaleString()} bytes written`
-            }
-          >
-            {status.dirty ? 'last saved' : 'saved'} {clock(status.savedAt)}
-          </span>
-        )}
-        {status.changedOnDisk && (
+        {/* One word for where your text is. Typing is saving, so the only
+            states worth a word are "on its way", "there", and the two in
+            which it is not there and you have to do something. */}
+        {status.changedOnDisk ? (
           <>
-            <span className="badge amber on-disk">changed on disk</span>
+            <span className="save-state bad">changed on disk</span>
             <button
               className="tiny"
-              title="Replace your unsaved changes with the file on disk; Ctrl+Z brings yours back"
+              title="Something else wrote this file. Show its version instead of yours; Ctrl+Z brings yours back."
               onClick={takeDisk}
             >
-              Reload
+              use the disk version
+            </button>
+            <button
+              className="tiny"
+              title="Write your text over the version on disk"
+              onClick={keepMine}
+            >
+              keep mine
             </button>
           </>
-        )}
-        {readOnly && (
+        ) : status.failed ? (
+          <>
+            <span className="save-state bad" title={status.failed}>
+              not saved
+            </span>
+            <button className="tiny" onClick={save} title={status.failed}>
+              try again
+            </button>
+          </>
+        ) : readOnly ? (
           <span
-            className="muted small"
+            className="save-state"
             title={
               file.truncated
                 ? `${file.bytes.toLocaleString()} bytes on disk — Galley read the front of it`
@@ -785,41 +804,25 @@ export default function Editor({
           >
             read-only · {whyReadOnly}
           </span>
-        )}
-        {plainText && <span className="muted small">plain text</span>}
-        <span className="grow" />
-        {unsavedElsewhere.length > 0 && (
-          <span className="muted small" title={unsavedElsewhere.join('\n')}>
-            {unsavedElsewhere.length} more unsaved
+        ) : status.dirty || status.saving ? (
+          <span className="save-state">saving…</span>
+        ) : status.savedAt !== null ? (
+          <span className="save-state" title={`written at ${clock(status.savedAt)}`}>
+            saved
           </span>
-        )}
-        <span className="muted small hint">select a passage to ask Claude</span>
+        ) : null}
+        {plainText && <span className="save-state">plain text</span>}
+        <span className="grow" />
         {onShowInPdf && !binary && (
           <button
             className="tiny"
             onClick={showCursorInPdf}
             disabled={!path}
-            title="Show this line in the PDF (Ctrl/Cmd+Alt+J)"
+            title="Find this line in the PDF (Ctrl/Cmd+Alt+J)"
           >
-            Show in PDF ›
+            show in PDF
           </button>
         )}
-        <div className="seg" title="Editor font size — Ctrl/Cmd with +, − or 0">
-          <button onClick={() => bumpSize(-1)} disabled={fontSize <= MIN_SIZE}>
-            −
-          </button>
-          <button onClick={() => bumpSize(0)}>{fontSize}px</button>
-          <button onClick={() => bumpSize(1)} disabled={fontSize >= MAX_SIZE}>
-            +
-          </button>
-        </div>
-        <button
-          className="tiny primary"
-          onClick={() => void save()}
-          disabled={!status.dirty || readOnly}
-        >
-          Save
-        </button>
       </div>
 
       {error && <div className="notice bad" style={{ margin: '8px 12px' }}>{error}</div>}
@@ -832,9 +835,9 @@ export default function Editor({
               where a plain sentence belongs — as well as handing a file of
               unknown type to the renderer on Galley's own origin. */}
           {file.type === 'image' ? (
-            <img src={api.blobUrl(path)} alt={path} />
+            <img src={api.blobUrl(path, undefined, reloadKey)} alt={path} />
           ) : path.toLowerCase().endsWith('.pdf') ? (
-            <iframe className="pdf" src={api.blobUrl(path)} title={path} />
+            <iframe className="pdf" src={api.blobUrl(path, undefined, reloadKey)} title={path} />
           ) : (
             <div className="empty small">
               Nothing to show for this one — {file.bytes.toLocaleString()} bytes of{' '}
@@ -848,7 +851,7 @@ export default function Editor({
         <div ref={setHost} className="cm-host" style={path ? undefined : { display: 'none' }} />
         {!path && (
           <div className="empty">
-            Pick a file in the rail to start writing. Select a passage and Claude
+            Pick a file in the rail to start writing. Select a passage and {agentName}
             can propose a rewrite of just that passage.
           </div>
         )}
@@ -862,7 +865,7 @@ export default function Editor({
             }}
             onClick={() => setAsking(true)}
           >
-            <span className="spark">✦</span> Ask Claude
+            ask {agentName}
             <span className="size">· {bubble.size}</span>
           </button>
         )}
@@ -878,7 +881,7 @@ export default function Editor({
               autoFocus
               rows={3}
               value={instruction}
-              placeholder="What should Claude do with this passage?"
+              placeholder={`What should ${agentName} do with this passage?`}
               onChange={(e) => setInstruction(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Escape') {
@@ -891,17 +894,17 @@ export default function Editor({
               }}
             />
             <div className="row">
-              <span className="muted small">Claude drafts on its own branch.</span>
+              <span className="muted small">{agentName} drafts on its own branch.</span>
               <span className="grow" />
               <button className="tiny" onClick={stopAsking}>
-                Cancel
+                cancel
               </button>
               <button
                 className="tiny primary"
                 onClick={() => void ask()}
                 disabled={!instruction.trim() || busy}
               >
-                {busy ? 'Starting…' : 'Ask Claude'}
+                {busy ? 'starting…' : `ask ${agentName}`}
               </button>
             </div>
           </div>

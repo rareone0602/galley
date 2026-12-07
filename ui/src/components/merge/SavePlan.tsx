@@ -23,26 +23,26 @@ export default function SavePlan({
   const grew = writes.reduce((sum, w) => sum + (w.after - w.before), 0)
 
   return (
-    <div className="save-plan" role="dialog" aria-label="What Save will write">
+    <div className="save-plan" role="dialog" aria-label="What applying will write">
       <div className="row">
         <strong>
           {writes.length === 0
-            ? 'Save has nothing to write'
-            : `Save writes ${writes.length === 1 ? 'one file' : `${writes.length} files`}`}
+            ? 'nothing to apply'
+            : `Applying writes ${writes.length === 1 ? 'one file' : `${writes.length} files`}`}
         </strong>
         <span className="grow" />
         <button className="tiny" onClick={onCancel} disabled={busy}>
-          Cancel
+          cancel
         </button>
         <button className="tiny primary" onClick={onWrite} disabled={busy || !writes.length}>
-          {busy ? 'Writing…' : `Write ${writes.length === 1 ? 'it' : `${writes.length} files`}`}
+          {busy ? 'writing…' : `write ${writes.length === 1 ? 'it' : `${writes.length} files`}`}
         </button>
       </div>
 
       {writes.length === 0 ? (
         <div className="muted small">
           Nothing to write: every file would come out exactly as it already is on
-          disk. Take a change, or rewrite one, and it will appear here.
+          disk. Accept a change, or rewrite one, and it will appear here.
         </div>
       ) : (
         <table>
@@ -51,9 +51,9 @@ export default function SavePlan({
               <tr key={write.path}>
                 <td className="mono">{write.path}</td>
                 <td className="counts">
-                  {write.tally.taken} taken
+                  {write.tally.taken} accepted
                   {write.tally.rewritten > 0 && ` · ${write.tally.rewritten} rewritten`}
-                  {write.tally.open > 0 && ` · ${write.tally.open} left open, kept as yours`}
+                  {write.tally.open > 0 && ` · ${write.tally.open} left undecided, kept as yours`}
                 </td>
                 <td className="bytes mono">
                   {write.before.toLocaleString()} → {write.after.toLocaleString()} bytes

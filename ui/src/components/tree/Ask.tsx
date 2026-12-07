@@ -86,7 +86,7 @@ export default function Ask({
         >
           {verb(question)}
         </button>
-        <button onClick={onCancel}>Cancel</button>
+        <button onClick={onCancel}>cancel</button>
       </div>
     </div>
   )
@@ -100,13 +100,13 @@ function verb(question: Question): string {
   switch (question.kind) {
     case 'file':
     case 'folder':
-      return 'Create'
+      return 'create'
     case 'rename':
-      return 'Rename'
+      return 'rename'
     case 'delete':
-      return 'Delete'
+      return 'delete'
     case 'replace':
-      return 'Replace'
+      return 'replace'
   }
 }
 
@@ -126,7 +126,7 @@ function says(question: Question): string {
     case 'folder':
       return `New folder ${inside(question.parent)}`
     case 'rename':
-      return 'New path — change the folder to move it'
+      return 'new path — change the folder to move it'
     case 'delete':
       if (!question.folder)
         return `Delete ${question.path}? Every version you committed stays in git.`

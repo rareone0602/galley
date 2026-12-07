@@ -5,6 +5,11 @@
  * this directory has to change.
  */
 
+/* Keep the published kit in its own layer so its document layouts do not
+   override the workbench's resizable panes. */
+@import url('https://rareone0602.github.io/phy_friends/lib/style/site/notebook.css') layer(house);
+@import url('https://rareone0602.github.io/phy_friends/lib/style/site/pencil.css') layer(house);
+
 @import './tokens.css';
 @import './controls.css';
 @import './shell.css';
@@ -18,3 +23,5 @@
 @import './editor.css';
 @import './merge.css';
 @import './pdf-viewer.css';
+@import './notebook.css';
+@import './workbench.css';

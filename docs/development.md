@@ -60,7 +60,7 @@ galley/
   services/        the work itself: agent, git, worktree, latex, synctex, usage…
   segment/         sentence-granular LaTeX diffing
 ui/src/
-  App.tsx          the shell: panels, tabs, keyboard, what is open
+  App.tsx          the shell: panels, what is open in the middle, keyboard
   api/             one module per area, composed into one `api` object
   components/      one file per pane, with sub-folders where a pane grew parts
   editor/          languages and completion for CodeMirror
@@ -113,6 +113,39 @@ SDK's replacement for the interactive permission prompt, so it is consulted
 started a second helper that way with the rule forbidding it sitting there,
 unconsulted. `decide()` in `galley/services/agent.py` owns the rule; the hook
 and the callback both ask it. If you add a tool or a tier, change `decide`.
+
+**The sandbox can be off while it says it is on.** On Linux Claude Code's
+sandbox needs `bubblewrap` and `socat`. Without them it prints one warning and
+runs every command unsandboxed — found on this machine, where `socat` is
+missing. `sandbox_problem()` in `galley/services/agent.py` checks for both and
+refuses a sandboxed Claude turn instead; the config route shows the same
+sentence beside the disabled choice. Codex's own sandbox needs nothing extra.
+
+With both installed it can still fail the other way: on Ubuntu 24.04 and later
+AppArmor restricts unprivileged user namespaces
+(`kernel.apparmor_restrict_unprivileged_userns = 1`). Bubblewrap starts, but
+Claude Code's seccomp step needs a second namespace inside it, and every
+command fails with "nested userns is capability-restricted" before it runs.
+That is safe but useless, so `sandbox_problem()` reads the knob and refuses
+too. The same error appears for any sandbox nested inside another one, which
+includes running Galley from a sandboxed Claude Code shell.
+
+That is why the default shell is `auto`: Claude runs unsandboxed, in
+`permission_mode="auto"`, and each command is judged by Claude Code's
+classifier after Galley's guard (a PreToolUse hook, so it is asked first) has
+let it through. The classifier judges against what the session was asked, so a
+destructive command the prompt names outright is allowed; it is there for
+overreach, not as a ban list. Its refusals reach the log as
+`permission_denials` on the turn's `result` event. Codex has no classifier,
+so `auto` means `workspace-write` for Codex (`effective_shell`).
+
+**Codex has no hook.** Claude's guard sees every tool call; Codex runs as
+`codex exec --json` and Galley only reads what it did. What confines it is its
+sandbox (`workspace-write`, with `[paths] writable` as `writable_roots`), and the
+rules travel in front of the first prompt of each thread, because Codex has no
+appended system prompt. `/tmp` and `$TMPDIR` stay writable in both sandboxes.
+`services/codex.py` owns the command line and the event translation; the event
+shapes in `tests/test_codex.py` are copied from a real run.
 
 **Name the tools, or the model has no Grep.** Left unset, the CLI's default
 tool set is some thirty tools with `Grep` and `Glob` *not* among them — they sit
@@ -236,6 +269,21 @@ so an edit made in the editor meanwhile was overwritten silently. `PUT
 /api/files/{path}` takes `if_match` (`files.digest` of what the diff read) and
 answers 409. If you add another writer, give it the same guard.
 
+**A message mid-turn needs the turn to take a stream, and to count.** A Claude
+turn hands the SDK an async iterable (`Inbox.stream`) instead of a string, so a
+message sent while it works can be written to the same CLI; the CLI hands it to
+the model after the step under way. The stream must end, or the CLI never
+exits — and ending it at the first result loses a message sent during the last
+few words, which the CLI would have made into one more turn. So the CLI is run
+with `--replay-user-messages`, each prompt it takes comes back, and the stream
+ends at a result only when everything sent has come back. A string-content
+`UserMessage` on the main thread is that echo, never text to show: `normalise`
+used to iterate it a character at a time.
+
+**`qs()` drops `false`.** It skips `undefined`, `null`, `false` and `''`, so
+`qs({ keep_branch: false })` sends nothing and the server's default — keep —
+wins. Deleting a chat kept its branch that way. Spell a false out as a string.
+
 ---
 
 ## Verifying UI work
@@ -321,6 +369,29 @@ paper and never leaves the machine. `galley usage --forget` deletes it.
 - **Behavioural tests only.** A test runs the feature, or pins two live
   authorities against each other. No test greps source text.
 - **Explicit paths when you commit.** Never `git add -A`; never force-push.
-- **British in prose, American in identifiers.** `Tokenisation` in a comment,
-  `tokenization` in a path.
+- **phy's style guide is the standard for words**
+  (<https://rareone0602.github.io/phy_friends/style.html>, §2). Prose a person
+  reads — the README, the docs, the UI's text — is British English, dry and
+  exact. Code is American English and formal: identifiers, comments, docstrings
+  and commit messages. Older comments in British spelling are converted as the
+  code around them changes, not in a sweep.
 - Comments say *why*. The code already says what.
+
+
+## UX work to do
+
+- [ ] Simplify review: remove the extra write-confirmation step and make staged
+  choices, applied changes and the file that will be written clear.
+- [x] Save editor changes automatically, including when switching files or
+  tabs. Show saving, saved and failed states; retain conflict checks.
+  (`ui/src/components/editor/autosave.ts`.) Still open: recovering an edit
+  typed in the last moment before the page itself is closed — the browser's
+  leave-page warning covers it, and nothing restores it.
+- [x] Let a correction reach a running agent and continue the same
+  conversation with its work preserved, for both Claude and Codex.
+  (`AgentService.send`: Claude is told after its current step; Codex is
+  stopped, its work committed, and resumed with the message.)
+- [x] Make the agent workflow clearer: show what is running, what is waiting for
+  a decision and how proposed changes reach the working file. (The rail lists
+  files and chats; the middle shows what you picked; a turn that changed files
+  ends with a link to its changes.)

@@ -47,6 +47,8 @@ def register(app: FastAPI, d: Deps) -> None:
         def build() -> dict:
             started = time.monotonic()
             built = latex.compile_pdf(repo, d.cfg.paper.main_tex, outdir)
+            if source is None and built.ok and built.pdf is not None:
+                latex.place_beside(built.pdf, repo, d.cfg.paper.main_tex)
             result = built.as_dict()
             # A build that failed can be handed to Claude as a request to fix
             # it. Only a real build: the marked-up review below compiles a

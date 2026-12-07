@@ -44,7 +44,25 @@ def main() -> int:
         metavar="DAYS",
         help="delete the record: everything, or everything older than DAYS",
     )
+    hub = sub.add_parser(
+        "hub",
+        help="list every repository on this machine and open any of them",
+        description=(
+            "Serve one page that lists the git repositories under the roots and "
+            "starts a Galley for whichever you open, each on its own port."
+        ),
+    )
+    hub.add_argument("--port", type=int, default=8124, help="the hub's own port")
+    hub.add_argument(
+        "--root",
+        type=Path,
+        action="append",
+        help="where to look for repositories (repeatable; default: your home directory)",
+    )
     args = parser.parse_args()
+
+    if args.command == "hub":
+        return _hub(args)
 
     try:
         cfg = load(args.config)
@@ -89,6 +107,22 @@ def main() -> int:
     from .app import create_app
 
     uvicorn.run(create_app(cfg), host=host, port=port, log_level="info")
+    return 0
+
+
+def _hub(args) -> int:
+    """Serve the hub until interrupted. It stops every Galley it started."""
+    from .hub import Hub, create_app
+
+    roots = [r.expanduser() for r in (args.root or [Path.home()])]
+    url = f"http://127.0.0.1:{args.port}/"
+    # Each Galley the hub starts links back to it from its toolbar.
+    os.environ["GALLEY_HUB_URL"] = url
+    hub = Hub(roots)
+    print(f"galley hub: looking in {', '.join(str(r) for r in roots)}")
+    print(f"galley hub: data in {hub.data}")
+    print(f"galley hub: serving on {url}")
+    uvicorn.run(create_app(hub), host="127.0.0.1", port=args.port, log_level="warning")
     return 0
 
 

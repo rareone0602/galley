@@ -278,6 +278,15 @@ async def main():
 
 async def run(page):
     check("the app loads", await page.until('!!document.querySelector(".ide")', 20))
+    await page.js('document.fonts.ready')
+    check("the house face has loaded", await page.js('[...document.fonts].some(f => f.family === "Shantell Sans" && f.status === "loaded")'))
+    check("the pencil marks have loaded", await page.js('getComputedStyle(document.documentElement).getPropertyValue("--mark-box").includes("url(")'))
+    check("the light sheet uses paper", await page.js('getComputedStyle(document.body).backgroundColor') == 'rgb(251, 249, 243)')
+    await page.shot('style-light')
+    await page.send('Emulation.setEmulatedMedia', features=[{'name': 'prefers-color-scheme', 'value': 'dark'}])
+    check("the dark sheet follows the system", await page.js('getComputedStyle(document.body).backgroundColor') == 'rgb(61, 60, 57)')
+    await page.shot('style-dark')
+    await page.send('Emulation.setEmulatedMedia', features=[{'name': 'prefers-color-scheme', 'value': 'light'}])
     check("the rail lists the project",
           await page.until('!!document.querySelector(\'[data-path="README.md"]\')'))
 
@@ -420,21 +429,26 @@ async def run(page):
     check("and the next file still previews",
           await page.until('!!document.querySelector(".preview-pane")', 5))
 
-    print("\n-- Ctrl-S from outside the text --")
+    print("\n-- typing is saving --")
+    helper = f"{HERE}/project/paper/helper.ts"
     await page.open_file("helper.ts")
     await page.js('document.querySelector(".cm-content").focus()')
     await page.send("Input.insertText", text="// probe\n")
-    check("typing makes the file unsaved",
-          await page.until('!!document.querySelector(".editor-bar .badge.amber")', 5))
-    # Stand somewhere else, the way you do after clicking a file or the PDF.
-    await page.js('document.querySelector(".rail")?.click(); document.activeElement.blur()')
-    check("focus really left the editor",
-          await page.js('document.activeElement?.classList.contains("cm-content")') is not True)
-    await page.ctrl_s()
-    check("Ctrl S still saves",
-          await page.until('!document.querySelector(".editor-bar .badge.amber")', 5))
-    check("and the bar says it saved",
-          "saved" in (await page.js('document.querySelector(".editor-bar")?.textContent') or ""))
+    check("what you type reaches the disk with nothing pressed",
+          await page.until(f'fetch("/api/file?path=helper.ts").then(r => r.json()).then(b => (b.content || "").includes("// probe"))', 5),
+          open(helper, encoding="utf-8").read()[:80])
+    check("and the bar says it is saved",
+          await page.until('document.querySelector(".editor-bar .save-state")?.textContent === "saved"', 5),
+          await page.js('document.querySelector(".editor-bar")?.textContent'))
+    check("there is no Save button to forget",
+          await page.js('![...document.querySelectorAll(".editor-bar button")].some(b => b.textContent.trim() === "save")'))
+    # The case that lost work: type, and open another file within the second.
+    await page.js('document.querySelector(".cm-content").focus()')
+    await page.send("Input.insertText", text="// and straight on\n")
+    await page.open_file("notes.md")
+    await asyncio.sleep(0.8)
+    check("leaving a file the moment you typed still writes it",
+          "// and straight on" in open(helper, encoding="utf-8").read())
 
     # The agent's house style comes from the project, not from Galley: its cwd
     # is this worktree, so a CLAUDE.md at the project root is read every turn
@@ -442,7 +456,7 @@ async def run(page):
     check("the project's own CLAUDE.md reaches the agent's worktree",
           os.path.isfile(f"{REVIEW_TREE}/CLAUDE.md"), f"{REVIEW_TREE}/CLAUDE.md")
 
-    print("\n-- Save is Recompile --")
+    print("\n-- writing is recompiling --")
     if shutil.which("latexmk") is None:
         print("  skip  latexmk is not installed, so there is nothing to rebuild")
     else:
@@ -451,11 +465,13 @@ async def run(page):
     print("\n-- the review pane: rewrite in place, Claude's still beside you --")
     await page.js('[...document.querySelectorAll(".session")]'
                   '.find(r => r.textContent.includes("rewrite two sentences"))?.click()')
+    check("picking a chat opens its conversation",
+          await page.until('!!document.querySelector(".chat .log")', 8))
     clicked = await page.until(
         '(() => { const b = [...document.querySelectorAll(".tabs button")]'
-        '.find(b => b.textContent.startsWith("Review")); if (!b || b.disabled) return false;'
+        '.find(b => b.textContent.trim().toLowerCase().startsWith("changes")); if (!b) return false;'
         ' b.click(); return true })()', 8)
-    check("the review tab opens", clicked)
+    check("and its changes are one click away", clicked)
     check("both changes are listed",
           await page.until('document.querySelectorAll(".drow.change").length === 2', 8))
     check("your sentence and Claude's are side by side",
@@ -506,12 +522,12 @@ async def run(page):
           await page.until('!!document.querySelector(".drow.change.rewritten")', 5))
 
     await page.ctrl_s()
-    check("Ctrl S inside the box shows the save plan, not the browser's",
+    check("Ctrl S inside the box shows what applying writes, not the browser's",
           await page.until('!!document.querySelector(".save-plan")', 5))
     check("the plan names the file it would write",
           "main.tex" in (await page.js('document.querySelector(".save-plan")?.textContent') or ""))
-    await page.js('[...document.querySelectorAll(".save-plan button")].find(b=>b.textContent.startsWith("Write")).click()')
-    check("Save writes it",
+    await page.js('[...document.querySelectorAll(".save-plan button")].find(b=>b.textContent.trim().toLowerCase().startsWith("write")).click()')
+    check("applying writes it",
           await page.until('!!document.querySelector(".save-plan") === false', 8))
 
     await page.open_file("main.tex")
@@ -524,17 +540,15 @@ async def run(page):
     # new file's text was then written under the old file's name. The rail
     # showed the dot, the browser asked "leave site?" on every close, and
     # renaming or deleting that file was refused until you saved it again.
-    check("nothing you saved is still marked unsaved",
+    check("no file is marked as stuck",
           await page.js('[...document.querySelectorAll(".dirty")].length') == 0,
           await page.js('[...document.querySelectorAll(".dirty")]'
                         '.map(d => d.closest("[data-path]")?.dataset.path).join(", ")'))
 
-    print("\n-- the chat pane: what a session costs, and the two ways out of one --")
-    clicked = await page.until(
-        '(() => { const b = [...document.querySelectorAll(".tabs button")]'
-        '.find(b => b.textContent.startsWith("Chat")); if (!b || b.disabled) return false;'
-        ' b.click(); return true })()', 8)
-    check("the chat tab opens", clicked)
+    print("\n-- the chat: the conversation, the box, and the way out of one --")
+    await page.js('[...document.querySelectorAll(".session")]'
+                  '.find(r => r.textContent.includes("rewrite two sentences"))?.click()')
+    check("the conversation opens", await page.until('!!document.querySelector(".chat .log")', 8))
     check("the conversation is there",
           await page.until('document.querySelectorAll(".log .ev.text").length > 40', 8))
 
@@ -568,27 +582,41 @@ async def run(page):
     check("scrolling up stays scrolled up",
           await page.js('document.querySelector(".log").scrollTop') == 0)
 
-    check("it offers to compact the conversation",
-          await page.until('!!document.querySelector(".log-foot .compact")', 5))
-    # The seeded session has never had a turn, so there is nothing to fold.
-    # The button must say that rather than let the click fail.
-    check("but not before the first turn, and it says so",
-          await page.js('(() => { const b = document.querySelector(".log-foot .compact");'
-                        ' return !!b && b.disabled && /first turn/.test(b.title) })()'),
-          await page.js('document.querySelector(".log-foot .compact")?.title'))
-    # Removing a session is the one click that cannot be taken back from
-    # inside Galley: the worktree goes, and an unsaved review with it.
-    await page.js('window.confirm = () => false')
-    await page.js('[...document.querySelectorAll(".rail-foot button")]'
-                  '.find(b => b.textContent.startsWith("Remove"))?.click()')
+    check("the box to write in is there, not greyed out",
+          await page.js('(() => { const t = document.querySelector(".composer textarea");'
+                        ' return !!t && !t.disabled })()'))
+    # The seeded session has never had a turn, so there is nothing to fold,
+    # and a button that could only fail is not offered.
+    check("compact is not offered before the first turn",
+          await page.js('![...document.querySelectorAll(".composer button")]'
+                        '.some(b => b.textContent.trim().startsWith("compact"))'))
+    await page.shot("chat")
+    # Deleting a chat is the one thing here that cannot be undone: it is a
+    # right-click, then a question that says what goes with it.
+    await page.js('(() => { const r = [...document.querySelectorAll(".session")]'
+                  '.find(r => r.textContent.includes("rewrite two sentences"));'
+                  ' const b = r.getBoundingClientRect();'
+                  ' r.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true,'
+                  ' clientX: b.left + 20, clientY: b.top + 10})) })()')
+    check("right-clicking a chat offers to delete it",
+          await page.until('[...document.querySelectorAll(".tree-menu button")]'
+                           '.some(b => b.textContent.startsWith("delete"))', 5))
+    await page.js('[...document.querySelectorAll(".tree-menu button")]'
+                  '.find(b => b.textContent.startsWith("delete")).click()')
+    check("and asks first, saying what goes with it",
+          await page.until('/copy of the paper/.test(document.querySelector(".dialog")?.textContent || "")', 5))
+    await page.shot("delete-chat")
+    await page.js('[...document.querySelectorAll(".dialog button")].find(b => b.textContent === "cancel").click()')
     await asyncio.sleep(0.6)
-    check("Remove asks first, and no leaves the session where it was",
+    check("cancel leaves the chat where it was",
           await page.js('[...document.querySelectorAll(".session")]'
                         '.filter(r => r.textContent.includes("rewrite two sentences")).length') == 1)
-    await page.shot("chat")
 
     print("\n-- work another agent left on a branch --")
     await review_another_agents_branch(page)
+
+    print("\n-- a branch a deleted chat left behind --")
+    await clear_a_branch_left_by_a_deleted_chat(page)
 
     print("\n-- a build that fails, and the button that hands it to Claude --")
     if shutil.which("latexmk") is None:
@@ -596,7 +624,58 @@ async def run(page):
     else:
         await run_a_failing_build(page)
 
+    print("\n-- files changed outside Galley --")
+    repo = os.path.join(HERE, 'project', 'paper')
+    vanished = os.path.join(repo, 'external-note.txt')
+    with open(vanished, 'w') as f:
+        f.write('A note.\n')
+    subprocess.run(['git', '-C', repo, 'add', 'external-note.txt'], check=True)
+    check("an external file appears without reloading the page",
+          await page.until("!!document.querySelector('[data-path=\"external-note.txt\"]')", 12))
+    os.unlink(vanished)
+    check("an external deletion disappears without committing",
+          await page.until("!document.querySelector('[data-path=\"external-note.txt\"]')", 12))
+
     check("nothing complained in the console", not page.noise, "; ".join(page.noise[:4]))
+
+
+async def clear_a_branch_left_by_a_deleted_chat(page):
+    """Chats deleted before deleting took the branch left it under "other
+    branches", and nothing on the rail could remove it. Deleting with the
+    branch kept is how such a chat was deleted then."""
+    branch = await page.js(
+        '(async () => { const r = await fetch("/api/sessions", {method: "POST",'
+        ' headers: {"Content-Type": "application/json"},'
+        ' body: JSON.stringify({prompt: "left behind by an old delete", start: false})});'
+        ' const row = await r.json();'
+        ' await fetch(`/api/sessions/${row.id}?keep_branch=true`, {method: "DELETE"});'
+        ' return row.branch })()')
+    find = ('[...document.querySelectorAll(".session")]'
+            '.find(r => r.textContent.includes("left behind by an old delete"))')
+    check("it shows up under other branches", await page.until(f'!!{find}', 12))
+    await page.js(f'(() => {{ const r = {find}; const b = r.getBoundingClientRect();'
+                  ' r.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true,'
+                  ' clientX: b.left + 20, clientY: b.top + 10})) })()')
+    check("right-clicking it offers to delete it",
+          await page.until('[...document.querySelectorAll(".tree-menu button")]'
+                           '.some(b => b.textContent.startsWith("delete"))', 5))
+    await page.js('[...document.querySelectorAll(".tree-menu button")]'
+                  '.find(b => b.textContent.startsWith("delete")).click()')
+    check("and asks, saying the chat is already gone",
+          await page.until('/chat was deleted earlier/.test(document.querySelector(".dialog")?.textContent || "")', 5))
+    await page.js('document.querySelector(".dialog button.danger").click()')
+    check("delete takes it off the rail", await page.until(f'!{find}', 12))
+    gone = await page.js(f'fetch("/api/branches").then(r => r.json()).then(bs => !bs.some(b => b.branch === {branch!r}))')
+    check("and the branch is gone from git", gone)
+
+    # A branch nobody here made could be the only copy of someone's work.
+    await page.js('(() => { const r = [...document.querySelectorAll(".session")]'
+                  '.find(r => r.textContent.includes("codex/probe")); const b = r.getBoundingClientRect();'
+                  ' r.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true,'
+                  ' clientX: b.left + 20, clientY: b.top + 10})) })()')
+    await asyncio.sleep(0.4)
+    check("a branch Galley did not make offers no delete",
+          not await page.js('!!document.querySelector(".tree-menu")'))
 
 
 async def review_another_agents_branch(page):
@@ -606,26 +685,25 @@ async def review_another_agents_branch(page):
     agent left in its own checkout, some of it not committed, which Galley must
     read as it stands and must never write to.
     """
+    check("a branch nobody chatted about is not mixed in with the chats",
+          not await page.js('[...document.querySelectorAll(".session")].some(x => x.textContent.includes("codex/probe"))'))
+    await page.js('document.querySelector(".tiny.others")?.click()')
     there = await page.until(
         '[...document.querySelectorAll(".session")].some(x => x.textContent.includes("codex/probe"))',
         10)
-    check("the branch another agent left is on the rail, beside the sessions", there)
+    check("it is under other branches", there)
     rows = await page.js(
         '[...document.querySelectorAll(".session")].map(x => x.textContent)') or []
     check("and the rail says its work is not committed",
           any("uncommitted" in row for row in (rows or []) if "codex/probe" in row), rows)
-    check("the one with a conversation is the one marked",
-          await page.js('[...document.querySelectorAll(".session")]'
-                        '.filter(r => r.querySelector(".title .glyph")).length') == 1)
 
     await page.js('[...document.querySelectorAll(".session")]'
                   '.find(r => r.textContent.includes("codex/probe"))?.click()')
     check("picking it opens the review rather than a chat it does not have",
           await page.until('!!document.querySelector(".overview")', 8))
-    check("the chat tab is dim, and says why",
-          await page.js('(() => { const b = [...document.querySelectorAll(".tabs button")]'
-                        '.find(b => b.textContent.startsWith("Chat"));'
-                        ' return !!b && b.disabled && b.title.includes("written elsewhere") })()'))
+    check("and offers no conversation it does not have",
+          await page.js('![...document.querySelectorAll(".tabs button")]'
+                        '.some(b => b.textContent.trim().toLowerCase().startsWith("conversation"))'))
 
     check("the review opens on the files it changed, not on sentence one",
           await page.until('document.querySelectorAll(".orow").length === 2', 8))
@@ -653,7 +731,7 @@ async def review_another_agents_branch(page):
 
     # Back to the list, and answer a whole file from there.
     await page.js('[...document.querySelectorAll(".merge-bar button")]'
-                  '.find(b => b.textContent.includes("Files"))?.click()')
+                  '.find(b => b.textContent.toLowerCase().includes("files"))?.click()')
     await page.until('!!document.querySelector(".overview")', 8)
     # The name opens the file; the tick answers the whole of it. Same two marks
     # the gutter uses for one sentence.
@@ -667,8 +745,8 @@ async def review_another_agents_branch(page):
 
     before = open(f"{FOREIGN_TREE}/preamble.tex", encoding="utf-8").read()
     await page.js('[...document.querySelectorAll(".merge-bar button")]'
-                  '.find(b => b.textContent.startsWith("Save"))?.click()')
-    check("Save says what it is about to write", await page.until('!!document.querySelector(".save-plan")', 8))
+                  '.find(b => b.textContent.trim().toLowerCase().startsWith("apply"))?.click()')
+    check("apply says what it is about to write", await page.until('!!document.querySelector(".save-plan")', 8))
     await page.js('document.querySelector(".save-plan button.primary")?.click()')
     check("and writes it into your working copy",
           await page.until('!!document.querySelector(".notice.good")', 10))
@@ -684,7 +762,7 @@ async def review_another_agents_branch(page):
 
 
 async def save_rebuilds_the_paper(page):
-    """Saving starts a build, the way it does in Overleaf.
+    """Writing starts a build, the way it does in Overleaf.
 
     Only for a file the paper is built from: saving a note must not set
     latexmk going. And only for the accepted build — the editor writes to the
@@ -698,11 +776,11 @@ async def save_rebuilds_the_paper(page):
     """
     await page.open_file("notes.md")
     await page.click_at(".cm-content", 0.2, 0.1)
-    await page.send("Input.insertText", text="A note, which prints nothing.\n")
+    await page.until('/built in/.test(document.querySelector(".pdf-bar")?.textContent || "")', 60)
     before = await page.js('document.querySelector(".pdf-bar")?.textContent')
-    await page.js('document.querySelector(".editor-bar .tiny.primary")?.click()')
-    await asyncio.sleep(1.2)
-    check("saving a note does not set latexmk going",
+    await page.send("Input.insertText", text="A note, which prints nothing.\n")
+    await asyncio.sleep(1.8)
+    check("writing a note does not set latexmk going",
           await page.js('document.querySelector(".pdf-bar")?.textContent') == before,
           await page.js('document.querySelector(".pdf-bar")?.textContent'))
 
@@ -711,12 +789,11 @@ async def save_rebuilds_the_paper(page):
     # them. The rule is about what a file is, not which file it is.
     await page.open_file("preamble.tex")
     await page.click_at(".cm-content", 0.2, 0.1)
+    typed_at = time.time()
     await page.send("Input.insertText", text="% harmless to the build\n")
-    await page.js('document.querySelector(".editor-bar .tiny.primary")?.click()')
-    check("saving the paper builds it, with nothing else pressed",
-          await page.until('/Compil/.test(document.querySelector(".pdf-bar .primary")'
-                           '?.textContent || "") || /built in/'
-                           '.test(document.querySelector(".pdf-bar")?.textContent || "")', 25),
+    check("writing the paper builds it, with nothing pressed",
+          await page.until('/compiling/.test(document.querySelector(".pdf-bar .primary")'
+                           '?.textContent || "")', 25),
           await page.js('document.querySelector(".pdf-bar")?.textContent'))
     check("and the rail stops calling it unsaved",
           await page.until('!document.querySelector(\'[data-path="preamble.tex"] .dirty\')', 8),
@@ -725,6 +802,22 @@ async def save_rebuilds_the_paper(page):
           await page.until('/built in/.test(document.querySelector(".pdf-bar")'
                            '?.textContent || "")', 60),
           await page.js('document.querySelector(".pdf-bar")?.textContent'))
+    # The PDF with the paper's name, beside its source, is that build too. It
+    # had stayed as old as the last latexmk anyone ran by hand.
+    beside = os.path.join(HERE, 'project', 'paper', 'main.pdf')
+    check("and the PDF beside main.tex is that build, not an older one",
+          os.path.isfile(beside) and os.path.getmtime(beside) > typed_at)
+
+    # And a copy of it open in the middle is read again, not left a build behind.
+    await page.until("!!document.querySelector('[data-path=\"main.pdf\"]')", 12)
+    await page.open_file("main.pdf")
+    first = await page.until('document.querySelector(".binary-view iframe")?.getAttribute("src")', 8)
+    await page.until('!document.querySelector(".pdf-bar .primary")?.disabled', 30)
+    await page.js('document.querySelector(".pdf-bar .primary").click()')
+    check("the PDF open in the middle reloads when the paper is rebuilt",
+          await page.until(f'(s => s && s !== {json.dumps(first)})'
+                           '(document.querySelector(".binary-view iframe")?.getAttribute("src"))', 60),
+          first)
 
 
 async def run_a_failing_build(page):
@@ -750,13 +843,13 @@ async def run_a_failing_build(page):
         handle.write(broken)
 
     async def recompile():
-        return await page.js(
+        return await page.until(
             '(() => { const b = [...document.querySelectorAll(".pdf-bar button")]'
-            '.find(b => b.textContent.startsWith("Recompile"));'
-            ' if (!b || b.disabled) return false; b.click(); return true })()'
+            '.find(b => b.textContent.trim().toLowerCase() === "compile");'
+            ' if (!b || b.disabled) return false; b.click(); return true })()', 60
         )
 
-    check("Recompile runs", await recompile())
+    check("Compile runs", await recompile())
     check("the failure is reported",
           await page.until('!!document.querySelector(".pdf-problems.failed")', 90))
     listed = await page.js('document.querySelector(".pdf-problem-list")?.textContent') or ""
@@ -778,7 +871,7 @@ async def run_a_failing_build(page):
 
     with open(paper, "w", encoding="utf-8") as handle:
         handle.write(whole)
-    check("Recompile runs again", await recompile())
+    check("Compile runs again", await recompile())
     check("a paper that builds stops asking",
           await page.until('!document.querySelector(".ask-fix")', 90))
     check("and nothing is left marked failed",

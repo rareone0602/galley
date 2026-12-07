@@ -58,7 +58,15 @@ def head_sha(repo: Path, rev: str = "HEAD") -> str:
 
 
 def current_branch(repo: Path) -> str:
-    return run(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    # `symbolic-ref` also answers in a repository with no commits yet, where
+    # `rev-parse HEAD` fails; `rev-parse` covers a detached HEAD.
+    named = run(repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False).strip()
+    return named or run(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+
+
+def has_commits(repo: Path) -> bool:
+    """False in a repository made with `git init` and never committed to."""
+    return bool(run(repo, "rev-parse", "--verify", "--quiet", "HEAD", check=False).strip())
 
 
 def toplevel(repo: Path) -> Path:

@@ -7,6 +7,7 @@ that got quietly strengthened while every individual sentence looked fine.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -63,10 +64,16 @@ class CompileResult:
 def compile_pdf(repo: Path, main_tex: str, outdir: Path, timeout: float = 600) -> CompileResult:
     """Run latexmk and report only what a human has to act on."""
     outdir.mkdir(parents=True, exist_ok=True)
+    # Keep the existing pdfTeX default for projects without local build setup.
+    # Where an rc file exists, let it choose LuaLaTeX or XeLaTeX instead.
+    local_setup = any((repo / name).is_file() for name in (".latexmkrc", "latexmkrc"))
+    mode = ["-e", "$pdf_mode = 1 unless $pdf_mode;"] if local_setup else ["-pdf"]
     proc = subprocess.run(
         [
             "latexmk",
-            "-pdf",
+            *mode,
+            # Recompile also retries a failed build after its setup changes.
+            "-g",
             # Writes <stem>.synctex.gz beside the PDF: the map from a point on
             # the page back to the source line that produced it.
             "-synctex=1",
@@ -96,6 +103,22 @@ def compile_pdf(repo: Path, main_tex: str, outdir: Path, timeout: float = 600) -
         problems=parse_log(log or proc.stdout + "\n" + proc.stderr, repo),
         log_tail="\n".join(log.splitlines()[-60:]) or proc.stderr[-4000:],
     )
+
+
+def place_beside(pdf: Path, repo: Path, main_tex: str) -> Path:
+    """Put the built PDF where latexmk run by hand would have left it.
+
+    Galley builds in a directory of its own, so the paper's folder does not
+    fill with .aux files. That left the PDF beside the source as old as the
+    last time anyone ran latexmk there: a file with the paper's name that
+    quietly disagreed with the paper. Copied through a temporary file, so a
+    viewer holding it open never reads half of one.
+    """
+    target = repo / Path(main_tex).with_suffix(".pdf")
+    partial = target.with_name(f".{target.name}.galley-partial")
+    shutil.copyfile(pdf, partial)
+    os.replace(partial, target)
+    return target
 
 
 # -- handing a failure to Claude ---------------------------------------------

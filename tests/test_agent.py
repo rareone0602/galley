@@ -7,15 +7,17 @@ itself is not exercised: it costs subscription usage.
 
 from __future__ import annotations
 
+import dataclasses
 import os
+from pathlib import Path
 
 import pytest
 from claude_agent_sdk.types import SystemPromptPreset
 
 from galley.bus import EventBus
-from galley.config import BILLING_ENV_VARS, ConfigError, child_env, validate
+from galley.config import BILLING_ENV_VARS, Agent, ConfigError, child_env, validate
 from galley.db import Database
-from galley.services.agent import AgentService
+from galley.services.agent import AgentService, Selection
 
 
 @pytest.fixture
@@ -63,8 +65,10 @@ def test_the_agent_is_scoped_to_its_worktree_with_the_code_mirror(agents, config
     assert opts.add_dirs == [str(config.paths.code_mirror)]
     assert opts.add_dirs == [str(d) for d in config.paths.readable]
     # "acceptEdits" would approve a write before the guard is consulted, and
-    # the guard is the only thing keeping the agent out of the codebase.
-    assert opts.permission_mode == "default"
+    # the guard is the only thing keeping the agent out of the codebase. The
+    # default shell is "auto": the guard's hook first, then the classifier.
+    assert opts.permission_mode == "auto"
+    assert opts.sandbox is None
 
 
 def test_the_agent_gets_no_extra_tool_surface(agents) -> None:
@@ -85,12 +89,23 @@ def test_the_model_is_offered_exactly_what_the_guard_allows(agents, tmp_path) ->
     from galley.services.agent import decide
 
     offered = _options(agents).tools
+    shell = agents.cfg.agent.shell
     assert isinstance(offered, list)
-    assert {"Read", "Grep", "Glob", "Edit", "Write"} <= set(offered)
-    for refused in ("Bash", "ToolSearch", "SlashCommand"):
+    assert {"Read", "Grep", "Glob", "Edit", "Write", "Bash"} <= set(offered)
+    for refused in ("ToolSearch", "SlashCommand", "CronCreate"):
         assert refused not in offered
     for tool in offered:
-        assert decide(tool, {"file_path": str(tmp_path / "x")}, tmp_path, 2, None).allowed, tool
+        verdict = decide(tool, {"file_path": str(tmp_path / "x")}, tmp_path, 2, None, shell=shell)
+        assert verdict.allowed, tool
+
+
+def test_with_the_shell_off_bash_is_neither_offered_nor_allowed(tmp_path) -> None:
+    from galley.services.agent import SHELL_TOOLS, decide, tool_surface
+
+    assert not SHELL_TOOLS & set(tool_surface(shell="off"))
+    assert SHELL_TOOLS <= set(tool_surface(shell="sandboxed"))
+    verdict = decide("Bash", {"command": "ls"}, tmp_path, 2, None, shell="off")
+    assert not verdict.allowed and '"off"' in verdict.reason
 
 
 def test_the_web_is_offered_and_allowed_together_or_neither(tmp_path) -> None:
@@ -328,14 +343,38 @@ async def test_reading_anywhere_is_still_allowed(guard, tmp_path, tool: str) -> 
     assert result.behavior == "allow"
 
 
-@pytest.mark.parametrize("tool", ["Bash", "KillShell", "SlashCommand"])
+@pytest.mark.parametrize("tool", ["SlashCommand", "CronCreate", "ToolSearch"])
 async def test_everything_else_is_denied(guard, tool: str) -> None:
-    """A shell would undo every other line of the guard: `echo x > ../file` is
-    a write by another name."""
     can_use_tool, _ = guard
-    result = await can_use_tool(tool, {"command": "echo hi > ../../code/train.py"}, None)
+    result = await can_use_tool(tool, {"command": "echo hi"}, None)
     assert result.behavior == "deny"
     assert "not available in Galley" in result.message
+
+
+@pytest.mark.parametrize("shell", ["sandboxed", "full"])
+def test_with_a_shell_commands_run_but_never_a_push(tmp_path, shell: str) -> None:
+    """Publishing is the human's in every shell mode."""
+    from galley.services.agent import decide
+
+    assert decide("Bash", {"command": "python train.py"}, tmp_path, 0, None, shell=shell).allowed
+    for push in ("git push", "git -C ../.. push origin master", "make && git push --force"):
+        verdict = decide("Bash", {"command": push}, tmp_path, 0, None, shell=shell)
+        assert not verdict.allowed, push
+        assert "Publishing is the human's" in verdict.reason
+
+
+def test_a_writable_directory_may_be_edited_and_a_readable_one_may_not(tmp_path) -> None:
+    from galley.services.agent import decide
+
+    tree, runs, code = tmp_path / "tree", tmp_path / "runs", tmp_path / "code"
+    for d in (tree, runs, code):
+        d.mkdir()
+    edit = lambda target: decide(  # noqa: E731
+        "Write", {"file_path": str(target)}, tree, 0, None, writable=(runs,)
+    )
+    assert edit(tree / "main.tex").allowed
+    assert edit(runs / "out.json").allowed
+    assert not edit(code / "train.py").allowed
 
 
 def test_galley_commits_the_branch_because_the_agent_has_no_shell(paper_repo, git_helper) -> None:
@@ -718,9 +757,8 @@ def test_your_own_mcp_servers_are_not_this_agents_business(agents) -> None:
     assert _options(agents).strict_mcp_config is True
 
 
-def test_galley_ships_skills_that_a_shell_less_agent_can_follow(config) -> None:
-    """The agent has no Bash, so a skill telling it to run a script is a
-    skill it cannot follow."""
+def test_galley_ships_skills_the_cli_can_load(config) -> None:
+    """Each bundled skill has the frontmatter the CLI needs to offer it."""
     root = config.paths.skills_dir
     assert (root / ".claude-plugin" / "plugin.json").is_file()
     found = sorted(p.parent.name for p in root.glob("skills/*/SKILL.md"))
@@ -755,3 +793,130 @@ def test_a_helpers_bookkeeping_stays_out_of_the_log() -> None:
     for kind in SUBAGENT_BOOKKEEPING:
         message = type(kind, (_Block,), {})(uuid="u", session_id="s")
         assert normalise(message) == [], kind
+
+
+async def test_a_turn_that_fails_still_commits_what_it_wrote(agents, monkeypatch) -> None:
+    """A rate limit or a crash part-way is the same as a stop for the branch:
+    whatever the agent had edited is committed, so Review can show it."""
+    import asyncio
+
+    from galley.services import git
+
+    row = agents.create("fails after an edit")
+    tree = Path(row["worktree_path"])
+
+    async def fake_query(prompt, options):
+        (tree / "main.tex").write_text("an edit made before the turn broke\n")
+        raise RuntimeError("the CLI went away")
+        yield  # pragma: no cover - makes this a generator
+
+    monkeypatch.setattr("galley.services.agent.query", fake_query)
+    agents.start(row["id"])
+    await asyncio.wait_for(agents._tasks[row["id"]], 5)
+
+    assert agents.db.get_session(row["id"])["status"] == "error"
+    assert git.is_clean(tree)
+    kinds = [e["kind"] for e in agents.db.session_events(row["id"])]
+    assert kinds[-2:] == ["error", "turn_end"]
+
+
+def test_a_removed_session_cannot_be_sent_a_turn(agents) -> None:
+    from galley.services import worktree
+
+    row = agents.create("put away")
+    worktree.remove(agents.cfg.paths.paper_repo, row["slug"])
+    agents.db.update_session(row["id"], status="removed")
+    with pytest.raises(RuntimeError, match="removed"):
+        agents.start(row["id"], "one more thing")
+    assert agents.db.get_session(row["id"])["status"] == "removed"
+
+
+def test_a_malformed_selection_offset_is_dropped_not_a_500() -> None:
+    sel = Selection.from_request({"path": "main.tex", "text": "abc", "start": "x"})
+    assert sel is not None and (sel.start, sel.end) == (0, 3)
+
+
+async def test_a_sandboxed_turn_is_refused_when_the_sandbox_cannot_run(agents, monkeypatch) -> None:
+    """Without bubblewrap and socat, Claude Code runs every command unsandboxed
+    after one warning. A turn that asked for the sandbox must not get that."""
+    import asyncio
+
+    from galley.services import agent as agent_module
+
+    monkeypatch.undo()  # The conftest treats the sandbox as installed.
+    monkeypatch.setattr(agent_module.shutil, "which", lambda tool: None)
+    monkeypatch.setattr(agent_module.sys, "platform", "linux")
+    agents.cfg = dataclasses.replace(
+        agents.cfg, agent=dataclasses.replace(agents.cfg.agent, shell="sandboxed")
+    )
+
+    called = False
+
+    async def fake_query(prompt, options):
+        nonlocal called
+        called = True
+        yield  # pragma: no cover
+
+    monkeypatch.setattr("galley.services.agent.query", fake_query)
+    row = agents.create("needs the sandbox")
+    agents.start(row["id"])
+    await asyncio.wait_for(agents._tasks[row["id"]], 5)
+
+    after = agents.db.get_session(row["id"])
+    assert after["status"] == "error" and "socat" in after["error"]
+    assert not called, "the CLI was never started"
+
+
+def test_the_sandbox_is_refused_where_apparmor_restricts_user_namespaces(tmp_path, monkeypatch) -> None:
+    """Ubuntu's restriction lets bubblewrap start and then fails every command
+    inside it. Galley says so before a turn, rather than offering a shell that
+    never works."""
+    from galley.services import agent as agent_module
+
+    monkeypatch.undo()  # The conftest treats the sandbox as installed.
+    monkeypatch.setattr(agent_module.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    monkeypatch.setattr(agent_module.sys, "platform", "linux")
+    knob = tmp_path / "restrict"
+    monkeypatch.setattr(agent_module, "USERNS_RESTRICTION", knob)
+
+    knob.write_text("1\n")
+    assert "AppArmor" in agent_module.sandbox_problem()
+    knob.write_text("0\n")
+    assert agent_module.sandbox_problem() is None
+    knob.unlink()
+    assert agent_module.sandbox_problem() is None
+
+
+
+def test_auto_means_the_classifier_for_claude_and_the_sandbox_for_codex(config) -> None:
+    """Codex has no classifier, so "auto" must not hand it a full shell."""
+    from galley.services import codex as codex_module
+
+    auto = dataclasses.replace(config, agent=Agent(shell="auto"))
+    assert "a reviewer judges each" in agent_module_rules(auto, "claude")
+    assert "Commands run in a sandbox" in agent_module_rules(auto, "codex")
+    argv = codex_module.command(auto, None) if codex_module.available() else None
+    if argv is not None:
+        assert 'sandbox_mode="workspace-write"' in argv
+
+
+def agent_module_rules(cfg, provider: str) -> str:
+    from galley.services.agent import system_appendix
+
+    return system_appendix(cfg, provider)
+
+
+def test_a_classifier_refusal_is_kept_in_the_log() -> None:
+    from galley.services.agent import normalise
+
+    class ResultMessage:
+        duration_ms = 1
+        num_turns = 1
+        is_error = False
+        usage = None
+        total_cost_usd = None
+        result = ""
+        permission_denials = [{"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "rm -rf ~"}}]
+
+    (event,) = [e for e in normalise(ResultMessage()) if e["kind"] == "result"]
+    assert event["payload"]["permission_denials"] == [{"tool": "Bash", "input": {"command": "rm -rf ~"}}]

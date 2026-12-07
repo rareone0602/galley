@@ -49,6 +49,21 @@ def test_untracked_files_are_in_the_project_but_ignored_ones_are_not(paper_repo:
     assert not any(p.startswith("build/") for p in paths)
 
 
+def test_deleted_and_moved_files_disappear_before_commit(client, paper_repo: Path, git_helper) -> None:
+    for name in ("deleted.txt", "moved.txt"):
+        (paper_repo / name).write_text("A note.\n")
+    _commit(git_helper, paper_repo)
+    (paper_repo / "deleted.txt").unlink()
+    (paper_repo / "moved.txt").rename(paper_repo / "renamed.txt")
+
+    assert files.listing(paper_repo) == ["main.tex", "renamed.txt"]
+    tree = client.get("/api/tree").json()["tree"]
+    assert [node["path"] for node in tree] == ["main.tex", "renamed.txt"]
+    # The tree must not stage or hide the deletion from Git's status.
+    status = git_helper(paper_repo, "status", "--porcelain")
+    assert " D deleted.txt" in status and " D moved.txt" in status
+
+
 def test_session_worktrees_never_appear_in_the_tree(client, paper_repo: Path) -> None:
     client.post("/api/sessions", json={"prompt": "a session", "start": False})
     assert (paper_repo / ".worktrees").is_dir()

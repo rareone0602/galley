@@ -71,6 +71,9 @@ class Source:
     #: all. None when the branch has no checkout, or has one Galley made.
     live: Path | None
     session_id: str | None
+    #: Galley made this branch for a chat, whether or not the chat is still
+    #: here. Only these are Galley's to delete; anyone else's are yours.
+    made_here: bool
     #: Files changed in `live` but not committed. Always 0 without one.
     uncommitted: int
     #: When the branch tip was committed.
@@ -153,6 +156,7 @@ class Source:
             "label": self.label,
             "base": self.base,
             "session_id": self.session_id,
+            "made_here": self.made_here,
             "uncommitted": self.uncommitted,
             "updated_at": self.updated_at,
             "state": self.state(),
@@ -229,6 +233,21 @@ def build_tree(cfg: Config, source: Source) -> Path:
     return path
 
 
+def delete(source: Source) -> None:
+    """Delete a branch Galley made whose chat is already gone.
+
+    A chat deleted before deleting took its branch with it left the branch
+    behind, under "other branches", with nothing on the rail that could remove
+    it. This is that remove. A leftover checkout of Galley's own goes first,
+    because git will not delete a branch that is checked out; one somebody else
+    made is theirs, and git's refusal is passed on rather than forced.
+    """
+    own = _checkout(source.repo, source.branch, ours=True)
+    if own is not None:
+        worktree.remove(source.repo, own.name)
+    git.run(source.repo, "branch", "-D", source.branch)
+
+
 def _build(cfg: Config, repo: Path, branch: str, row: dict | None, ts: int) -> Source:
     # A removed session leaves its branch behind on purpose — "nothing Claude
     # wrote is lost" is what the Remove button promises, and until now that was
@@ -245,6 +264,7 @@ def _build(cfg: Config, repo: Path, branch: str, row: dict | None, ts: int) -> S
         base=_base_of(cfg, repo, branch, row),
         live=live,
         session_id=row["id"] if alive and row else None,
+        made_here=row is not None,
         uncommitted=len(git.status(live)) if live is not None else 0,
         updated_at=ts,
     )

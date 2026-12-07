@@ -17,7 +17,8 @@ import { usageApi } from './usage'
 export * from './types'
 export * from './project'
 export { applyOps } from './diff'
-export { json, qs } from './client'
+export { textDigest } from './files'
+export { HttpError, json, qs } from './client'
 
 export const api = {
   ...configApi,
