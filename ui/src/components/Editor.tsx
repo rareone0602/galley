@@ -32,6 +32,7 @@ import { api, type FileBody, type Selection } from '../api'
 import { completionKind, latexCompletion } from '../editor/completion'
 import { languageFor } from '../editor/languages'
 import { record } from '../usage'
+import AskPopover from './editor/AskPopover'
 import { attach, flush, schedule } from './editor/autosave'
 import {
   CLEAN,
@@ -122,11 +123,11 @@ const flashField = StateField.define<DecorationSet>({
 /** How wide the ask panel is. The number lives here rather than in the
  *  stylesheet because the placement arithmetic needs it, and one owner is
  *  better than two that can drift; the panel is given it as an inline style. */
-const PANEL_WIDTH = 330
+const PANEL_WIDTH = 420
 /* Roughly how much room each panel needs, used only to choose a side. The real
  * height is whatever the content comes to, and is never measured. */
 const BUBBLE_ROOM = 34
-const POPOVER_ROOM = 200
+const POPOVER_ROOM = 290
 
 /** Where the "Ask Claude" panel may sit, in editor-relative pixels. */
 type Bubble = {
@@ -198,6 +199,7 @@ export default function Editor({
   onSaved,
   onAsk,
   agentName = 'Claude',
+  quickWhy = null,
   busy,
   jumpTo,
   onShowInPdf,
@@ -214,6 +216,8 @@ export default function Editor({
   onAsk: (selection: Selection, instruction: string) => Promise<void>
   /** The agent a new session runs, as it is named on screen. */
   agentName?: string
+  /** Why a suggestion cannot be answered in place here, or null when it can. */
+  quickWhy?: string | null
   busy: boolean
   /** A line to put the cursor on, from double-clicking the PDF. */
   jumpTo?: { path: string; line: number; nonce: number } | null
@@ -240,7 +244,6 @@ export default function Editor({
   const [error, setError] = useState<string | null>(null)
   const [bubble, setBubble] = useState<Bubble | null>(null)
   const [asking, setAsking] = useState(false)
-  const [instruction, setInstruction] = useState('')
   const [fontSize, setFontSize] = useState(storedSize)
 
   /* The editor is built once and re-used for every file, so anything a
@@ -713,17 +716,51 @@ export default function Editor({
     void flush(rel)
   }
 
-  async function ask() {
-    if (!bubble || !instruction.trim()) return
+  /** A chat about the passage: the bigger of the two asks. */
+  async function ask(instruction: string) {
+    if (!bubble) return
     try {
-      await onAsk(bubble.selection, instruction.trim())
-      setInstruction('')
+      await onAsk(bubble.selection, instruction)
       setAsking(false)
       setBubble(null)
     } catch (e) {
       record('error.shown', { where: 'editor', reason: 'ask' })
-      setError(String(e))
+      throw e
     }
+  }
+
+  /** The text on either side of the passage, for a suggestion to fit into. */
+  function around(): { before: string; after: string } {
+    const v = view.current
+    const picked = bubbleRef.current?.selection
+    if (!v || !picked) return { before: '', after: '' }
+    const doc = v.state.doc
+    return {
+      before: doc.sliceString(Math.max(0, picked.start - 2400), picked.start),
+      after: doc.sliceString(picked.end, Math.min(doc.length, picked.end + 2400)),
+    }
+  }
+
+  /** Put a suggestion where the passage is. An ordinary edit: it is saved as
+   *  typing is, and Ctrl+Z brings the passage back. */
+  function takeSuggestion(text: string): boolean {
+    const v = view.current
+    const picked = bubbleRef.current?.selection
+    if (!v || !picked) return false
+    let from = picked.start
+    if (v.state.sliceDoc(from, picked.end) !== picked.text) {
+      // You typed above it while the answer was being written.
+      from = v.state.doc.toString().indexOf(picked.text)
+      if (from < 0) return false
+    }
+    v.dispatch({
+      changes: { from, to: from + picked.text.length, insert: text },
+      selection: { anchor: from + text.length },
+      scrollIntoView: true,
+      userEvent: 'input.suggestion',
+    })
+    v.focus()
+    return true
   }
 
   /** Back to the editor, where Escape reaches the bubble again. */
@@ -865,7 +902,7 @@ export default function Editor({
             }}
             onClick={() => setAsking(true)}
           >
-            ask {agentName}
+            ask
             <span className="size">· {bubble.size}</span>
           </button>
         )}
@@ -875,38 +912,19 @@ export default function Editor({
             className={`ask-popover${popoverAt.above ? ' above' : ''}`}
             style={{ top: popoverAt.top, left: bubble.left, width: PANEL_WIDTH }}
           >
-            <span className="muted small">{bubble.size} selected</span>
-            <div className="quoted">{bubble.selection.text.slice(0, 220)}</div>
-            <textarea
-              autoFocus
-              rows={3}
-              value={instruction}
-              placeholder={`What should ${agentName} do with this passage?`}
-              onChange={(e) => setInstruction(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') {
-                  // The editor's own Escape would put the whole bubble away;
-                  // from in here it should only close the form.
-                  e.stopPropagation()
-                  stopAsking()
-                }
-                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void ask()
-              }}
+            <AskPopover
+              key={`${bubble.selection.start}:${bubble.selection.end}`}
+              selection={bubble.selection}
+              size={bubble.size}
+              agentName={agentName}
+              quickWhy={quickWhy}
+              canReplace={!readOnly}
+              busy={busy}
+              context={around}
+              onChat={ask}
+              onTake={takeSuggestion}
+              onClose={stopAsking}
             />
-            <div className="row">
-              <span className="muted small">{agentName} drafts on its own branch.</span>
-              <span className="grow" />
-              <button className="tiny" onClick={stopAsking}>
-                cancel
-              </button>
-              <button
-                className="tiny primary"
-                onClick={() => void ask()}
-                disabled={!instruction.trim() || busy}
-              >
-                {busy ? 'starting…' : `ask ${agentName}`}
-              </button>
-            </div>
           </div>
         )}
       </div>

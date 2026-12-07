@@ -197,6 +197,13 @@ class Agent:
     codex_model: str | None = None
     #: The Codex reasoning effort, or None to follow `effort`.
     codex_effort: str | None = None
+    #: What answers a small ask about a selection, in the editor, in about a
+    #: second: a rewording does not need the model that restructures a section.
+    quick_model: str = "sonnet"
+    #: What a chat started as "light" runs: a change you can describe in a
+    #: line and check at a glance. `model` and `effort` are for the rest.
+    light_model: str = "sonnet"
+    light_effort: str | None = "medium"
 
     @property
     def codex_reasoning(self) -> str | None:
@@ -506,6 +513,9 @@ def load(path: Path | None = None) -> Config:
         shell=_choice(a.get("shell"), "shell", SHELL_MODES, path),
         codex_model=_text(a.get("codex_model")),
         codex_effort=_effort(a.get("codex_effort"), path),
+        quick_model=str(a.get("quick_model") or Agent.quick_model),
+        light_model=str(a.get("light_model") or Agent.light_model),
+        light_effort=_effort(a.get("light_effort", "medium"), path),
     )
 
     cfg = Config(paths, paper, server, limits, path, usage, agent)

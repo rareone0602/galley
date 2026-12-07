@@ -10,8 +10,15 @@ config under the hub's data directory, so opening one never writes into it.
 Each Galley listens on a Unix socket in a directory only you can enter, never
 on a port. A port on loopback is open to every account on the machine, which
 on a shared server means your shell is too. The hub itself listens on loopback
-for a browser on this machine, or on a socket of its own (`--socket`) for a
-browser at the far end of an SSH tunnel: `galley connect <host>`.
+for a browser on this machine, and on a socket of its own for the far end of
+an SSH tunnel.
+
+It also reaches the hubs of other machines. Name one, `user@host`, and this
+hub starts the hub there over SSH, keeps a tunnel to it and serves it under
+`/m/<host>/`: the same page, that machine's repositories, one address. So
+every address the hub hands out is relative. The same page is served at `/`
+and at `/m/<host>/`, and a link written from the root would leave the machine
+it was about.
 
 Anyone who can reach the hub can start an agent, and a shell, in any
 repository it lists.
@@ -43,7 +50,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 
 from .config import BILLING_ENV_VARS, CONFIG_NAME
-from .services.terminal import local_origin
+from .loopback import LoopbackOnly, local_origin
 
 #: Where the hub keeps generated configs, project state, logs and the registry.
 HOME_ENV_VAR = "GALLEY_HUB_HOME"
@@ -77,6 +84,23 @@ SCAN_TTL_SECONDS = 300
 
 #: How long a starting project is given to answer before it counts as failed.
 START_TIMEOUT_SECONDS = 30
+
+#: What starts the hub on another machine. A shell that SSH starts for a
+#: command often lacks ~/.local/bin, which is where the installer puts Galley.
+REMOTE_HUB = 'g=$(command -v galley || echo "$HOME/.local/bin/galley"); exec "$g" hub --socket --detach'
+
+#: What another machine may be called: what you would type after `ssh`.
+HOST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@:\[\]-]*")
+
+#: The hub has no terminal to ask for a password in, and waits for nobody.
+SSH_UNATTENDED = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
+
+#: A tunnel that notices within the minute that the far end has gone, and
+#: does not spend time compressing keystrokes.
+SSH_TUNNEL = (
+    "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+    "-o", "Compression=no", "-o", "StreamLocalBindUnlink=yes",
+)
 
 
 def home() -> Path:
@@ -121,6 +145,8 @@ class Project:
     socket: Path
     config: Path
     pid: int | None = None
+    #: When you last opened it, which is what puts it near the top of the list.
+    opened_at: float | None = None
 
     @property
     def slug(self) -> str:
@@ -128,11 +154,38 @@ class Project:
 
     @property
     def url(self) -> str:
-        """Where the hub serves it. Relative, so it holds through a tunnel."""
-        return f"/p/{self.slug}/"
+        """Where the hub serves it, from the hub's own page."""
+        return f"p/{self.slug}/"
 
     def as_dict(self) -> dict:
-        return {"repo": str(self.repo), "socket": str(self.socket), "config": str(self.config), "pid": self.pid}
+        return {
+            "repo": str(self.repo), "socket": str(self.socket), "config": str(self.config),
+            "pid": self.pid, "opened_at": self.opened_at,
+        }
+
+
+@dataclass
+class Machine:
+    """Another machine whose hub this one serves."""
+
+    host: str
+    #: This end of the tunnel to its hub.
+    socket: Path
+    #: What it calls itself, `user@hostname`, once it has been reached.
+    where: str | None = None
+    tunnel: subprocess.Popen | None = None
+
+    @property
+    def slug(self) -> str:
+        return re.sub(r"[^A-Za-z0-9._@-]+", "-", self.host)
+
+    @property
+    def url(self) -> str:
+        return f"m/{self.slug}/"
+
+    @property
+    def up(self) -> bool:
+        return self.tunnel is not None and self.tunnel.poll() is None
 
 
 def slug_for(repo: Path) -> str:
@@ -243,6 +296,48 @@ def answers(sock: Path, route: str = "/api/config") -> bool:
         conn.close()
 
 
+def asked(sock: Path, route: str, timeout: float = 2.0):
+    """What a Galley or a hub on this socket says to a GET, or None."""
+    conn = _OverSocket(sock, timeout)
+    try:
+        conn.request("GET", route)
+        answer = conn.getresponse()
+        return json.loads(answer.read()) if answer.status == 200 else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+
+
+def address() -> str:
+    """This machine's address on the network, as another machine would SSH to it."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            # Nothing is sent: connecting a datagram socket only picks the route.
+            s.connect(("10.255.255.255", 1))
+            return s.getsockname()[0]
+    except OSError:
+        return socket.gethostname()
+
+
+def why_not(host: str, code: int, said: str) -> str:
+    """An SSH failure, as something you can act on."""
+    low = said.lower()
+    if "permission denied" in low or "host key verification failed" in low:
+        return (
+            f"could not log in to {host} without being asked something. The hub has no terminal "
+            f"to type in: in a terminal of your own, run `ssh-copy-id {host}` (or just `ssh {host}` "
+            "once, to accept its key), then try again."
+        )
+    if code == 127 or "not found" in low or "no such file" in low:
+        return (
+            f"Galley is not installed on {host}. Clone it there and run deploy/install.sh, "
+            "then try again."
+        )
+    tail = said.strip().splitlines()[-3:]
+    return f"could not reach {host}: " + (" ".join(tail) or f"ssh ended with {code}")
+
+
 def _alive(pid: int | None) -> bool:
     if not pid:
         return False
@@ -266,6 +361,8 @@ class Hub:
         self._lock = threading.Lock()
         self._scanned: tuple[float, list[Path]] = (0.0, [])
         self.projects: dict[str, Project] = self._load()
+        self._reaching = threading.Lock()
+        self.machines: dict[str, Machine] = self._load_machines()
 
     # -- the registry ------------------------------------------------------
 
@@ -281,9 +378,13 @@ class Hub:
         out = {}
         for item in raw:
             repo = Path(item["repo"])
+            if not is_repo(repo):
+                # Deleted or moved since. Listing it would offer a link that
+                # can only fail.
+                continue
             # A registry written when each project had a port has no socket.
             sock = Path(item["socket"]) if item.get("socket") else self._socket_for(repo)
-            project = Project(repo, sock, Path(item["config"]), item.get("pid"))
+            project = Project(repo, sock, Path(item["config"]), item.get("pid"), item.get("opened_at"))
             out[str(project.repo)] = project
         return out
 
@@ -309,21 +410,32 @@ class Hub:
             self._scanned = (time.time(), cached)
         paths = {str(p): p for p in cached}
         for key, project in self.projects.items():
-            paths.setdefault(key, project.repo)
+            if is_repo(project.repo):
+                paths.setdefault(key, project.repo)
         out = []
         for key in sorted(paths, key=str.lower):
             project = self.projects.get(key)
             running = bool(project and answers(project.socket))
+            working = 0
+            if running:
+                chats = asked(project.socket, "/api/sessions") or []
+                working = sum(1 for chat in chats if chat.get("running"))
             out.append(
                 {
                     "repo": key,
                     "name": Path(key).name,
                     "opened": project is not None,
+                    "opened_at": project.opened_at if project else None,
                     "running": running,
+                    # How many agents are at work in it: what you came to see
+                    # when you left some running overnight.
+                    "working": working,
                     "url": project.url if project and running else None,
                     "own_config": (Path(key) / CONFIG_NAME).is_file(),
                 }
             )
+        # What is open now, then what you opened last, then everything else.
+        out.sort(key=lambda r: (not r["running"], -(r["opened_at"] or 0)))
         return out
 
     # -- opening and stopping ---------------------------------------------
@@ -344,8 +456,11 @@ class Hub:
         self._save()
         return project
 
-    def open(self, path: str) -> Project:
-        """Start the repository's Galley if it is not running, and return it."""
+    def open(self, path: str, note: bool = True) -> Project:
+        """Start the repository's Galley if it is not running, and return it.
+
+        `note` is whether you asked for it, rather than a request that found
+        it stopped: only the first moves it up the list."""
         repo = Path(path).expanduser().resolve()
         if not repo.is_dir():
             raise ValueError(f"{repo} is not a directory")
@@ -353,6 +468,9 @@ class Hub:
             raise ValueError(f"{repo} is not the top of a git repository")
         with self._lock:
             project = self._project(repo)
+            if note:
+                project.opened_at = time.time()
+                self._save()
             if answers(project.socket):
                 return project
             log = self.data / "projects" / slug_for(repo) / "galley.log"
@@ -360,8 +478,9 @@ class Hub:
             env = os.environ.copy()
             for var in BILLING_ENV_VARS:
                 env.pop(var, None)
-            # The toolbar's way back to the list. Relative, like `Project.url`.
-            env["GALLEY_HUB_URL"] = "/"
+            # The toolbar's way back to the list, from the project's page at
+            # `p/<slug>/`. Relative, like every address the hub hands out.
+            env["GALLEY_HUB_URL"] = "../../"
             with open(log, "ab") as out:
                 proc = subprocess.Popen(
                     [sys.executable, "-m", "galley", "--config", str(project.config),
@@ -412,10 +531,103 @@ class Hub:
             with contextlib.suppress(Exception):
                 self._kill(project)
         self._save()
+        # The tunnels go; the hubs at their far ends, and their agents, stay.
+        for machine in self.machines.values():
+            self._hang_up(machine)
+
+    # -- other machines ----------------------------------------------------
+
+    @property
+    def _machine_list(self) -> Path:
+        return self.data / "machines.json"
+
+    def _tunnel_socket(self, host: str) -> Path:
+        return self.run / f"m-{hashlib.sha1(host.encode()).hexdigest()[:12]}.sock"
+
+    def _load_machines(self) -> dict[str, Machine]:
+        try:
+            raw = json.loads(self._machine_list.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return {
+            item["host"]: Machine(item["host"], self._tunnel_socket(item["host"]), item.get("where"))
+            for item in raw
+            if HOST.fullmatch(str(item.get("host") or ""))
+        }
+
+    def _save_machines(self) -> None:
+        body = json.dumps([{"host": m.host, "where": m.where} for m in self.machines.values()], indent=2)
+        self._machine_list.write_text(body + "\n", encoding="utf-8")
+
+    def machine(self, slug: str) -> Machine | None:
+        return next((m for m in self.machines.values() if m.slug == slug), None)
+
+    def reach(self, host: str) -> Machine:
+        """Start the hub on another machine and open a tunnel to it.
+
+        Remembered once it has worked, so it is on the page from then on. A
+        tunnel that has dropped is opened again by the next request for it.
+        """
+        host = host.strip()
+        if not HOST.fullmatch(host):
+            raise ValueError("name the machine the way you would after `ssh`: user@host")
+        with self._reaching:
+            machine = self.machines.get(host) or Machine(host, self._tunnel_socket(host))
+            if machine.up and answers(machine.socket, "/hub/repos"):
+                return machine
+            self._hang_up(machine)
+            try:
+                started = subprocess.run(
+                    ["ssh", *SSH_UNATTENDED, "--", host, REMOTE_HUB],
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"{host} did not answer within a minute") from exc
+            lines = [line.strip() for line in started.stdout.splitlines() if line.strip()]
+            far = lines[-1] if lines else ""
+            if started.returncode != 0 or not (far.startswith("/") and far.endswith(".sock")):
+                raise RuntimeError(why_not(host, started.returncode, started.stderr))
+            log = self.data / "tunnels.log"
+            with open(log, "ab") as out:
+                machine.tunnel = subprocess.Popen(
+                    ["ssh", "-N", *SSH_UNATTENDED, *SSH_TUNNEL, "-L", f"{machine.socket}:{far}", "--", host],
+                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+            deadline = time.time() + 20
+            while time.time() < deadline and machine.tunnel.poll() is None:
+                said = asked(machine.socket, "/hub/repos")
+                if said is not None:
+                    machine.where = said.get("where") or machine.where
+                    self.machines[host] = machine
+                    self._save_machines()
+                    return machine
+                time.sleep(0.1)
+            self._hang_up(machine)
+            tail = log.read_text(encoding="utf-8", errors="replace")[-600:]
+            raise RuntimeError(why_not(host, 1, tail or "the tunnel did not open"))
+
+    def forget(self, host: str) -> None:
+        with self._reaching:
+            machine = self.machines.pop(host.strip(), None)
+            if machine is not None:
+                self._hang_up(machine)
+                self._save_machines()
+
+    def _hang_up(self, machine: Machine) -> None:
+        if machine.tunnel is not None and machine.tunnel.poll() is None:
+            machine.tunnel.terminate()
+            try:
+                machine.tunnel.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                machine.tunnel.kill()
+        machine.tunnel = None
+        with contextlib.suppress(OSError):
+            machine.socket.unlink()
 
 
 def create_app(hub: Hub) -> FastAPI:
     app = FastAPI(title="Galley hub")
+    app.add_middleware(LoopbackOnly)
 
     @app.get("/", response_class=HTMLResponse)
     def page() -> str:
@@ -423,12 +635,18 @@ def create_app(hub: Hub) -> FastAPI:
 
     @app.get("/hub/repos")
     def repos(rescan: bool = False) -> dict:
+        user = getpass.getuser()
         return {
             "roots": [str(r) for r in hub.roots],
             "repos": hub.repos(rescan),
-            # Which machine this is: with a tunnel open to two of them, the
-            # two lists are otherwise the same page.
-            "where": f"{getpass.getuser()}@{socket.gethostname()}",
+            # Which machine this is: with two of them open, the two lists are
+            # otherwise the same page.
+            "where": f"{user}@{socket.gethostname()}",
+            "machines": [
+                {"host": m.host, "where": m.where, "url": m.url, "up": m.up} for m in hub.machines.values()
+            ],
+            # What a computer with nothing but SSH needs to open this hub.
+            "reach": {"login": f"{user}@{address()}", "socket": str(hub.run / HUB_SOCKET)},
         }
 
     # Sync routes run in a worker thread, so a slow start does not block the
@@ -456,21 +674,56 @@ def create_app(hub: Hub) -> FastAPI:
         try:
             project = hub.open(path.strip())
         except (ValueError, RuntimeError) as exc:
-            return HTMLResponse(_failure(path, str(exc)), status_code=400 if isinstance(exc, ValueError) else 500)
-        return RedirectResponse(project.url, status_code=303)
+            return HTMLResponse(_failure(path, str(exc), "../"), status_code=400 if isinstance(exc, ValueError) else 500)
+        return RedirectResponse("../" + project.url, status_code=303)
 
     @app.post("/hub/stop")
     def stop_repo(body: dict = Body(...)) -> dict:
         hub.stop(str(body.get("path") or ""))
         return {"ok": True}
 
-    # -- every project, under one address -----------------------------------
+    @app.post("/hub/machines")
+    def add_machine(request: Request, body: dict = Body(...)) -> dict:
+        """Reach a machine for the first time, and remember it.
+
+        What it serves is shown under this hub's own address, so a machine
+        you add is trusted as this one is. That is why adding one is not a
+        link: a link is something any page can make your browser follow.
+        """
+        if "origin" in request.headers and not local_origin(request.headers):
+            raise HTTPException(403, "machines are added from the hub's own page")
+        try:
+            machine = hub.reach(str(body.get("host") or ""))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        return {"url": machine.url, "where": machine.where}
+
+    @app.get("/hub/reach")
+    def reach(host: str = "") -> Response:
+        """Go to a machine the hub knows, opening the tunnel again if it has
+        dropped. A link, like `/hub/go`."""
+        if host.strip() not in hub.machines:
+            return HTMLResponse(_failure(host, "the hub does not know that machine; add it from the list", "../"), status_code=404)
+        try:
+            machine = hub.reach(host)
+        except (ValueError, RuntimeError) as exc:
+            return HTMLResponse(_failure(host, str(exc), "../"), status_code=502)
+        return RedirectResponse("../" + machine.url, status_code=303)
+
+    @app.post("/hub/forget")
+    def forget(body: dict = Body(...)) -> dict:
+        hub.forget(str(body.get("host") or ""))
+        return {"ok": True}
+
+    # -- everything else, under one address ---------------------------------
 
     clients: dict[str, httpx.AsyncClient] = {}
 
-    def client_for(project: Project) -> httpx.AsyncClient:
-        """One pool of connections to a project's socket, kept between requests."""
-        key = str(project.socket)
+    def client_for(sock: Path) -> httpx.AsyncClient:
+        """One pool of connections to a socket, kept between requests."""
+        key = str(sock)
         if key not in clients:
             clients[key] = httpx.AsyncClient(
                 transport=httpx.AsyncHTTPTransport(uds=key),
@@ -483,63 +736,70 @@ def create_app(hub: Hub) -> FastAPI:
             )
         return clients[key]
 
-    async def started(slug: str) -> Project:
-        """The project, running. A bookmark to one that was stopped starts it."""
+    async def started(slug: str) -> Path:
+        """A project's socket, with the project running behind it. A bookmark
+        to one that was stopped starts it."""
         project = hub.by_slug(slug)
         if project is None:
-            raise HTTPException(404, f"no project is open as {slug}")
+            raise HTTPException(404, "the hub has not opened a project by that name")
         try:
-            return await run_in_threadpool(hub.open, str(project.repo))
+            return (await run_in_threadpool(hub.open, str(project.repo), False)).socket
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(502, str(exc)) from exc
 
-    @app.get("/p/{slug}")
-    def to_the_directory(slug: str) -> Response:
-        # The UI's addresses are relative to the page's directory.
-        return RedirectResponse(f"/p/{slug}/", status_code=308)
+    async def reached(slug: str) -> Path:
+        """This end of the tunnel to a machine, with the tunnel up."""
+        machine = hub.machine(slug)
+        if machine is None:
+            raise HTTPException(404, "the hub does not know a machine by that name")
+        try:
+            return (await run_in_threadpool(hub.reach, machine.host)).socket
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(502, str(exc)) from exc
 
-    @app.api_route(
-        "/p/{slug}/{path:path}",
-        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
-    )
-    async def through(slug: str, path: str, request: Request) -> Response:
-        project = hub.by_slug(slug)
-        if project is None:
-            return HTMLResponse(_failure(slug, "the hub has not opened a project by that name"), status_code=404)
+    async def relay(request: Request, sock: Path, path: str, again, name: str, back: str) -> Response:
+        """Pass a request to what listens on `sock`, and its answer back.
+
+        `again` brings the far end back when it has gone, a stopped project or
+        a dropped tunnel, and the request is then sent once more.
+        """
         headers = [(k, v) for k, v in request.headers.raw if k.decode("latin-1").lower() not in HOP_BY_HOP]
         has_body = "content-length" in request.headers or "transfer-encoding" in request.headers
 
-        async def send() -> httpx.Response:
-            upstream = client_for(project).build_request(
+        async def send(to: Path) -> httpx.Response:
+            upstream = client_for(to).build_request(
                 request.method,
                 httpx.URL(path="/" + path, query=request.url.query.encode()),
                 headers=headers,
                 content=request.stream() if has_body else None,
             )
-            return await client_for(project).send(upstream, stream=True)
+            return await client_for(to).send(upstream, stream=True)
 
         try:
-            answer = await send()
+            answer = await send(sock)
         except httpx.TransportError:
             if has_body:
                 # The body has been read once and cannot be sent again.
-                return Response("the project stopped; reload the page", status_code=502)
+                return Response("the connection dropped; try that again", status_code=502)
             try:
-                project = await started(slug)
-                answer = await send()
+                answer = await send(await again())
             except (HTTPException, httpx.TransportError) as exc:
-                reason = exc.detail if isinstance(exc, HTTPException) else "the project did not answer"
-                return HTMLResponse(_failure(str(project.repo), str(reason)), status_code=502)
+                reason = exc.detail if isinstance(exc, HTTPException) else "it did not answer"
+                return HTMLResponse(_failure(name, str(reason), back), status_code=502)
 
         async def body():
             try:
-                # Raw: what the project compressed stays compressed, and
+                # Raw: what the far end compressed stays compressed, and
                 # nothing is held back waiting to fill a buffer.
                 async for chunk in answer.aiter_raw():
                     yield chunk
+            except httpx.TransportError:
+                # The far end went mid-answer. The page notices a stream that
+                # stopped; there is nothing truthful left to send.
+                return
             finally:
-                # A closed tab cancels this generator; the connection to the
-                # project still has to be given back.
+                # A closed tab cancels this generator; the connection still
+                # has to be given back.
                 with anyio.CancelScope(shield=True):
                     await answer.aclose()
 
@@ -548,9 +808,8 @@ def create_app(hub: Hub) -> FastAPI:
         response.raw_headers = passed
         return response
 
-    @app.websocket("/p/{slug}/{path:path}")
-    async def through_socket(ws: WebSocket, slug: str, path: str) -> None:
-        """A project's WebSocket: today, its terminal."""
+    async def relay_socket(ws: WebSocket, ready, path: str) -> None:
+        """A WebSocket, passed through: a terminal, here or a machine away."""
         from websockets.asyncio.client import unix_connect
         from websockets.exceptions import ConnectionClosed
 
@@ -558,16 +817,16 @@ def create_app(hub: Hub) -> FastAPI:
             await ws.close(code=1008)
             return
         try:
-            project = await started(slug)
+            sock = await ready()
         except HTTPException:
             await ws.close(code=1008)
             return
         query = ws.url.query
         try:
             upstream = await unix_connect(
-                str(project.socket),
+                str(sock),
                 f"ws://localhost/{path}" + (f"?{query}" if query else ""),
-                # This end checked the page's origin; the project checks ours.
+                # This end checked the page's origin; the far end checks ours.
                 origin="http://localhost",
                 compression=None,
                 max_size=None,
@@ -610,6 +869,41 @@ def create_app(hub: Hub) -> FastAPI:
             with contextlib.suppress(Exception):
                 await ws.close()
 
+    EVERY = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+
+    @app.get("/p/{slug}")
+    def to_the_project(slug: str) -> Response:
+        # The UI's addresses are relative to the page's directory.
+        return RedirectResponse(f"{slug}/", status_code=308)
+
+    @app.api_route("/p/{slug}/{path:path}", methods=EVERY)
+    async def through(slug: str, path: str, request: Request) -> Response:
+        back = "../" * (2 + path.count("/"))
+        project = hub.by_slug(slug)
+        if project is None:
+            return HTMLResponse(_failure(slug, "the hub has not opened a project by that name", back), status_code=404)
+        return await relay(request, project.socket, path, lambda: started(slug), str(project.repo), back)
+
+    @app.websocket("/p/{slug}/{path:path}")
+    async def through_socket(ws: WebSocket, slug: str, path: str) -> None:
+        await relay_socket(ws, lambda: started(slug), path)
+
+    @app.get("/m/{name}")
+    def to_the_machine(name: str) -> Response:
+        return RedirectResponse(f"{name}/", status_code=308)
+
+    @app.api_route("/m/{name}/{path:path}", methods=EVERY)
+    async def across(name: str, path: str, request: Request) -> Response:
+        back = "../" * (2 + path.count("/"))
+        machine = hub.machine(name)
+        if machine is None:
+            return HTMLResponse(_failure(name, "the hub does not know a machine by that name", back), status_code=404)
+        return await relay(request, machine.socket, path, lambda: reached(name), machine.host, back)
+
+    @app.websocket("/m/{name}/{path:path}")
+    async def across_socket(ws: WebSocket, name: str, path: str) -> None:
+        await relay_socket(ws, lambda: reached(name), path)
+
     @app.on_event("shutdown")
     async def stop_all() -> None:
         for client in clients.values():
@@ -619,8 +913,14 @@ def create_app(hub: Hub) -> FastAPI:
     return app
 
 
-def _failure(path: str, reason: str) -> str:
-    return FAILURE.replace("PATH", html.escape(path or "nothing")).replace("REASON", html.escape(reason))
+def _failure(what: str, reason: str, back: str) -> str:
+    """The page for something that could not be opened. `back` is the way to
+    the list from wherever this is served."""
+    return (
+        FAILURE.replace("WHAT", html.escape(what or "nothing"))
+        .replace("REASON", html.escape(reason))
+        .replace("BACK", html.escape(back))
+    )
 
 
 KIT = "https://rareone0602.github.io/phy_friends/lib/style/site"
@@ -637,42 +937,54 @@ PAGE = """<!doctype html>
 <link rel="stylesheet" href="KIT/notebook.css">
 <link rel="stylesheet" href="KIT/pencil.css">
 <style>
+  header h1 { margin-bottom: 0; }
+  .machines { display: flex; flex-wrap: wrap; gap: .2em 1.1em; align-items: baseline; margin: 0; }
+  .machines .here { font-weight: 600; }
+  .machines .down { color: var(--ink-2); }
+  .machines input { width: 14em; }
+  .machines .forget { color: var(--ink-2); cursor: pointer; background: none; border: 0; font: inherit; padding: 0 .2em; }
   .repos { list-style: none; padding: 0; margin: 0; }
   .repos li { display: flex; gap: 1em; align-items: baseline; flex-wrap: wrap; }
+  .repos li.group { color: var(--ink-2); font-size: 15px; margin-top: .9em; }
+  .repos li.first .name { font-weight: 600; }
   .repos .name { min-width: 10em; }
+  .repos .state { color: var(--ink-2); font-size: 15px; }
   .repos .where { color: var(--ink-2); font-size: 15px; flex: 1; overflow-wrap: anywhere; }
   .repos .btn { margin-left: auto; }
+  .elsewhere { color: var(--ink-2); font-size: 15px; margin-top: 2em; }
+  .elsewhere code { user-select: all; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
 <script src="KIT/graphite.js"></script>
 <header>
   <h1>galley</h1>
-  <p class="intro">every repository on <span id="where">this machine</span>, each one a click from its own galley.</p>
+  <nav class="machines intro" id="machines" aria-label="machines"><span class="here" id="where">this machine</span></nav>
 </header>
 <main>
   <div class="doc">
     <div class="row">
-      <label for="filter">filter</label>
-      <input id="filter" class="field" placeholder="part of a name or a path" autocomplete="off">
-    </div>
-    <div class="row">
-      <label for="path">or open a path</label>
-      <input id="path" class="field" placeholder="/home/you/papers/draft" autocomplete="off">
-    </div>
-    <div class="actions">
-      <button id="open-path" class="btn">open</button>
-      <button id="rescan" class="btn quiet">look again</button>
+      <label for="find">find a repository, or type a path to open. Enter opens the first.</label>
+      <input id="find" class="field" placeholder="part of a name, or /a/path/to/open" autocomplete="off" autofocus>
     </div>
     <p id="status" class="note" role="status"></p>
     <ul id="repos" class="repos"></ul>
+    <details class="elsewhere">
+      <summary>open this from another computer</summary>
+      <p>On a computer that can SSH to this one, with nothing installed, run</p>
+      <p><code id="tunnel"></code></p>
+      <p>and open <code>http://127.0.0.1:8120/</code> in its browser. Closing it stops nothing here.</p>
+    </details>
   </div>
 </main>
-<footer><span class="meta" id="roots"></span></footer>
+<footer><span class="meta" id="roots"></span> <button id="rescan" class="btn quiet">look again</button></footer>
 <script>
+// Every address here is relative: this page is served at / and, through
+// another machine's hub, at /m/<host>/.
 const list = document.getElementById('repos')
 const status = document.getElementById('status')
-const filter = document.getElementById('filter')
+const find = document.getElementById('find')
+const nav = document.getElementById('machines')
 let repos = []
 
 function say(text, error) {
@@ -680,51 +992,119 @@ function say(text, error) {
   status.className = error ? 'error' : 'note'
 }
 
+const goTo = (path) => 'hub/go?path=' + encodeURIComponent(path)
+const wantsPath = (q) => q.startsWith('/') || q.startsWith('~')
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag)
+  if (cls) node.className = cls
+  if (text !== undefined) node.textContent = text
+  return node
+}
+
+function shown() {
+  const q = find.value.trim().toLowerCase()
+  return repos.filter((r) => !q || r.repo.toLowerCase().includes(q))
+}
+
 function draw() {
-  const q = filter.value.trim().toLowerCase()
-  const shown = repos.filter((r) => !q || r.repo.toLowerCase().includes(q))
+  const rows = shown()
+  const q = find.value.trim()
   list.replaceChildren()
-  if (!shown.length) {
-    const li = document.createElement('li')
-    li.className = 'empty'
-    li.textContent = repos.length ? 'nothing matches.' : 'no repositories found.'
-    list.append(li)
+  if (!rows.length) {
+    list.append(el('li', 'empty', wantsPath(q) ? 'Enter opens ' + q : repos.length ? 'nothing matches.' : 'no repositories found.'))
     return
   }
-  for (const r of shown) {
-    const li = document.createElement('li')
-    const name = document.createElement('span')
-    name.className = 'name'
-    name.textContent = r.name + (r.running ? ' · running' : '')
-    const where = document.createElement('span')
-    where.className = 'where'
-    where.textContent = r.repo
-    li.append(name, where)
-    const open = document.createElement('a')
-    open.className = 'btn quiet'
-    open.textContent = 'open'
-    open.href = goTo(r.repo)
-    li.append(open)
+  const group = (r) => (r.running ? 'open now' : r.opened_at ? 'opened before' : 'everything else')
+  const groups = new Set(rows.map(group))
+  let last = null
+  rows.forEach((r, i) => {
+    if (groups.size > 1 && group(r) !== last) list.append(el('li', 'group', (last = group(r))))
+    const li = el('li', i === 0 && q ? 'first' : '')
+    const name = el('a', 'name', r.name)
+    name.href = goTo(r.repo)
+    li.append(name)
+    if (r.working) li.append(el('span', 'state', r.working + (r.working === 1 ? ' agent' : ' agents') + ' working'))
+    li.append(el('span', 'where', r.repo))
     if (r.running) {
-      const stop = document.createElement('button')
-      stop.className = 'btn quiet'
-      stop.textContent = 'stop'
-      stop.onclick = () => halt(r.repo)
+      const stop = el('button', 'btn quiet', 'stop')
+      stop.title = r.working ? 'Stops its agents and its terminals too' : 'Stops its Galley, and any terminal open in it'
+      stop.onclick = () => post('hub/stop', { path: r.repo }).then(() => load(false))
       li.append(stop)
     }
     list.append(li)
+  })
+}
+
+function post(url, body) {
+  return fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+}
+
+function machines(body) {
+  // Not while you are typing a machine's name into it.
+  if (nav.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return
+  nav.replaceChildren()
+  // Reached through another hub, this page sits at .../m/<host>/ and the hub
+  // you came from is two steps up.
+  if (/\\/m\\/[^/]+\\/$/.test(location.pathname)) {
+    const back = el('a', '', '\\u2190 back')
+    back.href = '../../'
+    nav.append(back)
+    fetch('../../hub/repos').then((r) => r.json()).then((outer) => { back.textContent = '\\u2190 ' + outer.where }).catch(() => {})
   }
+  nav.append(el('span', 'here', body.where))
+  for (const m of body.machines) {
+    const one = el('span')
+    const link = el('a', m.up ? '' : 'down', m.where || m.host)
+    link.href = 'hub/reach?host=' + encodeURIComponent(m.host)
+    link.title = m.host + (m.up ? '' : ' \\u2014 not connected; opening it connects')
+    const forget = el('button', 'forget', '\\u00d7')
+    forget.title = 'Forget ' + m.host + '. Nothing on it is stopped.'
+    forget.onclick = () => post('hub/forget', { host: m.host }).then(() => load(false))
+    one.append(link, forget)
+    nav.append(one)
+  }
+  const add = el('button', 'btn quiet', '+ another machine')
+  add.onclick = () => {
+    const field = el('input', 'field')
+    field.placeholder = 'user@host, as for ssh'
+    field.autocomplete = 'off'
+    field.onkeydown = async (e) => {
+      if (e.key === 'Escape') {
+        field.remove()
+        add.hidden = false
+      }
+      const host = field.value.trim()
+      if (e.key !== 'Enter' || !host) return
+      say('connecting to ' + host + '\\u2026')
+      field.disabled = true
+      try {
+        const res = await post('hub/machines', { host })
+        const body = await res.json()
+        if (!res.ok) throw new Error(body.detail || res.statusText)
+        window.location = body.url
+      } catch (err) {
+        say(String(err.message || err), true)
+        field.disabled = false
+        field.focus()
+      }
+    }
+    add.hidden = true
+    nav.append(field)
+    field.focus()
+  }
+  nav.append(add)
 }
 
 async function load(rescan) {
-  say(rescan ? 'looking…' : '')
+  if (rescan) say('looking\\u2026')
   try {
-    const res = await fetch('/hub/repos' + (rescan ? '?rescan=true' : ''))
-    const body = await res.json()
+    const body = await (await fetch('hub/repos' + (rescan ? '?rescan=true' : ''))).json()
     repos = body.repos
-    document.getElementById('roots').textContent = 'searching ' + body.roots.join(' · ')
-    document.getElementById('where').textContent = body.where
-    document.title = 'galley · ' + body.where
+    document.getElementById('roots').textContent = 'searching ' + body.roots.join(' \\u00b7 ')
+    document.getElementById('tunnel').textContent = 'ssh -N -L 8120:' + body.reach.socket + ' ' + body.reach.login
+    document.title = 'galley \\u00b7 ' + body.where
+    machines(body)
     say('')
     draw()
   } catch (e) {
@@ -732,28 +1112,18 @@ async function load(rescan) {
   }
 }
 
-function goTo(path) {
-  return '/hub/go?path=' + encodeURIComponent(path)
-}
-
-async function halt(path) {
-  await fetch('/hub/stop', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ path }),
-  })
-  load(false)
-}
-
-filter.addEventListener('input', draw)
-document.getElementById('rescan').onclick = () => load(true)
-document.getElementById('open-path').onclick = () => {
-  const p = document.getElementById('path').value.trim()
-  if (p) window.location = goTo(p)
-}
-document.getElementById('path').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') document.getElementById('open-path').click()
+find.addEventListener('input', draw)
+find.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return
+  const q = find.value.trim()
+  const first = shown()[0]
+  if (wantsPath(q) && !(first && first.repo === q)) window.location = goTo(q)
+  else if (first) window.location = goTo(first.repo)
 })
+document.getElementById('rescan').onclick = () => load(true)
+// Agents finish and projects stop while this page sits in a tab.
+setInterval(() => { if (!document.hidden) load(false) }, 15000)
+document.addEventListener('visibilitychange', () => { if (!document.hidden) load(false) })
 load(false)
 </script>
 </body>
@@ -765,9 +1135,9 @@ FAILURE = PAGE[: PAGE.index("<header>")] + """<header>
 </header>
 <main>
   <div class="doc">
-    <p>could not open PATH.</p>
+    <p>could not open WHAT.</p>
     <p class="error">REASON</p>
-    <div class="actions"><a class="btn quiet" href="/">back to the list</a></div>
+    <div class="actions"><a class="btn quiet" href="BACK">back to the list</a></div>
   </div>
 </main>
 </body>

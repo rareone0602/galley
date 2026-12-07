@@ -9,10 +9,10 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 
-from . import branches, build, config, diff, files, git, project, sessions, synctex, terminal, usage
+from . import branches, build, config, diff, files, git, project, quick, sessions, synctex, terminal, usage
 from .deps import Deps
 
-AREAS = (config, sessions, branches, files, diff, git, build, synctex, project, usage, terminal)
+AREAS = (config, sessions, branches, files, diff, git, build, synctex, project, usage, terminal, quick)
 
 __all__ = ["AREAS", "Deps", "register_all"]
 

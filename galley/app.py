@@ -22,6 +22,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from .bus import EventBus
 from .config import Config, load
 from .db import Database
+from .loopback import LOOPBACK, LoopbackOnly
 from .routes import Deps, register_all
 from .services import worktree
 from .services.agent import AgentService
@@ -82,6 +83,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         finally:
             await work.shutdown()
             await agents.shutdown()
+            await deps.quick.shutdown()
+            await deps.terminals.shutdown()
             db.close()
 
     app = FastAPI(title="Galley", version="0.1.0", lifespan=lifespan)
@@ -92,6 +95,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     app.state.deps = deps
     register_all(app, deps)
     app.add_middleware(Compress)
+    # Bound to every address, Galley was opened to the network on purpose and
+    # goes by whatever name the network gives it. Otherwise it answers to this
+    # machine's own names, and to the one address it was told to listen on.
+    if cfg.server.bind not in ("0.0.0.0", "::"):
+        app.add_middleware(LoopbackOnly, also=frozenset({cfg.server.bind}) - LOOPBACK)
 
     # The UI is mounted last: it claims "/", which would otherwise shadow the
     # API routes registered above it.

@@ -1,14 +1,14 @@
 import { json, qs } from './client'
-import type { Agent, Selection, Session } from './types'
+import type { Agent, Depth, Selection, Session } from './types'
 
 /** Agent sessions: create one, talk to it, stop it, put its worktree away. */
 export const sessionsApi = {
   sessions: () => json<Session[]>('/api/sessions'),
   session: (id: string) => json<Session>(`/api/sessions/${id}`),
-  createSession: (prompt: string, selection?: Selection, provider?: Agent) =>
+  createSession: (prompt: string, selection?: Selection, provider?: Agent, depth?: Depth) =>
     json<Session>('/api/sessions', {
       method: 'POST',
-      body: JSON.stringify({ prompt, start: true, selection, provider }),
+      body: JSON.stringify({ prompt, start: true, selection, provider, depth }),
     }),
   /** Say something to a chat. Mid-turn, Claude is told after its current
    *  step ("steered"); Codex is stopped and starts again ("interrupted"). */

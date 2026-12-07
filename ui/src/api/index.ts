@@ -10,6 +10,7 @@ import { diffApi } from './diff'
 import { filesApi } from './files'
 import { gitApi } from './git'
 import { projectApi } from './project'
+import { quickApi } from './quick'
 import { sessionsApi } from './sessions'
 import { synctexApi } from './synctex'
 import { usageApi } from './usage'
@@ -18,7 +19,7 @@ export * from './types'
 export * from './project'
 export { applyOps } from './diff'
 export { textDigest } from './files'
-export { BASE, HttpError, at, json, qs } from './client'
+export { BASE, HttpError, Unreachable, at, connection, json, qs } from './client'
 
 export const api = {
   ...configApi,
@@ -31,4 +32,5 @@ export const api = {
   ...buildApi,
   ...synctexApi,
   ...usageApi,
+  ...quickApi,
 }

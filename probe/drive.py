@@ -645,21 +645,24 @@ async def run(page):
 
 
 async def use_the_terminal(page):
-    """Typed into, looked away from, and found as it was left."""
-    screen = "(document.querySelector('.terminal .xterm-rows')?.textContent || '')"
+    """Typed into beside other work, put away, reloaded over, and found as it
+    was left: the shells are the server's, not the page's."""
+    shown = "document.querySelector('.shell-pane:not([hidden]) .xterm-rows')"
+    screen = f"({shown}?.textContent || '')"
+    rail = ("[...document.querySelectorAll('.rail-link')]"
+            ".find(b => b.textContent.trim() === 'terminal').click()")
 
     async def type_in(line):
         """A line, then Enter as a key: inserted text carries no key press."""
-        await page.js("document.querySelector('.terminal textarea').focus()")
+        await page.js("document.querySelector('.shell-pane:not([hidden]) textarea').focus()")
         if line:
             await page.send("Input.insertText", text=line)
         enter = {"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}
         await page.send("Input.dispatchKeyEvent", type="keyDown", text="\r", **enter)
         await page.send("Input.dispatchKeyEvent", type="keyUp", **enter)
 
-    await page.js("[...document.querySelectorAll('.rail-link')]"
-                  ".find(b => b.textContent.trim() === 'terminal').click()")
-    check("the terminal opens", await page.until("!!document.querySelector('.terminal textarea')", 15))
+    await page.js(rail)
+    check("the terminal opens", await page.until(f"!!{shown}", 15))
     await asyncio.sleep(1.0)  # the shell's own start-up files
     # Arithmetic, so the answer is on the screen only if the shell ran it.
     await type_in("cd . && echo galley-$((6*7)) && pwd")
@@ -668,17 +671,44 @@ async def use_the_terminal(page):
     check("and the shell is in the paper's repository",
           await page.until(f"{screen}.replace(/\\s/g, '').includes('project/paper')", 5),
           await page.js(screen))
+    check("it sits under the editor, not in place of it",
+          await page.js(f"!!document.querySelector('.pane-column .pane') && !!{shown}"))
     await page.shot("terminal")
 
     await page.js("[...document.querySelectorAll('.rail-link')]"
                   ".find(b => b.textContent.includes('git')).click()")
-    check("looking elsewhere hides it", await page.until("document.querySelector('.terminal')?.hidden === true", 5))
-    await page.js("[...document.querySelectorAll('.rail-link')]"
-                  ".find(b => b.textContent.trim() === 'terminal').click()")
-    check("and coming back finds the same shell",
-          await page.until(f"document.querySelector('.terminal')?.hidden === false && {screen}.includes('galley-42')", 5))
+    await asyncio.sleep(0.3)
+    check("and stays while you look at something else", await page.js(f"{screen}.includes('galley-42')"))
+
+    await page.js("[...document.querySelectorAll('.dock-tabs button')].find(b => b.textContent.trim() === '+').click()")
+    check("a second shell is a second tab",
+          await page.until("document.querySelectorAll('.dock-tab').length === 2", 10))
+    await asyncio.sleep(0.8)
+    await type_in("echo second-$((20+1))")
+    check("which is a shell of its own",
+          await page.until(f"{screen}.includes('second-21') && !{screen}.includes('galley-42')", 10),
+          await page.js(screen))
+    await page.js("document.querySelectorAll('.dock-tab .end')[1].click()")
+    check("closing it ends it and shows the first again",
+          await page.until(f"document.querySelectorAll('.dock-tab').length === 1 && {screen}.includes('galley-42')", 10),
+          await page.js(screen))
+
+    await page.js(rail)
+    check("put away, the shell is hidden", await page.until(f"!{shown}", 5))
+    await asyncio.sleep(0.6)  # the layout is remembered a moment after it changes
+    await page.send("Page.reload")
+    await page.until("!!document.querySelector('.rail-link')", 20)
+    await asyncio.sleep(0.5)
+    check("a reload leaves the terminal put away", not await page.js(f"!!{shown}"))
+    await page.js(rail)
+    check("and opening it finds the same shell, with what it printed",
+          await page.until(f"{screen}.includes('galley-42')", 15), await page.js(screen))
     await type_in("echo still-$((40+2))")
     check("still listening", await page.until(f"{screen}.includes('still-42')", 10), await page.js(screen))
+    check("the tab says which machine this is",
+          await page.js("document.title.includes(' · ') && !!document.querySelector('.toolbar .machine')"),
+          await page.js("document.title"))
+    await page.js(rail)
 
 
 async def clear_a_branch_left_by_a_deleted_chat(page):

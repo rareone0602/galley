@@ -2,10 +2,13 @@ import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { type ImperativePanelHandle, Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels'
 import {
   AGENT_NAMES,
+  Unreachable,
   api,
+  connection,
   type Agent,
   type Branch,
   type Config,
+  type Depth,
   type Selection,
   type Session,
   type SourceLocation,
@@ -15,9 +18,11 @@ import Editor from './components/Editor'
 import FileTree from './components/FileTree'
 import GitPanel from './components/GitPanel'
 
+import type { TerminalAsk } from './components/TerminalDock'
+
 // Loaded when first opened: the terminal emulator is a third of a megabyte
 // that a session spent writing never needs.
-const TerminalPane = lazy(() => import('./components/TerminalPane'))
+const TerminalDock = lazy(() => import('./components/TerminalDock'))
 import LogPane from './components/LogPane'
 import MergePane from './components/MergePane'
 import PdfPane from './components/PdfPane'
@@ -35,7 +40,6 @@ type View =
   | { kind: 'chat'; branch: string; part: 'conversation' | 'changes' }
   | { kind: 'new' }
   | { kind: 'git' }
-  | { kind: 'terminal' }
 
 /** Whether writing this file could change the printed page. A note, a script
  *  or a data file cannot, and rebuilding the paper because you edited a README
@@ -61,7 +65,32 @@ export default function App() {
   /** Every branch with work on it. A chat is a branch with a conversation. */
   const [branches, setBranches] = useState<Branch[]>([])
   const [view, setView] = useState<View>({ kind: 'file' })
-  const [terminalOpened, setTerminalOpened] = useState(false)
+  /* The terminals: a dock under the middle column. Mounted when first
+   * opened, and after that only put away, so a tab keeps its scrollback. */
+  const [dockMounted, setDockMounted] = useState(false)
+  const [dockOpen, setDockOpen] = useState(false)
+  const [terminalAsk, setTerminalAsk] = useState<TerminalAsk | null>(null)
+  const dockPanel = useRef<ImperativePanelHandle>(null)
+  /* Whether the last request was answered. A tunnel that drops is said once,
+   * in the toolbar, rather than as an error under every pane. */
+  const [reachable, setReachable] = useState(connection.reachable)
+  useEffect(() => connection.subscribe(setReachable), [])
+  /** How big a new chat is meant to be. Remembered on this machine. */
+  const [depth, setDepthState] = useState<Depth>(() => {
+    try {
+      return localStorage.getItem('galley.depth') === 'light' ? 'light' : 'thorough'
+    } catch {
+      return 'thorough'
+    }
+  })
+  const setDepth = (next: Depth) => {
+    setDepthState(next)
+    try {
+      localStorage.setItem('galley.depth', next)
+    } catch {
+      // As for the agent: a browser that refuses storage forgets on reload.
+    }
+  }
   /** Which agent a new chat runs. Remembered on this machine. */
   const [agent, setAgentState] = useState<Agent | null>(() => {
     try {
@@ -143,7 +172,8 @@ export default function App() {
       setSessions(rows)
       setBranches(work)
     } catch (e) {
-      setError(String(e))
+      // The toolbar says the connection is down; the next poll tries again.
+      if (!(e instanceof Unreachable)) setError(String(e))
     }
   }, [setError])
 
@@ -152,7 +182,9 @@ export default function App() {
       .config()
       .then((c) => {
         setConfig(c)
-        setOpenPath((p) => p ?? c.main_tex)
+        setOpenPath((p) => p ?? c.opens)
+        // Two tabs, two machines: the tab says which.
+        document.title = `${c.paper_repo.split('/').slice(-1)[0]} · ${c.where.split('@').slice(-1)[0]}`
         configure(c.usage)
         record('app.open')
       })
@@ -164,9 +196,9 @@ export default function App() {
    * "working" and its count of changed files follow it closely. */
   const anyRunning = sessions.some((s) => s.running)
   useEffect(() => {
-    const timer = setInterval(reload, anyRunning ? 2000 : 5000)
+    const timer = setInterval(reload, anyRunning || !reachable ? 2000 : 5000)
     return () => clearInterval(timer)
-  }, [reload, anyRunning])
+  }, [reload, anyRunning, reachable])
 
   const live = sessions.filter((s) => s.status !== 'removed')
   const sessionOf = (b: Branch) => (b.session_id ? (live.find((s) => s.id === b.session_id) ?? null) : null)
@@ -193,6 +225,52 @@ export default function App() {
    * to the PDF pane; a note, a config or a table the browser can draw itself. */
   const preview =
     view.kind === 'file' && previewOffFor !== openPath ? previewKind(openPath) : null
+
+  /* A repository that builds no paper has nothing for the right-hand column
+   * to show except a preview, so the column follows it: there for a README,
+   * out of the way for a script. */
+  const noPaper = config !== null && !config.builds_pdf
+  useEffect(() => {
+    if (!noPaper) return
+    const panel = pdfPanel.current
+    if (!panel) return
+    if (preview) panel.expand()
+    else panel.collapse()
+  }, [noPaper, preview])
+
+  const showDock = useCallback((show?: boolean) => {
+    const panel = dockPanel.current
+    if (!panel) return
+    if (show ?? panel.isCollapsed()) {
+      setDockMounted(true)
+      panel.expand()
+      // Never opened before, it has no size to come back to.
+      if (panel.getSize() < 20) panel.resize(40)
+    } else panel.collapse()
+  }, [])
+
+  /** A shell in a chat's copy of the paper, or in the repository. */
+  const openTerminal = useCallback(
+    (sessionId: string | null) => {
+      setTerminalAsk({ sessionId, nonce: Date.now() })
+      showDock(true)
+      record('tab.show', { tab: 'terminal' })
+    },
+    [showDock],
+  )
+
+  /* Ctrl+` opens the terminals and puts them away, from anywhere, the
+   * terminal included: caught on the way down, before the emulator has it. */
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== '`' || !(event.ctrlKey || event.metaKey) || event.altKey) return
+      event.preventDefault()
+      event.stopPropagation()
+      showDock()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [showDock])
 
   const markStuck = useCallback((path: string, isStuck: boolean) => {
     setStuck((prev) => {
@@ -269,7 +347,7 @@ export default function App() {
     async (prompt: string, selection?: Selection) => {
       setStarting(true)
       try {
-        const s = await api.createSession(prompt, selection, chosen)
+        const s = await api.createSession(prompt, selection, chosen, chosen === 'claude' ? depth : undefined)
         setError(null)
         await reload()
         openChat(s.branch)
@@ -280,7 +358,7 @@ export default function App() {
         setStarting(false)
       }
     },
-    [reload, chosen, openChat, setError],
+    [reload, chosen, depth, openChat, setError],
   )
 
   const askAboutSelection = useCallback(
@@ -364,6 +442,7 @@ export default function App() {
           {s?.running && <span className="dot running" />}
           {s?.status === 'error' && !s.running && <span className="dot error" />}
           <span>{s ? AGENT_NAMES[s.provider ?? 'claude'] : b.branch}</span>
+          {s?.depth === 'light' && <span title="A light chat: the quicker model">light</span>}
           {state && <span>{state}</span>}
           {b.files > 0 && (
             <span title={`${b.added} lines added, ${b.removed} removed`}>
@@ -396,8 +475,18 @@ export default function App() {
         <span className="project" title={config?.paper_repo}>
           {config ? config.paper_repo.split('/').slice(-1)[0] : '…'}
         </span>
+        {config && (
+          <span className="meta machine" title={`This Galley, its files and its terminals are on ${config.where}`}>
+            on {config.where.split('@').slice(-1)[0]}
+          </span>
+        )}
         <span className="spacer" />
-        {!pdfOpen && (
+        {!reachable && (
+          <span className="offline" role="status">
+            connection lost. retrying…
+          </span>
+        )}
+        {!pdfOpen && (preview || !noPaper) && (
           <button className="tiny" onClick={togglePdf}>
             {preview ? 'show preview' : 'show PDF'}
           </button>
@@ -477,13 +566,12 @@ export default function App() {
                   git — commit &amp; publish
                 </button>
                 <button
-                  className={`rail-link${view.kind === 'terminal' ? ' on' : ''}`}
+                  className={`rail-link${dockOpen ? ' on' : ''}`}
                   onClick={() => {
-                    setTerminalOpened(true)
-                    setView({ kind: 'terminal' })
-                    record('tab.show', { tab: 'terminal' })
+                    if (!dockOpen) record('tab.show', { tab: 'terminal' })
+                    showDock()
                   }}
-                  title="A shell in this repository, on the machine Galley runs on"
+                  title={`Your shell in this repository${config ? `, on ${config.where}` : ''}. Ctrl+\` opens and hides it; it keeps running either way.`}
                 >
                   terminal
                 </button>
@@ -496,6 +584,8 @@ export default function App() {
 
         {/* -- middle: what you picked ----------------------------------- */}
         <Panel id="work" order={2} minSize={25}>
+         <PanelGroup autoSaveId="galley-work" direction="vertical">
+          <Panel id="main" order={1} minSize={15}>
           <section className="pane-column">
             {view.kind === 'chat' && picked && (
               <nav className="tabs">
@@ -529,11 +619,6 @@ export default function App() {
                 <span className="view-title">git</span>
               </nav>
             )}
-            {view.kind === 'terminal' && (
-              <nav className="tabs">
-                <span className="view-title">terminal</span>
-              </nav>
-            )}
 
             <div className={`pane${view.kind === 'git' ? '' : ' flush'}`}>
               {error && (
@@ -552,6 +637,7 @@ export default function App() {
                   onSaved={noteSaved}
                   onAsk={askAboutSelection}
                   agentName={agentName}
+                  quickWhy={config ? config.quick : 'loading'}
                   busy={starting}
                   jumpTo={jumpTo}
                   onShowInPdf={config?.builds_pdf ? showLineInPdf : undefined}
@@ -577,17 +663,53 @@ export default function App() {
                 />
               )}
               {view.kind === 'new' && config && (
-                <NewChat config={config} agent={chosen} onAgent={setAgent} onStart={(p) => startChat(p)} />
+                <NewChat
+                  config={config}
+                  agent={chosen}
+                  onAgent={setAgent}
+                  depth={depth}
+                  onDepth={setDepth}
+                  onStart={(p) => startChat(p)}
+                />
               )}
               {view.kind === 'git' && <GitPanel onOpenFile={openFile} />}
-              {/* Kept once opened, and hidden rather than removed: see TerminalPane. */}
-              {terminalOpened && (
-                <Suspense fallback={null}>
-                  <TerminalPane hidden={view.kind !== 'terminal'} />
-                </Suspense>
-              )}
             </div>
           </section>
+          </Panel>
+
+          <PanelResizeHandle
+            className={`handle horizontal${dockOpen ? '' : ' off'}`}
+            onDragging={setResizing}
+            aria-label="Resize the terminal"
+          />
+
+          {/* -- under it: your shells ----------------------------------- */}
+          <Panel
+            id="dock"
+            order={2}
+            ref={dockPanel}
+            defaultSize={0}
+            minSize={14}
+            collapsible
+            collapsedSize={0}
+            onCollapse={() => setDockOpen(false)}
+            onExpand={() => {
+              setDockMounted(true)
+              setDockOpen(true)
+            }}
+          >
+            {dockMounted && (
+              <Suspense fallback={null}>
+                <TerminalDock
+                  shown={dockOpen}
+                  ask={terminalAsk}
+                  labelFor={(id) => branches.find((b) => b.session_id === id)?.label ?? null}
+                  onHide={() => showDock(false)}
+                />
+              </Suspense>
+            )}
+          </Panel>
+         </PanelGroup>
         </Panel>
 
         <PanelResizeHandle className="handle" onDragging={setResizing} aria-label="Resize the PDF" />
@@ -607,7 +729,9 @@ export default function App() {
           {/* The preview covers the PDF rather than replacing it, so the
               built paper is still there when you go back to a .tex file. */}
           <div className="right-column">
-            <PdfPane
+            {/* Not before the config says whether there is a paper: a build
+                started on the assumption that there is one fails in red. */}
+            {config && <PdfPane
               branch={picked?.branch ?? null}
               theirs={theirs}
               latexdiffAvailable={config?.latexdiff ?? false}
@@ -620,7 +744,7 @@ export default function App() {
               buildsPdf={config?.builds_pdf ?? true}
               savedAt={savedAt}
               onBuilt={noteBuilt}
-            />
+            />}
             {preview && openPath && (
               <PreviewPane
                 path={openPath}
@@ -649,6 +773,9 @@ export default function App() {
               ...(s ? [{ label: 'open', run: () => openChat(menu.branch.branch) }] : []),
               ...(menu.branch.files > 0
                 ? [{ label: 'review changes', run: () => openChat(menu.branch.branch, 'changes') }]
+                : []),
+              ...(s && s.status !== 'removed'
+                ? [{ label: 'terminal in its copy', run: () => openTerminal(s.id) }]
                 : []),
               ...(s?.running
                 ? [{ label: 'stop', run: () => void api.stopSession(s.id).then(reload, (e) => setError(String(e))) }]

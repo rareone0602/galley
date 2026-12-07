@@ -270,11 +270,6 @@ def _hub_detached(args, sock: Path) -> int:
     return 1
 
 
-#: What `galley connect` runs on the far machine. A shell that SSH starts for
-#: a command often lacks ~/.local/bin, which is where the installer puts it.
-REMOTE_HUB = 'g=$(command -v galley || echo "$HOME/.local/bin/galley"); exec "$g" hub --socket --detach'
-
-
 def _free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -294,55 +289,70 @@ def _hub_on(port: int) -> bool:
 
 
 def _connect(args) -> int:
-    """Open another machine's hub here, through SSH."""
-    host = args.host
-    print(f"galley: starting the hub on {host}")
-    # stderr is left alone so a password or passphrase prompt reaches you.
-    started = subprocess.run(["ssh", host, REMOTE_HUB], stdout=subprocess.PIPE, text=True)
-    lines = [line.strip() for line in started.stdout.splitlines() if line.strip()]
-    sock = lines[-1] if lines else ""
-    if started.returncode != 0 or not (sock.startswith("/") and sock.endswith(".sock")):
-        print(
-            f"galley: could not start the hub on {host}. Is Galley installed there? "
-            "Run deploy/install.sh from a checkout on that machine.",
-            file=sys.stderr,
-        )
-        return 1
+    """Open another machine's hub here, through SSH, and keep it open.
 
+    A tunnel that drops, with the VPN or a laptop's lid, is opened again on
+    the same port, so the page in the browser picks up where it was.
+    """
+    from . import hub as hubmod
+
+    host = args.host
     # The same port for the same host every time, so a bookmark holds.
     port = args.local_port or 8200 + zlib.crc32(host.encode()) % 700
     while not _free(port):
         port += 1
-    tunnel = subprocess.Popen(
-        [
-            "ssh", "-N",
-            "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=30",
-            # The link carries keystrokes; compressing them only delays them.
-            "-o", "Compression=no",
-            "-L", f"127.0.0.1:{port}:{sock}",
-            host,
-        ]
-    )
     url = f"http://127.0.0.1:{port}/"
+    opened = False
+    wait = 1.0
     try:
-        deadline = time.time() + 30
-        while not _hub_on(port):
-            if tunnel.poll() is not None or time.time() > deadline:
-                print(f"galley: the tunnel to {host} did not open", file=sys.stderr)
+        while True:
+            if not opened:
+                print(f"galley: starting the hub on {host}")
+            # stderr is left alone so a password or passphrase prompt reaches you.
+            started = subprocess.run(["ssh", host, hubmod.REMOTE_HUB], stdout=subprocess.PIPE, text=True)
+            lines = [line.strip() for line in started.stdout.splitlines() if line.strip()]
+            sock = lines[-1] if lines else ""
+            tunnel = None
+            if started.returncode == 0 and sock.startswith("/") and sock.endswith(".sock"):
+                tunnel = subprocess.Popen(
+                    ["ssh", "-N", *hubmod.SSH_TUNNEL, "-L", f"127.0.0.1:{port}:{sock}", host]
+                )
+                deadline = time.time() + 30
+                while not _hub_on(port) and tunnel.poll() is None and time.time() < deadline:
+                    time.sleep(0.2)
+            elif not opened:
+                print(
+                    f"galley: could not start the hub on {host}. Is Galley installed there? "
+                    "Run deploy/install.sh from a checkout on that machine.",
+                    file=sys.stderr,
+                )
                 return 1
-            time.sleep(0.2)
-        print(f"galley: {host} is at {url}")
-        print("galley: Ctrl-C closes the tunnel; the hub and its agents keep running there")
-        if not args.no_browser:
-            webbrowser.open(url)
-        tunnel.wait()
-        return tunnel.returncode or 0
+            if tunnel is not None and tunnel.poll() is None and _hub_on(port):
+                if not opened:
+                    print(f"galley: {host} is at {url}")
+                    print("galley: Ctrl-C closes the tunnel; the hub and its agents keep running there")
+                    if not args.no_browser:
+                        webbrowser.open(url)
+                else:
+                    print(f"galley: back in touch with {host}")
+                opened, wait = True, 1.0
+                try:
+                    tunnel.wait()
+                finally:
+                    with contextlib.suppress(ProcessLookupError):
+                        tunnel.terminate()
+            else:
+                if tunnel is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        tunnel.terminate()
+                if not opened:
+                    print(f"galley: the tunnel to {host} did not open", file=sys.stderr)
+                    return 1
+            print(f"galley: lost {host}; trying again in {wait:.0f} s (Ctrl-C to stop)")
+            time.sleep(wait)
+            wait = min(wait * 2, 30.0)
     except KeyboardInterrupt:
         return 0
-    finally:
-        with contextlib.suppress(ProcessLookupError):
-            tunnel.terminate()
 
 
 def _caps(agent) -> str:

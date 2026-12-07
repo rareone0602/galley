@@ -169,7 +169,7 @@ def test_a_switched_off_log_accepts_and_discards(paper_repo, tmp_path) -> None:
     )
     cfg = load(path)
     assert cfg.usage.enabled is False
-    with TestClient(create_app(cfg)) as c:
+    with TestClient(create_app(cfg), base_url="http://127.0.0.1") as c:
         assert c.get("/api/config").json()["usage"] is False
         answer = c.post("/api/usage", json={"entries": [{"kind": "app.open"}]})
         assert answer.status_code == 200 and answer.json()["recorded"] == 0

@@ -9,7 +9,7 @@ asks.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -19,7 +19,9 @@ from ..config import Config
 from ..db import Database
 from ..services import files, source, usage
 from ..services.agent import AgentService
+from ..services.quick import Quick
 from ..services.source import Source
+from ..services.terminal import Terminals
 from ..services.work import WorkTable
 
 
@@ -30,6 +32,13 @@ class Deps:
     bus: EventBus
     agents: AgentService
     work: WorkTable
+    #: Your shells, which outlive the pane and the connection that shows them.
+    terminals: Terminals = field(default_factory=Terminals)
+    quick: Quick = None  # type: ignore[assignment]  # set in __post_init__
+
+    def __post_init__(self) -> None:
+        if self.quick is None:
+            object.__setattr__(self, "quick", Quick(self.cfg))
 
     # -- the questions more than one area asks ---------------------------
 

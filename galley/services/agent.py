@@ -736,6 +736,7 @@ class AgentService:
         slug: str | None = None,
         selection: Selection | None = None,
         provider: str | None = None,
+        depth: str | None = None,
     ) -> dict:
         """Make the worktree and the session row. Does not start the agent."""
         provider = provider or self.cfg.agent.provider
@@ -765,6 +766,7 @@ class AgentService:
             prompt=prompt,
             status="created",
             provider=provider,
+            depth="light" if depth == "light" else None,
             base_sha=tree.base_sha,
             sel_path=selection.path if selection else None,
             sel_start=selection.start if selection else None,
@@ -888,6 +890,9 @@ class AgentService:
         tree = Path(row["worktree_path"])
         writable = self.cfg.paths.writable
         guarded = (tree, agent.fan_out_depth, agent.web, agent.shell, writable)
+        # A chat started as a light one: the same tools and the same rules,
+        # answered by a quicker model that thinks less before it starts.
+        light = row.get("depth") == "light"
         return ClaudeAgentOptions(
             cwd=row["worktree_path"],
             # Exactly the tools the guard allows, and no loader in front of
@@ -909,7 +914,7 @@ class AgentService:
             # Opus by default. This is a workbench for one careful patch at a
             # time, read sentence by sentence by a human who will reject half
             # of it; the model is the cheapest part of that loop to get right.
-            model=agent.model,
+            model=agent.light_model if light else agent.model,
             fallback_model=agent.fallback_model,
             # Both None unless the config asks for them.
             max_turns=agent.max_turns,
@@ -921,7 +926,7 @@ class AgentService:
             # How hard to work before answering, and whether to think first.
             # "adaptive" lets the model decide when thinking is worth it, which
             # is what the current Opus is built around.
-            effort=agent.effort,
+            effort=agent.light_effort if light else agent.effort,
             thinking=agent.thinking_config,
             # Helpers, and the two kinds of them. None when fanning out is off,
             # so the tool has nothing to name and the model does not try.

@@ -35,6 +35,7 @@ def register(app: FastAPI, d: Deps) -> None:
                 body.get("slug"),
                 Selection.from_request(body.get("selection")),
                 provider=body.get("provider") or None,
+                depth=body.get("depth") or None,
             )
         except SessionLimitReached as exc:
             raise HTTPException(429, str(exc)) from exc
@@ -45,7 +46,7 @@ def register(app: FastAPI, d: Deps) -> None:
             # How a session begins is the question: from a passage you
             # highlighted, or from the box with the whole paper in mind.
             {"from": "selection" if body.get("selection") else "prompt",
-             "prompt": prompt, "provider": row.get("provider")},
+             "prompt": prompt, "provider": row.get("provider"), "depth": row.get("depth") or "thorough"},
         )
         if body.get("start", True):
             try:

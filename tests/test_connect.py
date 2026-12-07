@@ -34,7 +34,7 @@ while i < len(args):
         forward = args[i + 1]; i += 2
     elif args[i] == "-o":
         i += 2
-    elif args[i] == "-N":
+    elif args[i] in ("-N", "--"):
         i += 1
     else:
         rest.append(args[i]); i += 1
@@ -43,7 +43,12 @@ if forward is None:
     # ssh HOST COMMAND
     os.execvp("sh", ["sh", "-c", rest[1]])
 
-_, port, sock = forward.split(":", 2)
+if forward.startswith("/"):
+    # -L /this/end.sock:/far/end.sock, which is how a hub reaches another
+    near, sock = forward.split(":", 1)
+    port = None
+else:
+    _, port, sock = forward.split(":", 2)
 
 async def pipe(reader, writer):
     try:
@@ -58,7 +63,12 @@ async def serve(reader, writer):
     await asyncio.gather(pipe(reader, far_writer), pipe(far_reader, writer), return_exceptions=True)
 
 async def main():
-    server = await asyncio.start_server(serve, "127.0.0.1", int(port))
+    if port is None:
+        if os.path.exists(near):
+            os.unlink(near)
+        server = await asyncio.start_unix_server(serve, near)
+    else:
+        server = await asyncio.start_server(serve, "127.0.0.1", int(port))
     async with server:
         await server.serve_forever()
 
@@ -123,9 +133,9 @@ def test_connect_opens_the_far_hub_and_closing_it_leaves_the_hub_running(tmp_pat
         )
         with urllib.request.urlopen(request, timeout=60) as r:
             url = json.load(r)["url"]
-        assert url == f"/p/{hubmod.slug_for(repo.resolve())}/"
-        assert _get(f"{here}{url}api/config")["paper_repo"] == str(repo.resolve())
-        with urllib.request.urlopen(f"{here}{url}", timeout=30) as r:
+        assert url == f"p/{hubmod.slug_for(repo.resolve())}/"
+        assert _get(f"{here}/{url}api/config")["paper_repo"] == str(repo.resolve())
+        with urllib.request.urlopen(f"{here}/{url}", timeout=30) as r:
             assert r.status == 200  # the page itself, or the note that the UI is not built
     finally:
         connect.send_signal(signal.SIGINT)
@@ -185,3 +195,52 @@ def test_a_hub_on_a_port_is_the_one_connect_finds(tmp_path, far_machine) -> None
     finally:
         hub.terminate()
         hub.wait(timeout=15)
+
+
+def test_a_hub_serves_another_machines_hub_under_its_own_address(tmp_path, far_machine, monkeypatch) -> None:
+    """Name a machine and this hub starts the hub there, tunnels to it, and
+    serves all of it under /m/<host>/: its list, a project, the way back."""
+    from fastapi.testclient import TestClient
+
+    env, far_data = far_machine
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    repo = tmp_path / "far-home" / "draft"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    slug = hubmod.slug_for(repo.resolve())
+
+    near = hubmod.Hub([tmp_path / "nothing-here"], data=tmp_path / "near")
+    with TestClient(hubmod.create_app(near), base_url="http://127.0.0.1") as client:
+        # A link cannot add a machine, only go to one that is known.
+        assert client.get("/hub/reach", params={"host": "far"}, follow_redirects=False).status_code == 404
+        elsewhere = client.post("/hub/machines", json={"host": "far"}, headers={"origin": "https://example.com"})
+        assert elsewhere.status_code == 403
+        added = client.post("/hub/machines", json={"host": "far"})
+        assert added.status_code == 200 and added.json()["url"] == "m/far/"
+        gone = client.get("/hub/reach", params={"host": "far"}, follow_redirects=False)
+        assert gone.status_code == 303 and gone.headers["location"] == "../m/far/"
+        assert client.get("/m/far", follow_redirects=False).headers["location"] == "far/"
+        listed = client.get("/hub/repos").json()["machines"]
+        assert [(m["host"], m["up"]) for m in listed] == [("far", True)] and "@" in listed[0]["where"]
+
+        # The far hub's own page and list, which is not this hub's.
+        assert "find a repository" in client.get("/m/far/").text
+        far = client.get("/m/far/hub/repos").json()
+        assert far["reach"]["socket"] == str(hubmod.runtime_dir(far_data) / hubmod.HUB_SOCKET)
+
+        went = client.get("/m/far/hub/go", params={"path": str(repo)}, follow_redirects=False)
+        assert went.headers["location"] == f"../p/{slug}/"
+        config = client.get(f"/m/far/p/{slug}/api/config").json()
+        assert config["paper_repo"] == str(repo.resolve())
+        assert config["hub"] == "../../", "from the project, the list is the far machine's"
+
+        # A tunnel that dropped is opened again by the next request for it.
+        near.machines["far"].tunnel.kill()
+        near.machines["far"].tunnel.wait()
+        assert client.get("/m/far/hub/repos").status_code == 200
+
+        client.post("/hub/forget", json={"host": "far"})
+        assert client.get("/hub/repos").json()["machines"] == []
+        assert client.get("/m/far/hub/repos").status_code == 404
+    assert hubmod.answers(hubmod.runtime_dir(far_data) / hubmod.HUB_SOCKET, "/hub/repos"), "the far hub stays up"

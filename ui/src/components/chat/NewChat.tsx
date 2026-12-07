@@ -1,4 +1,4 @@
-import { AGENT_NAMES, type Agent, type Config } from '../../api'
+import { AGENT_NAMES, type Agent, type Config, type Depth } from '../../api'
 import Composer from './Composer'
 
 /** What an agent may do on this machine, in one sentence you can act on. */
@@ -30,11 +30,16 @@ export default function NewChat({
   config,
   agent,
   onAgent,
+  depth,
+  onDepth,
   onStart,
 }: {
   config: Config
   agent: Agent
   onAgent: (agent: Agent) => void
+  /** How big the job is, which is how long you are prepared to wait. */
+  depth: Depth
+  onDepth: (depth: Depth) => void
   onStart: (prompt: string) => Promise<void>
 }) {
   const name = AGENT_NAMES[agent]
@@ -49,7 +54,10 @@ export default function NewChat({
             finished, you review what it changed and accept what you want.
           </p>
           <p className="muted">{shellSentence(config, agent)}</p>
-          <p className="muted">To ask about one passage, select it in the editor instead.</p>
+          <p className="muted">
+            For the wording of one passage, select it in the editor instead: a suggestion there
+            takes about a second and needs no review.
+          </p>
         </div>
       </div>
       <Composer
@@ -60,6 +68,29 @@ export default function NewChat({
         disabledWhy={cannot}
         onSend={onStart}
         before={
+          <>
+          {agent === 'claude' && (
+            <div className="seg" role="radiogroup" aria-label="How big a job">
+              <button
+                role="radio"
+                aria-checked={depth === 'light'}
+                className={depth === 'light' ? 'on' : ''}
+                title={`${config.light_model}, without the long think. For a change you can say in a line and check at a glance.`}
+                onClick={() => onDepth('light')}
+              >
+                light
+              </button>
+              <button
+                role="radio"
+                aria-checked={depth === 'thorough'}
+                className={depth === 'thorough' ? 'on' : ''}
+                title={`${config.agent_model}, thinking first. For work you will read carefully.`}
+                onClick={() => onDepth('thorough')}
+              >
+                thorough
+              </button>
+            </div>
+          )}
           <div className="seg" role="radiogroup" aria-label="Which agent">
             {(Object.keys(AGENT_NAMES) as Agent[]).map((one) => (
               <button
@@ -75,6 +106,7 @@ export default function NewChat({
               </button>
             ))}
           </div>
+          </>
         }
       />
     </div>

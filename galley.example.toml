@@ -65,6 +65,14 @@ stream         = true
 # the place to save a few seconds.
 effort         = "xhigh"
 
+# The two smaller sizes of ask. A suggestion in the editor, for the wording of
+# one passage, is answered by `quick_model` with no tools and no thinking, in
+# about a second. A chat started as "light" runs `light_model` at
+# `light_effort`. Everything above is for a chat started as "thorough".
+quick_model    = "sonnet"
+light_model    = "sonnet"
+light_effort   = "medium"
+
 # Whether to think before answering. "adaptive" lets the model decide when
 # thinking is worth it and for how long, which is what the current Opus is
 # built around. A number is a fixed token budget for older models; "off" turns

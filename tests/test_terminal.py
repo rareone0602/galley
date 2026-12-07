@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import time
 
 import pytest
@@ -79,10 +81,74 @@ def test_a_paste_larger_than_the_terminal_buffer_arrives_whole(client, monkeypat
         assert str(len(lines)).encode() in seen
 
 
-def test_exit_closes_the_pane_from_the_server(client, monkeypatch) -> None:
+def _until_ended(ws, seconds: float = 10.0) -> bytes:
+    """Everything printed until the server says the shell has gone."""
+    seen = b""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        message = ws.receive()
+        if message.get("bytes") is not None:
+            seen += message["bytes"]
+        elif message.get("text"):
+            assert json.loads(message["text"]) == {"ended": True}
+            return seen
+        elif message["type"] == "websocket.close":
+            break
+    raise AssertionError(f"the shell did not end; saw {seen[-300:]!r}")
+
+
+def test_exit_ends_the_terminal_and_says_so(client, monkeypatch) -> None:
     monkeypatch.setenv("SHELL", "/bin/sh")
-    with client.websocket_connect("/api/terminal", headers=HERE) as ws:
+    with client.websocket_connect("/api/terminal?id=one", headers=HERE) as ws:
+        assert [t["id"] for t in client.get("/api/terminals").json()["terminals"]] == ["one"]
         ws.send_bytes(b"exit\n")
-        with pytest.raises(WebSocketDisconnect):
-            for _ in range(200):
-                ws.receive_bytes()
+        _until_ended(ws)
+    assert client.get("/api/terminals").json()["terminals"] == []
+
+
+def test_a_shell_outlives_the_pane_and_shows_what_it_missed(client, monkeypatch) -> None:
+    """Close the tab, lose the connection: the job runs on, and the next pane
+    to attach is shown what was printed while nobody watched."""
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    with client.websocket_connect("/api/terminal?id=job", headers=HERE) as ws:
+        ws.send_bytes(b"(sleep 0.6; echo fini''shed-unwatched) & echo star''ted\n")
+        _read_until(ws, b"started")
+    time.sleep(1.2)
+    assert [t["id"] for t in client.get("/api/terminals").json()["terminals"]] == ["job"]
+    with client.websocket_connect("/api/terminal?id=job", headers=HERE) as ws:
+        seen = _read_until(ws, b"finished-unwatched")
+        assert b"started" in seen, "what was on the screen before is shown again"
+        ws.send_bytes(b"echo same-sh''ell=$!\n")
+        _read_until(ws, b"same-shell=")
+
+
+def test_closing_a_terminal_hangs_up_what_ran_in_it(client, monkeypatch) -> None:
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    with client.websocket_connect("/api/terminal?id=doomed", headers=HERE) as ws:
+        ws.send_bytes(b"echo p''id=$$=; sleep 300\n")
+        seen = b""
+        while not (found := re.search(rb"pid=(\d+)=", seen)):
+            seen += ws.receive_bytes()
+        pid = int(found.group(1))
+        ws.send_text(json.dumps({"end": True}))
+        _until_ended(ws)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert client.get("/api/terminals").json()["terminals"] == []
+
+
+def test_two_terminals_are_two_shells(client, monkeypatch) -> None:
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    with client.websocket_connect("/api/terminal?id=a", headers=HERE) as a, \
+            client.websocket_connect("/api/terminal?id=b", headers=HERE) as b:
+        a.send_bytes(b"X=in-a; echo se''t\n")
+        _read_until(a, b"set")
+        b.send_bytes(b"echo b-has=[$X]\n")
+        _read_until(b, b"b-has=[]")
+        assert len(client.get("/api/terminals").json()["terminals"]) == 2
+
+
+def test_a_terminal_with_a_name_nobody_could_type_is_refused(client) -> None:
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/api/terminal?id=../etc", headers=HERE):
+            pass

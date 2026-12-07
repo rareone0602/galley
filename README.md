@@ -25,18 +25,33 @@ repository without a `galley.local.toml` gets a generated config under
 file to set `writable`, `shell` and the rest. `deploy/galley-hub.service` keeps
 the hub running as a systemd user service.
 
-**Another machine:** `galley connect <host>` opens the hub of a machine you can
-SSH to, with Galley installed there the same way. It starts that hub if it is
-not running, forwards a local port to it through SSH, and opens the page; the
-files, the builds, the agents and the terminal are all on that machine, and only
-the page is here. SSH is the login: you reach what your account there can, and
-nobody else's Galley. Closing the tunnel leaves the hub and any agent at work
-running; `galley hub --stop`, run there, ends them. On a machine other people
-log in to, start the hub only this way or with `galley hub --socket`: nothing
+**Another machine:** the hub's page has **+ another machine**. Name one the way
+you would after `ssh`, `you@server`, with Galley installed there the same way,
+and the hub starts the hub there, keeps an SSH tunnel to it and shows it under
+the same address: that machine's repositories, files, builds, agents and
+terminals, in the same browser tab, one click from this machine's. It is
+remembered, and a tunnel that drops is opened again when you next use it. SSH
+is the login: you reach what your account there can, and nobody else's Galley.
+The hub cannot type a password, so this needs key login (`ssh-copy-id`).
+A machine you add is trusted as this one is, since its pages are served under
+the hub's own address.
+
+**From a computer with nothing installed:** the foot of the hub's page gives
+one `ssh -N -L …` command. Run it on a laptop that can SSH to this machine and
+open `http://127.0.0.1:8120/` there. `galley connect <host>` does the same from
+a computer that has Galley, starts the far hub if it is not running, and opens
+the tunnel again when it drops. Closing a tunnel stops nothing; `galley hub
+--stop`, run on the machine, ends its hub and agents. On a machine other people
+log in to, start the hub only these ways or with `galley hub --socket`: nothing
 then listens on a port, which every account on the machine could open.
 
-**A terminal:** the rail's **terminal** is your shell in the repository, on the
-machine Galley runs on. It keeps running while you look at a file or a chat.
+**Terminals:** **terminal** on the rail, or Ctrl+`, opens your shell under
+whatever you are working on, in the repository, on the machine Galley runs on.
+**+** opens another; a chat's menu opens one in that chat's copy of the paper.
+A shell belongs to the machine, not to the page: hide it, reload, lose the VPN
+or open the page from another computer, and it is still running, with what it
+printed meanwhile shown when you look again. It ends when you `exit` or close
+its tab.
 
 Working on Galley itself: `./dev.sh` runs it with the UI hot-reloading from
 source and the backend restarting on change, and `./check.sh` runs everything
@@ -121,13 +136,27 @@ usually keeps the names it invented. Each option carries what you would
 otherwise open another file to check: the author and year beside a citation, the
 section or caption beside a label, the argument count beside a macro.
 
-**Select a passage and Claude can rewrite just that passage.** A bubble appears
-on the selection, the way Overleaf's offers a comment. Ask for what you want;
-Galley quotes the passage verbatim to the agent, names its file and lines, and
-asks for the rest of the file back unchanged. That starts a chat, whose changes
-you accept a sentence at a time.
+**Select a passage and ask, in the size the ask is.** A bubble appears on the
+selection, the way Overleaf's offers a comment.
+
+For wording, type what you want and press Enter, or click **tighten**, **fix
+grammar**, **clearer** or **more formal**. The passage and the paragraphs
+around it go to a fast model with no tools and no branch, and its replacement
+is written under the selection in about a second, with the words it changed
+marked. Enter puts it in the passage's place, as an edit you can undo; type
+"shorter" first to refine it; Escape leaves the paper alone.
+
+For work, Ctrl+Enter starts a chat about the passage instead: Galley quotes it
+verbatim to the agent, names its file and lines, and asks for the rest of the
+file back unchanged. Its changes you accept a sentence at a time.
 
 ## Chats
+
+A chat comes in two sizes, chosen where you start it. **Thorough** is the
+configured model at its configured effort, for work you will read carefully.
+**Light** is a quicker model that does not think first, for a change you can
+say in a line and check at a glance. The third size, a suggestion in the
+editor, is above.
 
 The left rail lists your files and your **chats**. A chat is one conversation
 with an agent and one copy of the paper — its own git branch and checkout —

@@ -22,7 +22,7 @@ from galley.services.agent import AgentService, system_appendix
 
 @pytest.fixture
 def bare_client(bare_config):
-    with TestClient(create_app(bare_config)) as c:
+    with TestClient(create_app(bare_config), base_url="http://127.0.0.1") as c:
         yield c
 
 

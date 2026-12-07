@@ -136,6 +136,8 @@ export type Session = {
   claude_session_id: string | null
   /** Which agent the session runs. */
   provider: Agent
+  /** "light" for a chat started as a small one; null for the rest. */
+  depth: 'light' | null
   /** How big the conversation was on the agent's last call, in tokens — what
    *  a follow-up pays for again on every call. Null after a compaction until
    *  the next turn says. */
@@ -173,6 +175,10 @@ export type GitStatus = {
   }
 }
 
+/** How big a chat is meant to be: a light one answers sooner with a quicker
+ *  model; a thorough one is the configured model at its configured effort. */
+export type Depth = 'light' | 'thorough'
+
 export type Config = {
   paper_repo: string
   /** Null when the project has no companion codebase, which is the usual case. */
@@ -193,6 +199,14 @@ export type Config = {
   default_provider: Agent
   /** The hub that started this Galley, or null when it was started alone. */
   hub: string | null
+  /** The file the editor starts on, or null when nothing obvious is there. */
+  opens: string | null
+  /** Which machine this Galley runs on: `user@hostname`. */
+  where: string
+  /** Why a suggestion in the editor cannot be had here, or null when it can. */
+  quick: string | null
+  quick_model: string
+  light_model: string
   /** How much of a shell the agents get: sandboxed, full or off. */
   shell: 'auto' | 'sandboxed' | 'full' | 'off'
   latexdiff: boolean

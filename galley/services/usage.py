@@ -79,6 +79,8 @@ KINDS: tuple[Kind, ...] = (
     # -- the loop this tool exists for
     Kind("session.create", "how a session starts: from a selection, or from the box"),
     Kind("session.message", "whether the conversation continues after the first turn"),
+    Kind("quick.ask", "how long a suggestion in the editor takes, and whether it is refined"),
+    Kind("quick.take", "whether a suggestion is taken, copied or thrown away"),
     Kind("session.stop", "how often an agent is stopped part-way"),
     Kind("session.compact", "whether a long conversation is ever folded to save tokens"),
     Kind("session.remove", "how often a worktree is put away"),

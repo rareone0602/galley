@@ -56,9 +56,10 @@ galley/
   config.py        galley.local.toml -> a frozen Config
   db.py            SQLite: sessions, events, usage
   bus.py           in-process pub/sub, so one agent reaches every open tab
-  hub.py           every repository on the machine, each served under /p/<name>/
+  hub.py           every repository on the machine under /p/<name>/, other machines' hubs under /m/<host>/
+  loopback.py      who Galley answers to: the origin check and the host check
   routes/          one module per area of the API + deps.py, the shared object
-  services/        the work itself: agent, git, worktree, latex, synctex, usage…
+  services/        the work itself: agent, quick (a suggestion in the editor), terminal, git, latex…
   segment/         sentence-granular LaTeX diffing
 ui/src/
   App.tsx          the shell: panels, what is open in the middle, keyboard
@@ -291,11 +292,42 @@ in-page requests are written `fetch("api/…")` for the same reason. After
 touching an address run the probe both ways: `./probe/run.sh` and
 `./probe/run.sh hub`.
 
+The hub's own page and its redirects follow the same rule, for a second
+reason: the hub of another machine is served under `/m/<host>/`, so the same
+page is at `/` and at `/m/<host>/`, and a project's way back to its list is
+`../../`, never `/`. `tests/test_hub.py` fails a hub page that contains
+`href="/`.
+
 **A WebSocket is not protected by the same-origin rule.** Any page you visit may
 open one to `127.0.0.1`, and the terminal's is a shell. `local_origin()` in
-`galley/services/terminal.py` is the check, made by the project and again by
-the hub before it starts anything: the page's origin and the name the request
-was sent to must both be loopback. A new WebSocket route calls it first.
+`galley/loopback.py` is the check, made by the project and again by the hub
+before it starts anything: the page's origin and the name the request was sent
+to must both be loopback. A new WebSocket route calls it first.
+
+**Nor is anything protected from a name that resolves to 127.0.0.1.** A hostile
+page under such a name is same-origin with Galley as far as the browser can
+tell. `LoopbackOnly`, in the same file, refuses any request not sent to
+`127.0.0.1`, `localhost` or the address in `[server] bind`, so a test client
+must be made with `base_url="http://127.0.0.1"`.
+
+**A link is something any page can make the browser follow.** `GET /hub/go` and
+`GET /hub/reach` only start what the hub already lists. Adding a machine puts
+that machine's pages under the hub's own address, so it is a POST with a JSON
+body, and a new route that grants anything follows it, not them.
+
+**A shell belongs to the server, not to the socket.** `Terminals` in
+`galley/services/terminal.py` keeps each one by name with the last 256 kB it
+printed; a WebSocket only attaches and detaches. Do not end a shell because a
+socket closed: a dropped VPN closes sockets. The page tells a dropped
+connection from an ended shell by the `{"ended": true}` frame, and the
+emulator in `TerminalDock.tsx` is built once per tab, reading its callbacks
+through a ref, because rebuilding it on a parent's redraw reattached every two
+seconds.
+
+**The SDK's client lives and dies in one task.** `services/quick.py` gives each
+warm CLI a task of its own that connects, answers what is put on its queue and
+disconnects. Calling `connect()` in one request and `disconnect()` in another
+breaks inside anyio.
 
 **A port on loopback is shared with every account on the machine.** That is
 why the hub gives each project a Unix socket in a directory of mode 0700

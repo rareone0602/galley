@@ -24,6 +24,7 @@ a.brand:hover { text-decoration: underline; }
 .toolbar .project { color: var(--white); font-weight: 600; }
 .toolbar .meta { color: var(--neutral-40); }
 .toolbar .spacer { flex: 1; }
+.toolbar .offline { color: var(--content-warning, #8a6d00); font-weight: 600; }
 .toolbar button {
   background: transparent;
   border-color: var(--neutral-70);

@@ -441,7 +441,7 @@ async def test_a_session_whose_worktree_vanished_stops_being_listed(client, conf
     row = client.post("/api/sessions", json={"prompt": "will vanish", "start": False}).json()
     shutil.rmtree(row["worktree_path"])
 
-    with TestClient(create_app(config)) as fresh:
+    with TestClient(create_app(config), base_url="http://127.0.0.1") as fresh:
         listed = [s["id"] for s in fresh.get("/api/sessions").json() if s["status"] != "removed"]
         assert row["id"] not in listed
 
@@ -635,7 +635,7 @@ def test_a_session_left_running_by_a_hard_quit_does_not_hold_the_cap(config) -> 
     from galley.app import create_app
     from galley.db import Database
 
-    with TestClient(create_app(config)) as c:
+    with TestClient(create_app(config), base_url="http://127.0.0.1") as c:
         rows = [
             c.post("/api/sessions", json={"prompt": f"idea {n}", "start": False}).json()
             for n in range(config.limits.max_concurrent_sessions)
@@ -644,7 +644,7 @@ def test_a_session_left_running_by_a_hard_quit_does_not_hold_the_cap(config) -> 
     for row in rows:
         db.update_session(row["id"], status="running")
 
-    with TestClient(create_app(config)) as c:
+    with TestClient(create_app(config), base_url="http://127.0.0.1") as c:
         assert {r["status"] for r in c.get("/api/sessions").json()} == {"stopped"}
         resp = c.post("/api/sessions", json={"prompt": "after the restart", "start": False})
         assert resp.status_code == 200
@@ -710,7 +710,7 @@ def test_a_repository_with_no_commits_opens_and_says_what_it_needs(tmp_path) -> 
         f'[paths]\npaper_repo = "{repo}"\nstate_dir = "{tmp_path / "state"}"\n'
         '[paper]\nmain_branch = "main"\nmain_tex = "report.tex"\n'
     )
-    with TestClient(create_app(load(path))) as client:
+    with TestClient(create_app(load(path)), base_url="http://127.0.0.1") as client:
         assert client.get("/api/branches").json() == []
         status = client.get("/api/git/status").json()
         assert status["branch"] == "main" and status["head"] is None

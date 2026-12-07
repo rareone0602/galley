@@ -46,7 +46,7 @@ def test_opening_never_writes_into_the_repository(tmp_path) -> None:
                           capture_output=True, text=True).stdout == ""
     again = hubmod.Hub([tmp_path], data=tmp_path / "data")._project(repo.resolve())
     assert again.socket == project.socket, "a repository keeps its address"
-    assert again.url == project.url == f"/p/{hubmod.slug_for(repo.resolve())}/"
+    assert again.url == project.url == f"p/{hubmod.slug_for(repo.resolve())}/"
 
 
 def test_a_path_that_is_not_a_repository_is_refused(tmp_path) -> None:
@@ -83,17 +83,19 @@ def test_open_is_a_link_that_redirects_and_a_failure_says_why(tmp_path) -> None:
     repo = _repo(tmp_path / "draft", tex="\\documentclass{article}\n")
     (tmp_path / "plain").mkdir()
     hub = hubmod.Hub([tmp_path], data=tmp_path / "data")
-    client = TestClient(hubmod.create_app(hub))
+    client = TestClient(hubmod.create_app(hub), base_url="http://127.0.0.1")
     try:
         page = client.get("/").text
         assert "icon.svg" not in page
         res = client.get("/hub/go", params={"path": str(repo)}, follow_redirects=False)
         assert res.status_code == 303
-        # Relative, so the same answer is right through an SSH tunnel.
-        assert res.headers["location"] == f"/p/{hubmod.slug_for(repo.resolve())}/"
+        # Relative, so the same answer is right through a tunnel and from
+        # another machine's hub.
+        assert res.headers["location"] == f"../p/{hubmod.slug_for(repo.resolve())}/"
+        assert 'href="/' not in page and "fetch('/" not in page, "the page writes no address from the root"
         res = client.get("/hub/go", params={"path": str(tmp_path / "plain")})
         assert res.status_code == 400
-        assert "git repository" in res.text and "back to the list" in res.text
+        assert "git repository" in res.text and 'href="../">back to the list' in res.text
     finally:
         hub.stop(str(repo))
 
@@ -109,14 +111,14 @@ def test_the_hub_serves_a_project_under_its_own_address(tmp_path, monkeypatch) -
     repo = _repo(tmp_path / "draft", tex="\\documentclass{article}\n")
     hub = hubmod.Hub([tmp_path], data=tmp_path / "data")
     slug = hubmod.slug_for(repo.resolve())
-    with TestClient(hubmod.create_app(hub)) as client:
+    with TestClient(hubmod.create_app(hub), base_url="http://127.0.0.1") as client:
         assert client.get(f"/p/{slug}/api/config").status_code == 404, "not opened yet"
         hub.open(str(repo))
         try:
-            assert client.get(f"/p/{slug}", follow_redirects=False).headers["location"] == f"/p/{slug}/"
+            assert client.get(f"/p/{slug}", follow_redirects=False).headers["location"] == f"{slug}/"
             config = client.get(f"/p/{slug}/api/config").json()
             assert config["paper_repo"] == str(repo.resolve())
-            assert config["hub"] == "/"
+            assert config["hub"] == "../../"
 
             made = client.post(f"/p/{slug}/api/files", json={"parent": "", "name": "notes.md"})
             assert made.status_code == 200, made.text
@@ -153,8 +155,53 @@ def test_the_hub_refuses_a_terminal_to_a_page_from_elsewhere(tmp_path) -> None:
     hub = hubmod.Hub([tmp_path], data=tmp_path / "data")
     hub._project(repo.resolve())
     slug = hubmod.slug_for(repo.resolve())
-    with TestClient(hubmod.create_app(hub)) as client:
+    with TestClient(hubmod.create_app(hub), base_url="http://127.0.0.1") as client:
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect(f"/p/{slug}/api/terminal", headers={"origin": "https://example.com"}):
                 pass
     assert not hubmod.answers(hub.by_slug(slug).socket), "a refused page must not start anything"
+
+
+def test_the_list_puts_what_you_use_first_and_drops_what_is_gone(tmp_path) -> None:
+    import json
+    import shutil
+
+    from fastapi.testclient import TestClient
+
+    for name in ("alpha", "beta", "gamma"):
+        _repo(tmp_path / name)
+    hub = hubmod.Hub([tmp_path], data=tmp_path / "data")
+    hub._project((tmp_path / "gamma").resolve()).opened_at = 200.0
+    hub._project((tmp_path / "beta").resolve()).opened_at = 100.0
+    hub._save()
+    with TestClient(hubmod.create_app(hub), base_url="http://127.0.0.1") as client:
+        body = client.get("/hub/repos").json()
+        assert [r["name"] for r in body["repos"]] == ["gamma", "beta", "alpha"]
+        assert body["reach"]["socket"].endswith("hub.sock") and "@" in body["reach"]["login"]
+    shutil.rmtree(tmp_path / "gamma")
+    again = hubmod.Hub([tmp_path], data=tmp_path / "data")
+    assert [r["name"] for r in again.repos()] == ["beta", "alpha"]
+    assert "gamma" not in json.dumps([p.as_dict() for p in again.projects.values()])
+
+
+def test_the_hub_answers_only_to_this_machines_own_names(tmp_path) -> None:
+    """A page from elsewhere whose name resolves to 127.0.0.1 is same-origin
+    with the hub as far as a browser can tell. The name gives it away."""
+    from fastapi.testclient import TestClient
+
+    hub = hubmod.Hub([tmp_path], data=tmp_path / "data")
+    with TestClient(hubmod.create_app(hub), base_url="http://rebound.example:8120") as client:
+        assert client.get("/hub/repos").status_code == 403
+        assert client.post("/hub/open", json={"path": str(tmp_path)}).status_code == 403
+    with TestClient(hubmod.create_app(hub), base_url="http://localhost:8120") as client:
+        assert client.get("/hub/repos").status_code == 200
+
+
+def test_a_machine_is_named_the_way_ssh_is_told(tmp_path) -> None:
+    hub = hubmod.Hub([tmp_path], data=tmp_path / "data")
+    for bad in ("", "-oProxyCommand=sh", "host; rm -rf ~", "a b"):
+        with pytest.raises(ValueError):
+            hub.reach(bad)
+    assert hubmod.HOST.fullmatch("pohungyeh@10.96.182.107") and hubmod.HOST.fullmatch("wsserver1")
+    assert "ssh-copy-id" in hubmod.why_not("u@h", 255, "u@h: Permission denied (publickey,password).")
+    assert "install.sh" in hubmod.why_not("u@h", 127, "sh: 1: galley: not found")

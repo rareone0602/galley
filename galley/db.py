@@ -69,6 +69,8 @@ ADDED_COLUMNS = {
         "sel_start": "INTEGER",
         "sel_end": "INTEGER",
         "sel_text": "TEXT",
+        # "light" for a chat started as a small one; nothing for the rest.
+        "depth": "TEXT",
         # What the session has cost so far, and how big its context was on
         # the last call — the two numbers that say whether to compact it.
         "context_tokens": "INTEGER",
