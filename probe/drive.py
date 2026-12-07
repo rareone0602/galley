@@ -34,6 +34,8 @@ CHROME = os.environ.get(
     os.path.expanduser("~/.cache/ms-playwright/chromium-1117/chrome-linux/chrome"),
 )
 PORT = int(os.environ.get("GALLEY_PROBE_CDP", "9223"))
+# With a trailing slash. Under the hub this is http://…/p/<name>/, so a request
+# made from the page below is written relative ("api/…"), never from the root.
 APP = os.environ.get("GALLEY_PROBE_APP", "http://127.0.0.1:8127/")
 HERE = os.environ.get("GALLEY_PROBE_DIR", "/tmp/galley-probe")
 
@@ -315,7 +317,7 @@ async def run(page):
     check("the ticked one is ticked",
           await page.js('[...document.querySelectorAll(".md li.md-task input")].map(i=>i.checked).join()') == "false,true")
     src = await page.js('document.querySelector(".md img")?.getAttribute("src")')
-    check("a repo figure is served by Galley", (src or "").startswith("/api/blob"), src)
+    check("a repo figure is served by Galley", "/api/blob?" in (src or ""), src)
     check("the figure actually loads",
           await page.until('document.querySelector(".md img")?.naturalWidth > 0'))
     check("an outside link stays a link",
@@ -435,7 +437,7 @@ async def run(page):
     await page.js('document.querySelector(".cm-content").focus()')
     await page.send("Input.insertText", text="// probe\n")
     check("what you type reaches the disk with nothing pressed",
-          await page.until(f'fetch("/api/file?path=helper.ts").then(r => r.json()).then(b => (b.content || "").includes("// probe"))', 5),
+          await page.until(f'fetch("api/file?path=helper.ts").then(r => r.json()).then(b => (b.content || "").includes("// probe"))', 5),
           open(helper, encoding="utf-8").read()[:80])
     check("and the bar says it is saved",
           await page.until('document.querySelector(".editor-bar .save-state")?.textContent === "saved"', 5),
@@ -636,7 +638,47 @@ async def run(page):
     check("an external deletion disappears without committing",
           await page.until("!document.querySelector('[data-path=\"external-note.txt\"]')", 12))
 
+    print("\n-- a shell in the repository --")
+    await use_the_terminal(page)
+
     check("nothing complained in the console", not page.noise, "; ".join(page.noise[:4]))
+
+
+async def use_the_terminal(page):
+    """Typed into, looked away from, and found as it was left."""
+    screen = "(document.querySelector('.terminal .xterm-rows')?.textContent || '')"
+
+    async def type_in(line):
+        """A line, then Enter as a key: inserted text carries no key press."""
+        await page.js("document.querySelector('.terminal textarea').focus()")
+        if line:
+            await page.send("Input.insertText", text=line)
+        enter = {"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}
+        await page.send("Input.dispatchKeyEvent", type="keyDown", text="\r", **enter)
+        await page.send("Input.dispatchKeyEvent", type="keyUp", **enter)
+
+    await page.js("[...document.querySelectorAll('.rail-link')]"
+                  ".find(b => b.textContent.trim() === 'terminal').click()")
+    check("the terminal opens", await page.until("!!document.querySelector('.terminal textarea')", 15))
+    await asyncio.sleep(1.0)  # the shell's own start-up files
+    # Arithmetic, so the answer is on the screen only if the shell ran it.
+    await type_in("cd . && echo galley-$((6*7)) && pwd")
+    check("what you type is run by a shell", await page.until(f"{screen}.includes('galley-42')", 10),
+          await page.js(screen))
+    check("and the shell is in the paper's repository",
+          await page.until(f"{screen}.replace(/\\s/g, '').includes('project/paper')", 5),
+          await page.js(screen))
+    await page.shot("terminal")
+
+    await page.js("[...document.querySelectorAll('.rail-link')]"
+                  ".find(b => b.textContent.includes('git')).click()")
+    check("looking elsewhere hides it", await page.until("document.querySelector('.terminal')?.hidden === true", 5))
+    await page.js("[...document.querySelectorAll('.rail-link')]"
+                  ".find(b => b.textContent.trim() === 'terminal').click()")
+    check("and coming back finds the same shell",
+          await page.until(f"document.querySelector('.terminal')?.hidden === false && {screen}.includes('galley-42')", 5))
+    await type_in("echo still-$((40+2))")
+    check("still listening", await page.until(f"{screen}.includes('still-42')", 10), await page.js(screen))
 
 
 async def clear_a_branch_left_by_a_deleted_chat(page):
@@ -644,11 +686,11 @@ async def clear_a_branch_left_by_a_deleted_chat(page):
     branches", and nothing on the rail could remove it. Deleting with the
     branch kept is how such a chat was deleted then."""
     branch = await page.js(
-        '(async () => { const r = await fetch("/api/sessions", {method: "POST",'
+        '(async () => { const r = await fetch("api/sessions", {method: "POST",'
         ' headers: {"Content-Type": "application/json"},'
         ' body: JSON.stringify({prompt: "left behind by an old delete", start: false})});'
         ' const row = await r.json();'
-        ' await fetch(`/api/sessions/${row.id}?keep_branch=true`, {method: "DELETE"});'
+        ' await fetch(`api/sessions/${row.id}?keep_branch=true`, {method: "DELETE"});'
         ' return row.branch })()')
     find = ('[...document.querySelectorAll(".session")]'
             '.find(r => r.textContent.includes("left behind by an old delete"))')
@@ -665,7 +707,7 @@ async def clear_a_branch_left_by_a_deleted_chat(page):
           await page.until('/chat was deleted earlier/.test(document.querySelector(".dialog")?.textContent || "")', 5))
     await page.js('document.querySelector(".dialog button.danger").click()')
     check("delete takes it off the rail", await page.until(f'!{find}', 12))
-    gone = await page.js(f'fetch("/api/branches").then(r => r.json()).then(bs => !bs.some(b => b.branch === {branch!r}))')
+    gone = await page.js(f'fetch("api/branches").then(r => r.json()).then(bs => !bs.some(b => b.branch === {branch!r}))')
     check("and the branch is gone from git", gone)
 
     # A branch nobody here made could be the only copy of someone's work.

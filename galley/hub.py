@@ -2,19 +2,28 @@
 any of them in its own Galley.
 
 A Galley serves one repository. The hub does not change that; it starts one
-Galley per repository on demand, each on its own port, and sends the browser
-there. A repository without a `galley.local.toml` gets a generated config under
-the hub's data directory, so opening a repository never writes into it.
+Galley per repository on demand and serves each of them under its own address,
+`/p/<slug>/`, so one address reaches everything: the list, every repository,
+every terminal. A repository without a `galley.local.toml` gets a generated
+config under the hub's data directory, so opening one never writes into it.
 
-The hub binds to loopback only, like Galley itself: anyone who can reach it can
-start an agent in any repository it lists.
+Each Galley listens on a Unix socket in a directory only you can enter, never
+on a port. A port on loopback is open to every account on the machine, which
+on a shared server means your shell is too. The hub itself listens on loopback
+for a browser on this machine, or on a socket of its own (`--socket`) for a
+browser at the far end of an SSH tunnel: `galley connect <host>`.
+
+Anyone who can reach the hub can start an agent, and a shell, in any
+repository it lists.
 """
 
 from __future__ import annotations
 
 import contextlib
+import getpass
 import hashlib
 import html
+import http.client
 import json
 import os
 import re
@@ -24,20 +33,32 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from fastapi import Body, FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+import anyio
+import httpx
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 
 from .config import BILLING_ENV_VARS, CONFIG_NAME
+from .services.terminal import local_origin
 
 #: Where the hub keeps generated configs, project state, logs and the registry.
 HOME_ENV_VAR = "GALLEY_HUB_HOME"
 
-#: The first port a project may be given. The hub itself uses 8124.
-FIRST_PROJECT_PORT = 8130
+#: What the hub's own socket is called, in the runtime directory.
+HUB_SOCKET = "hub.sock"
+
+#: Headers that describe one connection, not the message, and so are not
+#: passed through the hub.
+HOP_BY_HOP = frozenset(
+    {
+        "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+        "te", "trailers", "transfer-encoding", "upgrade", "host",
+    }
+)
 
 #: Directory names never searched for repositories: caches, dependencies, and
 #: the places a toolchain unpacks other people's repositories.
@@ -67,21 +88,51 @@ def home() -> Path:
     return base / "galley"
 
 
+def runtime_dir(data: Path | None = None) -> Path:
+    """Where the sockets live: a directory only you can enter.
+
+    The directory's mode is the whole protection, since a socket file itself
+    is connectable by anyone who can reach it. The data directory is tried
+    first because it outlives a logout; a home directory on a filesystem that
+    cannot hold a socket falls back to the session's runtime directory.
+    """
+    places = [(data or home()) / "run"]
+    if os.environ.get("XDG_RUNTIME_DIR"):
+        places.append(Path(os.environ["XDG_RUNTIME_DIR"]) / "galley")
+    for place in places:
+        try:
+            place.mkdir(parents=True, exist_ok=True)
+            os.chmod(place, 0o700)
+            probe = place / f".probe-{os.getpid()}"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.bind(str(probe))
+            probe.unlink()
+            return place
+        except OSError:
+            continue
+    raise RuntimeError(f"no directory can hold a socket; tried {', '.join(map(str, places))}")
+
+
 @dataclass
 class Project:
     """One repository the hub has opened at least once."""
 
     repo: Path
-    port: int
+    socket: Path
     config: Path
     pid: int | None = None
 
     @property
+    def slug(self) -> str:
+        return slug_for(self.repo)
+
+    @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self.port}/"
+        """Where the hub serves it. Relative, so it holds through a tunnel."""
+        return f"/p/{self.slug}/"
 
     def as_dict(self) -> dict:
-        return {"repo": str(self.repo), "port": self.port, "config": str(self.config), "pid": self.pid}
+        return {"repo": str(self.repo), "socket": str(self.socket), "config": str(self.config), "pid": self.pid}
 
 
 def slug_for(repo: Path) -> str:
@@ -167,26 +218,29 @@ def generated_config(repo: Path, directory: Path) -> str:
     )
 
 
-def port_is_free(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        # As uvicorn binds. Without it a port the project held a moment ago is
-        # still in TIME_WAIT, reads as taken, and the project moves to a new
-        # port, which breaks every bookmark to it.
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind(("127.0.0.1", port))
-        except OSError:
-            return False
-    return True
+class _OverSocket(http.client.HTTPConnection):
+    """One HTTP exchange over a Unix socket."""
+
+    def __init__(self, path: Path, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._path = str(path)
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._path)
 
 
-def answers(port: int) -> bool:
-    """Whether a Galley is serving on this port."""
+def answers(sock: Path, route: str = "/api/config") -> bool:
+    """Whether a Galley, or with `/hub/repos` a hub, is serving on this socket."""
+    conn = _OverSocket(sock, 1.0)
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/config", timeout=1) as r:
-            return r.status == 200
-    except OSError:
+        conn.request("GET", route)
+        return conn.getresponse().status == 200
+    except (OSError, http.client.HTTPException):
         return False
+    finally:
+        conn.close()
 
 
 def _alive(pid: int | None) -> bool:
@@ -208,6 +262,7 @@ class Hub:
         self.roots = roots
         self.data = data or home()
         self.data.mkdir(parents=True, exist_ok=True)
+        self.run = runtime_dir(self.data)
         self._lock = threading.Lock()
         self._scanned: tuple[float, list[Path]] = (0.0, [])
         self.projects: dict[str, Project] = self._load()
@@ -225,9 +280,20 @@ class Hub:
             return {}
         out = {}
         for item in raw:
-            project = Project(Path(item["repo"]), int(item["port"]), Path(item["config"]), item.get("pid"))
+            repo = Path(item["repo"])
+            # A registry written when each project had a port has no socket.
+            sock = Path(item["socket"]) if item.get("socket") else self._socket_for(repo)
+            project = Project(repo, sock, Path(item["config"]), item.get("pid"))
             out[str(project.repo)] = project
         return out
+
+    def _socket_for(self, repo: Path) -> Path:
+        # Short on purpose: a socket's path may not pass 107 bytes.
+        return self.run / f"{hashlib.sha1(str(repo).encode()).hexdigest()[:12]}.sock"
+
+    def by_slug(self, slug: str) -> Project | None:
+        with self._lock:
+            return next((p for p in self.projects.values() if p.slug == slug), None)
 
     def _save(self) -> None:
         body = json.dumps([p.as_dict() for p in self.projects.values()], indent=2)
@@ -247,7 +313,7 @@ class Hub:
         out = []
         for key in sorted(paths, key=str.lower):
             project = self.projects.get(key)
-            running = bool(project and answers(project.port))
+            running = bool(project and answers(project.socket))
             out.append(
                 {
                     "repo": key,
@@ -273,11 +339,7 @@ class Hub:
         config = own if own.is_file() else directory / "galley.toml"
         if config != own and not config.exists():
             config.write_text(generated_config(repo, directory), encoding="utf-8")
-        taken = {p.port for p in self.projects.values()}
-        port = FIRST_PROJECT_PORT
-        while port in taken or not port_is_free(port):
-            port += 1
-        project = Project(repo, port, config)
+        project = Project(repo, self._socket_for(repo), config)
         self.projects[key] = project
         self._save()
         return project
@@ -291,23 +353,19 @@ class Hub:
             raise ValueError(f"{repo} is not the top of a git repository")
         with self._lock:
             project = self._project(repo)
-            if answers(project.port):
+            if answers(project.socket):
                 return project
-            if not port_is_free(project.port):
-                # Something else took the port since it was assigned.
-                project.port = max(p.port for p in self.projects.values()) + 1
-                while not port_is_free(project.port):
-                    project.port += 1
             log = self.data / "projects" / slug_for(repo) / "galley.log"
             log.parent.mkdir(parents=True, exist_ok=True)
             env = os.environ.copy()
             for var in BILLING_ENV_VARS:
                 env.pop(var, None)
-            env["GALLEY_HUB_URL"] = os.environ.get("GALLEY_HUB_URL", "")
+            # The toolbar's way back to the list. Relative, like `Project.url`.
+            env["GALLEY_HUB_URL"] = "/"
             with open(log, "ab") as out:
                 proc = subprocess.Popen(
                     [sys.executable, "-m", "galley", "--config", str(project.config),
-                     "--port", str(project.port), "--bind", "127.0.0.1"],
+                     "--uds", str(project.socket)],
                     stdout=out,
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.DEVNULL,
@@ -318,7 +376,7 @@ class Hub:
             self._save()
             deadline = time.time() + START_TIMEOUT_SECONDS
             while time.time() < deadline:
-                if answers(project.port):
+                if answers(project.socket):
                     return project
                 if proc.poll() is not None:
                     break
@@ -365,7 +423,13 @@ def create_app(hub: Hub) -> FastAPI:
 
     @app.get("/hub/repos")
     def repos(rescan: bool = False) -> dict:
-        return {"roots": [str(r) for r in hub.roots], "repos": hub.repos(rescan)}
+        return {
+            "roots": [str(r) for r in hub.roots],
+            "repos": hub.repos(rescan),
+            # Which machine this is: with a tunnel open to two of them, the
+            # two lists are otherwise the same page.
+            "where": f"{getpass.getuser()}@{socket.gethostname()}",
+        }
 
     # Sync routes run in a worker thread, so a slow start does not block the
     # page from listing.
@@ -380,7 +444,7 @@ def create_app(hub: Hub) -> FastAPI:
             raise HTTPException(400, str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(500, str(exc)) from exc
-        return {"url": project.url, "port": project.port, "config": str(project.config)}
+        return {"url": project.url, "config": str(project.config)}
 
     @app.get("/hub/go")
     def go(path: str = "") -> Response:
@@ -400,9 +464,157 @@ def create_app(hub: Hub) -> FastAPI:
         hub.stop(str(body.get("path") or ""))
         return {"ok": True}
 
+    # -- every project, under one address -----------------------------------
+
+    clients: dict[str, httpx.AsyncClient] = {}
+
+    def client_for(project: Project) -> httpx.AsyncClient:
+        """One pool of connections to a project's socket, kept between requests."""
+        key = str(project.socket)
+        if key not in clients:
+            clients[key] = httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(uds=key),
+                base_url="http://localhost",
+                # The session log is one response that never ends, and a build
+                # answers when it is done: nothing here may time out but the
+                # connection itself.
+                timeout=httpx.Timeout(None, connect=5.0),
+                limits=httpx.Limits(max_connections=None, max_keepalive_connections=32),
+            )
+        return clients[key]
+
+    async def started(slug: str) -> Project:
+        """The project, running. A bookmark to one that was stopped starts it."""
+        project = hub.by_slug(slug)
+        if project is None:
+            raise HTTPException(404, f"no project is open as {slug}")
+        try:
+            return await run_in_threadpool(hub.open, str(project.repo))
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+    @app.get("/p/{slug}")
+    def to_the_directory(slug: str) -> Response:
+        # The UI's addresses are relative to the page's directory.
+        return RedirectResponse(f"/p/{slug}/", status_code=308)
+
+    @app.api_route(
+        "/p/{slug}/{path:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+    )
+    async def through(slug: str, path: str, request: Request) -> Response:
+        project = hub.by_slug(slug)
+        if project is None:
+            return HTMLResponse(_failure(slug, "the hub has not opened a project by that name"), status_code=404)
+        headers = [(k, v) for k, v in request.headers.raw if k.decode("latin-1").lower() not in HOP_BY_HOP]
+        has_body = "content-length" in request.headers or "transfer-encoding" in request.headers
+
+        async def send() -> httpx.Response:
+            upstream = client_for(project).build_request(
+                request.method,
+                httpx.URL(path="/" + path, query=request.url.query.encode()),
+                headers=headers,
+                content=request.stream() if has_body else None,
+            )
+            return await client_for(project).send(upstream, stream=True)
+
+        try:
+            answer = await send()
+        except httpx.TransportError:
+            if has_body:
+                # The body has been read once and cannot be sent again.
+                return Response("the project stopped; reload the page", status_code=502)
+            try:
+                project = await started(slug)
+                answer = await send()
+            except (HTTPException, httpx.TransportError) as exc:
+                reason = exc.detail if isinstance(exc, HTTPException) else "the project did not answer"
+                return HTMLResponse(_failure(str(project.repo), str(reason)), status_code=502)
+
+        async def body():
+            try:
+                # Raw: what the project compressed stays compressed, and
+                # nothing is held back waiting to fill a buffer.
+                async for chunk in answer.aiter_raw():
+                    yield chunk
+            finally:
+                # A closed tab cancels this generator; the connection to the
+                # project still has to be given back.
+                with anyio.CancelScope(shield=True):
+                    await answer.aclose()
+
+        passed = [(k, v) for k, v in answer.headers.raw if k.decode("latin-1").lower() not in HOP_BY_HOP]
+        response = StreamingResponse(body(), status_code=answer.status_code)
+        response.raw_headers = passed
+        return response
+
+    @app.websocket("/p/{slug}/{path:path}")
+    async def through_socket(ws: WebSocket, slug: str, path: str) -> None:
+        """A project's WebSocket: today, its terminal."""
+        from websockets.asyncio.client import unix_connect
+        from websockets.exceptions import ConnectionClosed
+
+        if not local_origin(ws.headers):
+            await ws.close(code=1008)
+            return
+        try:
+            project = await started(slug)
+        except HTTPException:
+            await ws.close(code=1008)
+            return
+        query = ws.url.query
+        try:
+            upstream = await unix_connect(
+                str(project.socket),
+                f"ws://localhost/{path}" + (f"?{query}" if query else ""),
+                # This end checked the page's origin; the project checks ours.
+                origin="http://localhost",
+                compression=None,
+                max_size=None,
+            )
+        except Exception:  # noqa: BLE001 - any refusal ends the same way
+            await ws.close(code=1011)
+            return
+        await ws.accept()
+
+        async def down() -> None:
+            with contextlib.suppress(ConnectionClosed, RuntimeError, WebSocketDisconnect):
+                async for message in upstream:
+                    if isinstance(message, bytes):
+                        await ws.send_bytes(message)
+                    else:
+                        await ws.send_text(message)
+
+        async def up() -> None:
+            with contextlib.suppress(ConnectionClosed, RuntimeError, WebSocketDisconnect):
+                while True:
+                    message = await ws.receive()
+                    if message["type"] == "websocket.disconnect":
+                        return
+                    if message.get("bytes") is not None:
+                        await upstream.send(message["bytes"])
+                    elif message.get("text") is not None:
+                        await upstream.send(message["text"])
+
+        async with anyio.create_task_group() as both:
+
+            async def until_done(pump) -> None:
+                await pump()
+                both.cancel_scope.cancel()
+
+            both.start_soon(until_done, down)
+            both.start_soon(until_done, up)
+        with anyio.CancelScope(shield=True):
+            await upstream.close()
+            # The browser may have gone first, and then there is nobody to tell.
+            with contextlib.suppress(Exception):
+                await ws.close()
+
     @app.on_event("shutdown")
-    def stop_all() -> None:
-        hub.shutdown()
+    async def stop_all() -> None:
+        for client in clients.values():
+            await client.aclose()
+        await run_in_threadpool(hub.shutdown)
 
     return app
 
@@ -436,7 +648,7 @@ PAGE = """<!doctype html>
 <script src="KIT/graphite.js"></script>
 <header>
   <h1>galley</h1>
-  <p class="intro">every repository on this machine, each one a click from its own galley.</p>
+  <p class="intro">every repository on <span id="where">this machine</span>, each one a click from its own galley.</p>
 </header>
 <main>
   <div class="doc">
@@ -511,6 +723,8 @@ async function load(rescan) {
     const body = await res.json()
     repos = body.repos
     document.getElementById('roots').textContent = 'searching ' + body.roots.join(' · ')
+    document.getElementById('where').textContent = body.where
+    document.title = 'galley · ' + body.where
     say('')
     draw()
   } catch (e) {

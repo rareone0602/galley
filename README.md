@@ -18,12 +18,25 @@ uv sync --extra dev
 
 **Every repository on this machine:** `deploy/install.sh` installs the `galley`
 command, and `galley hub --port 8120` serves a page listing every git repository
-under your home directory. Open one and the hub starts its own Galley on a free
-port and sends you there; the toolbar's **Galley** goes back to the list. A
+under your home directory. Open one and the hub starts its own Galley and serves
+it under `/p/<name>/`; the toolbar's **Galley** goes back to the list. A
 repository without a `galley.local.toml` gets a generated config under
 `~/.local/share/galley/`, so nothing is written into the repository; edit that
 file to set `writable`, `shell` and the rest. `deploy/galley-hub.service` keeps
 the hub running as a systemd user service.
+
+**Another machine:** `galley connect <host>` opens the hub of a machine you can
+SSH to, with Galley installed there the same way. It starts that hub if it is
+not running, forwards a local port to it through SSH, and opens the page; the
+files, the builds, the agents and the terminal are all on that machine, and only
+the page is here. SSH is the login: you reach what your account there can, and
+nobody else's Galley. Closing the tunnel leaves the hub and any agent at work
+running; `galley hub --stop`, run there, ends them. On a machine other people
+log in to, start the hub only this way or with `galley hub --socket`: nothing
+then listens on a port, which every account on the machine could open.
+
+**A terminal:** the rail's **terminal** is your shell in the repository, on the
+machine Galley runs on. It keeps running while you look at a file or a chat.
 
 Working on Galley itself: `./dev.sh` runs it with the UI hot-reloading from
 source and the backend restarting on change, and `./check.sh` runs everything

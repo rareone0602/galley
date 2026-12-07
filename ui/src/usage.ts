@@ -24,6 +24,8 @@
 type Detail = Record<string, string | number | boolean | null | undefined>
 type Entry = { kind: string; at: number; detail?: Detail }
 
+import { at } from './api/client'
+
 const FLUSH_MS = 5000
 const MAX_QUEUE = 60
 
@@ -79,7 +81,7 @@ async function flush(): Promise<void> {
   queue = []
   const body = JSON.stringify({ entries: batch })
   try {
-    const res = await fetch('/api/usage', {
+    const res = await fetch(at('/api/usage'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body,
@@ -109,7 +111,7 @@ function flushOnExit(): void {
   queue = []
   try {
     navigator.sendBeacon(
-      '/api/usage',
+      at('/api/usage'),
       new Blob([JSON.stringify({ entries: batch })], { type: 'application/json' }),
     )
   } catch {

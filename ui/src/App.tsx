@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { type ImperativePanelHandle, Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels'
 import {
   AGENT_NAMES,
@@ -14,6 +14,10 @@ import Dialog from './components/Dialog'
 import Editor from './components/Editor'
 import FileTree from './components/FileTree'
 import GitPanel from './components/GitPanel'
+
+// Loaded when first opened: the terminal emulator is a third of a megabyte
+// that a session spent writing never needs.
+const TerminalPane = lazy(() => import('./components/TerminalPane'))
 import LogPane from './components/LogPane'
 import MergePane from './components/MergePane'
 import PdfPane from './components/PdfPane'
@@ -31,6 +35,7 @@ type View =
   | { kind: 'chat'; branch: string; part: 'conversation' | 'changes' }
   | { kind: 'new' }
   | { kind: 'git' }
+  | { kind: 'terminal' }
 
 /** Whether writing this file could change the printed page. A note, a script
  *  or a data file cannot, and rebuilding the paper because you edited a README
@@ -56,6 +61,7 @@ export default function App() {
   /** Every branch with work on it. A chat is a branch with a conversation. */
   const [branches, setBranches] = useState<Branch[]>([])
   const [view, setView] = useState<View>({ kind: 'file' })
+  const [terminalOpened, setTerminalOpened] = useState(false)
   /** Which agent a new chat runs. Remembered on this machine. */
   const [agent, setAgentState] = useState<Agent | null>(() => {
     try {
@@ -470,6 +476,17 @@ export default function App() {
                 >
                   git — commit &amp; publish
                 </button>
+                <button
+                  className={`rail-link${view.kind === 'terminal' ? ' on' : ''}`}
+                  onClick={() => {
+                    setTerminalOpened(true)
+                    setView({ kind: 'terminal' })
+                    record('tab.show', { tab: 'terminal' })
+                  }}
+                  title="A shell in this repository, on the machine Galley runs on"
+                >
+                  terminal
+                </button>
               </aside>
             </Panel>
           </PanelGroup>
@@ -510,6 +527,11 @@ export default function App() {
             {view.kind === 'git' && (
               <nav className="tabs">
                 <span className="view-title">git</span>
+              </nav>
+            )}
+            {view.kind === 'terminal' && (
+              <nav className="tabs">
+                <span className="view-title">terminal</span>
               </nav>
             )}
 
@@ -558,6 +580,12 @@ export default function App() {
                 <NewChat config={config} agent={chosen} onAgent={setAgent} onStart={(p) => startChat(p)} />
               )}
               {view.kind === 'git' && <GitPanel onOpenFile={openFile} />}
+              {/* Kept once opened, and hidden rather than removed: see TerminalPane. */}
+              {terminalOpened && (
+                <Suspense fallback={null}>
+                  <TerminalPane hidden={view.kind !== 'terminal'} />
+                </Suspense>
+              )}
             </div>
           </section>
         </Panel>

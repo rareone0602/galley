@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { AGENT_NAMES, api, type LogEvent, type Session } from '../api'
+import { AGENT_NAMES, api, at as address, type LogEvent, type Session } from '../api'
 import Composer from './chat/Composer'
 import Markdown from './preview/Markdown'
 
@@ -83,7 +83,7 @@ export default function LogPane({
     setFollowing(true)
     setBehind(false)
     setTrouble(null)
-    const source = new EventSource(`/api/sessions/${session.id}/events`)
+    const source = new EventSource(address(`/api/sessions/${session.id}/events`))
 
     // A finished block lands here. It supersedes whatever was being streamed,
     // so the half-written copy goes at the same moment the whole one arrives.

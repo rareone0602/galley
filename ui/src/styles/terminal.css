@@ -1,0 +1,13 @@
+/* The terminal pane. xterm.js draws inside; this only gives it the room. */
+.terminal {
+  flex: 1;
+  min-height: 0;
+  padding: 8px 4px 4px 12px;
+  background: var(--paper);
+}
+.terminal[hidden] { display: none; }
+.terminal-screen { height: 100%; }
+.terminal .xterm { height: 100%; }
+/* The scrolling layer behind the text is black unless told otherwise. */
+.terminal .xterm .xterm-viewport,
+.terminal .xterm .xterm-scrollable-element { background-color: var(--paper) !important; }

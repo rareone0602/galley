@@ -17,6 +17,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 
 from .bus import EventBus
 from .config import Config, load
@@ -27,6 +28,42 @@ from .services.agent import AgentService
 from .services.work import WorkTable
 
 UI_DIST = Path(__file__).resolve().parent.parent / "ui" / "dist"
+
+#: Answers that are compressed already, and large: gzip would spend time on
+#: them and save nothing.
+ALREADY_COMPRESSED = ("/api/pdf", "/api/blob")
+
+
+class Assets(StaticFiles):
+    """The built UI, cached the way its file names allow.
+
+    Vite puts a hash of each file's contents in its name, so a file under
+    `assets/` never changes and the browser need never ask about it again.
+    Without this it asks about every one on every load, which over a slow
+    link is a round trip a file before the page appears. The page itself has
+    no hash and is always asked about.
+    """
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        hashed = path.startswith("assets/") and response.status_code == 200
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if hashed else "no-cache"
+        return response
+
+
+class Compress:
+    """gzip for what compresses: the UI's two megabytes of script, a diff, a
+    file's text. Event streams are left alone by the middleware itself."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=1024, compresslevel=5)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http" and not scope["path"].startswith(ALREADY_COMPRESSED):
+            await self.gzip(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
 
 
 def create_app(cfg: Config | None = None) -> FastAPI:
@@ -54,11 +91,12 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     deps = Deps(cfg=cfg, db=db, bus=bus, agents=agents, work=work)
     app.state.deps = deps
     register_all(app, deps)
+    app.add_middleware(Compress)
 
     # The UI is mounted last: it claims "/", which would otherwise shadow the
     # API routes registered above it.
     if UI_DIST.is_dir():
-        app.mount("/", StaticFiles(directory=UI_DIST, html=True), name="ui")
+        app.mount("/", Assets(directory=UI_DIST, html=True), name="ui")
     else:
 
         @app.get("/", response_class=HTMLResponse)

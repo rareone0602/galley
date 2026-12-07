@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import socket
+import subprocess
 import sys
 import time
+import urllib.request
+import webbrowser
+import zlib
 from pathlib import Path
 
 import uvicorn
@@ -15,10 +21,20 @@ from .config import CONFIG_ENV_VAR, ConfigError, load
 
 
 def main() -> int:
+    # A line is for whoever is waiting on it: `connect` reads the socket a
+    # far hub prints, and a log is read while the server still runs.
+    with contextlib.suppress(AttributeError, ValueError):
+        sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(prog="galley", description="Galley backend")
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--bind", type=str, default=None)
+    parser.add_argument(
+        "--uds",
+        type=Path,
+        default=None,
+        help="listen on this Unix socket instead of a port (how the hub runs each project)",
+    )
     parser.add_argument(
         "--reload",
         action="store_true",
@@ -49,20 +65,56 @@ def main() -> int:
         help="list every repository on this machine and open any of them",
         description=(
             "Serve one page that lists the git repositories under the roots and "
-            "starts a Galley for whichever you open, each on its own port."
+            "starts a Galley for whichever you open, each under /p/<name>/."
         ),
     )
     hub.add_argument("--port", type=int, default=8124, help="the hub's own port")
+    hub.add_argument(
+        "--socket",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help=(
+            "listen on a Unix socket only you can reach instead of a port: "
+            "what a shared machine needs, and what `galley connect` tunnels to"
+        ),
+    )
+    hub.add_argument(
+        "--detach",
+        action="store_true",
+        help="with --socket: start the hub if it is not running, print its socket, and return",
+    )
+    hub.add_argument(
+        "--stop",
+        action="store_true",
+        help="stop the hub that --socket started, and every Galley it runs",
+    )
     hub.add_argument(
         "--root",
         type=Path,
         action="append",
         help="where to look for repositories (repeatable; default: your home directory)",
     )
+    connect = sub.add_parser(
+        "connect",
+        help="open the hub of another machine, over SSH",
+        description=(
+            "Start the hub on HOST if it is not running, forward a local port "
+            "to its socket over SSH, and open it in the browser. SSH is the "
+            "login: you reach exactly what your account on HOST can. Closing "
+            "the tunnel leaves the hub, and any agent at work, running."
+        ),
+    )
+    connect.add_argument("host", help="as you would give it to ssh: a name from ~/.ssh/config, or user@address")
+    connect.add_argument("--local-port", type=int, default=None, help="default: one derived from HOST, so bookmarks hold")
+    connect.add_argument("--no-browser", action="store_true", help="print the address and do not open it")
     args = parser.parse_args()
 
     if args.command == "hub":
         return _hub(args)
+    if args.command == "connect":
+        return _connect(args)
 
     try:
         cfg = load(args.config)
@@ -75,6 +127,8 @@ def main() -> int:
 
     host = args.bind or cfg.server.bind
     port = args.port or cfg.server.port
+    # Where to listen: a socket when one is named, a port otherwise.
+    where = {"uds": str(args.uds)} if args.uds else {"host": host, "port": port}
     print(f"galley: paper  {cfg.paths.paper_repo}")
     if cfg.paths.code_mirror is not None:
         print(f"galley: code   {cfg.paths.code_mirror}")
@@ -85,7 +139,7 @@ def main() -> int:
             "and LaTeX completion are off for this project"
         )
     print(f"galley: config {cfg.source}")
-    print(f"galley: serving on http://{host}:{port}")
+    print(f"galley: serving on {args.uds}" if args.uds else f"galley: serving on http://{host}:{port}")
 
     if args.reload:
         # The reloader runs the app in a fresh process, which never saw this
@@ -96,8 +150,7 @@ def main() -> int:
         uvicorn.run(
             "galley.app:create_app",
             factory=True,
-            host=host,
-            port=port,
+            **where,
             reload=True,
             reload_dirs=[str(Path(__file__).resolve().parent)],
             log_level="info",
@@ -106,24 +159,190 @@ def main() -> int:
 
     from .app import create_app
 
-    uvicorn.run(create_app(cfg), host=host, port=port, log_level="info")
+    uvicorn.run(create_app(cfg), **where, **QUICK, log_level="info")
     return 0
+
+
+#: A terminal sends one keystroke a frame, and compressing a frame that small
+#: costs time and saves nothing.
+QUICK = {"ws_per_message_deflate": False}
 
 
 def _hub(args) -> int:
     """Serve the hub until interrupted. It stops every Galley it started."""
-    from .hub import Hub, create_app
+    from . import hub as hubmod
 
     roots = [r.expanduser() for r in (args.root or [Path.home()])]
-    url = f"http://127.0.0.1:{args.port}/"
-    # Each Galley the hub starts links back to it from its toolbar.
-    os.environ["GALLEY_HUB_URL"] = url
-    hub = Hub(roots)
+    pidfile = hubmod.home() / "hub.pid"
+    if args.stop:
+        try:
+            pid = int(pidfile.read_text())
+        except (OSError, ValueError):
+            pid = 0
+        # The file outlives a hub that was killed, and its number may since
+        # have gone to something else: only a process that is a hub is stopped.
+        named = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+        if pid and "galley" in named and " hub" in named:
+            os.kill(pid, 15)
+            print(f"galley hub: stopped {pid}")
+        else:
+            print("galley hub: none is running")
+        with contextlib.suppress(OSError):
+            pidfile.unlink()
+        return 0
+    if args.detach and args.socket is None:
+        print("galley hub: --detach needs --socket", file=sys.stderr)
+        return 2
+
+    # One hub an account, whichever way it was asked for: the service on its
+    # port and `galley connect` from elsewhere must find the same one, or each
+    # would start every project again. The socket is where they meet, so the
+    # hub always listens there, and on the port as well unless told --socket.
+    sock = Path(args.socket).expanduser() if args.socket else hubmod.runtime_dir() / hubmod.HUB_SOCKET
+    if hubmod.answers(sock, "/hub/repos"):
+        if args.socket is None:
+            print(
+                f"galley hub: one is already running on {sock}. "
+                "Stop it with `galley hub --stop` to start one on a port.",
+                file=sys.stderr,
+            )
+            return 1
+        print(sock)
+        return 0
+    if args.detach:
+        return _hub_detached(args, sock)
+
+    listeners = [_unix_listener(sock)]
+    if args.socket is None:
+        listeners.append(socket.create_server(("127.0.0.1", args.port), reuse_port=False))
+    hub = hubmod.Hub(roots)
     print(f"galley hub: looking in {', '.join(str(r) for r in roots)}")
     print(f"galley hub: data in {hub.data}")
-    print(f"galley hub: serving on {url}")
-    uvicorn.run(create_app(hub), host="127.0.0.1", port=args.port, log_level="warning")
+    if args.socket is None:
+        print(f"galley hub: serving on http://127.0.0.1:{args.port}/")
+    print(f"galley hub: serving on {sock}")
+    pidfile.write_text(str(os.getpid()))
+    server = uvicorn.Server(uvicorn.Config(hubmod.create_app(hub), **QUICK, log_level="warning"))
+    try:
+        server.run(sockets=listeners)
+    finally:
+        with contextlib.suppress(OSError):
+            pidfile.unlink()
     return 0
+
+
+def _unix_listener(path: Path) -> socket.socket:
+    """A socket bound at `path`. Nothing answers there, so a file left by a
+    hub that was killed is cleared first."""
+    with contextlib.suppress(FileNotFoundError):
+        path.unlink()
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(path))
+    return listener
+
+
+def _hub_detached(args, sock: Path) -> int:
+    """Start the hub in a session of its own, and return once it answers.
+
+    The last line printed is the socket, which is what `galley connect` reads.
+    """
+    from . import hub as hubmod
+
+    log = hubmod.home() / "hub.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    command = [sys.executable, "-m", "galley", "hub", "--socket", str(sock)]
+    for root in args.root or []:
+        command += ["--root", str(root)]
+    with open(log, "ab") as out:
+        proc = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True
+        )
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if hubmod.answers(sock, "/hub/repos"):
+            print(sock)
+            return 0
+        if proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    tail = log.read_text(encoding="utf-8", errors="replace")[-1500:].strip()
+    print(f"galley hub: did not start.\n{tail}", file=sys.stderr)
+    return 1
+
+
+#: What `galley connect` runs on the far machine. A shell that SSH starts for
+#: a command often lacks ~/.local/bin, which is where the installer puts it.
+REMOTE_HUB = 'g=$(command -v galley || echo "$HOME/.local/bin/galley"); exec "$g" hub --socket --detach'
+
+
+def _free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def _hub_on(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/hub/repos", timeout=2) as r:
+            return r.status == 200
+    except OSError:
+        return False
+
+
+def _connect(args) -> int:
+    """Open another machine's hub here, through SSH."""
+    host = args.host
+    print(f"galley: starting the hub on {host}")
+    # stderr is left alone so a password or passphrase prompt reaches you.
+    started = subprocess.run(["ssh", host, REMOTE_HUB], stdout=subprocess.PIPE, text=True)
+    lines = [line.strip() for line in started.stdout.splitlines() if line.strip()]
+    sock = lines[-1] if lines else ""
+    if started.returncode != 0 or not (sock.startswith("/") and sock.endswith(".sock")):
+        print(
+            f"galley: could not start the hub on {host}. Is Galley installed there? "
+            "Run deploy/install.sh from a checkout on that machine.",
+            file=sys.stderr,
+        )
+        return 1
+
+    # The same port for the same host every time, so a bookmark holds.
+    port = args.local_port or 8200 + zlib.crc32(host.encode()) % 700
+    while not _free(port):
+        port += 1
+    tunnel = subprocess.Popen(
+        [
+            "ssh", "-N",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30",
+            # The link carries keystrokes; compressing them only delays them.
+            "-o", "Compression=no",
+            "-L", f"127.0.0.1:{port}:{sock}",
+            host,
+        ]
+    )
+    url = f"http://127.0.0.1:{port}/"
+    try:
+        deadline = time.time() + 30
+        while not _hub_on(port):
+            if tunnel.poll() is not None or time.time() > deadline:
+                print(f"galley: the tunnel to {host} did not open", file=sys.stderr)
+                return 1
+            time.sleep(0.2)
+        print(f"galley: {host} is at {url}")
+        print("galley: Ctrl-C closes the tunnel; the hub and its agents keep running there")
+        if not args.no_browser:
+            webbrowser.open(url)
+        tunnel.wait()
+        return tunnel.returncode or 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            tunnel.terminate()
 
 
 def _caps(agent) -> str:

@@ -45,7 +45,8 @@ def test_opening_never_writes_into_the_repository(tmp_path) -> None:
     assert subprocess.run(["git", "-C", str(repo), "status", "--porcelain"],
                           capture_output=True, text=True).stdout == ""
     again = hubmod.Hub([tmp_path], data=tmp_path / "data")._project(repo.resolve())
-    assert again.port == project.port, "a repository keeps its port"
+    assert again.socket == project.socket, "a repository keeps its address"
+    assert again.url == project.url == f"/p/{hubmod.slug_for(repo.resolve())}/"
 
 
 def test_a_path_that_is_not_a_repository_is_refused(tmp_path) -> None:
@@ -55,34 +56,41 @@ def test_a_path_that_is_not_a_repository_is_refused(tmp_path) -> None:
         hub.open(str(tmp_path / "plain"))
 
 
-def test_open_starts_a_galley_that_answers_and_stop_ends_it(tmp_path, monkeypatch) -> None:
+def test_open_starts_a_galley_that_answers_and_stop_ends_it(tmp_path) -> None:
     repo = _repo(tmp_path / "draft", tex="\\documentclass{article}\n")
     hub = hubmod.Hub([tmp_path], data=tmp_path / "data")
-    monkeypatch.setattr(hubmod, "FIRST_PROJECT_PORT", 18930)
     project = hub.open(str(repo))
     try:
-        assert hubmod.answers(project.port)
+        assert hubmod.answers(project.socket)
         listed = {r["repo"]: r for r in hub.repos(rescan=True)}
         assert listed[str(repo.resolve())]["running"]
     finally:
         hub.stop(str(repo))
-    assert not hubmod.answers(project.port)
+    assert not hubmod.answers(project.socket)
 
 
-def test_open_is_a_link_that_redirects_and_a_failure_says_why(tmp_path, monkeypatch) -> None:
+def test_sockets_live_where_only_you_can_reach(tmp_path) -> None:
+    hub = hubmod.Hub([tmp_path], data=tmp_path / "data")
+    assert hub.run.stat().st_mode & 0o777 == 0o700
+    project = hub._project(_repo(tmp_path / "draft").resolve())
+    assert project.socket.parent == hub.run
+    assert len(str(project.socket).encode()) < 108, "a socket's path has a hard limit"
+
+
+def test_open_is_a_link_that_redirects_and_a_failure_says_why(tmp_path) -> None:
     from fastapi.testclient import TestClient
 
     repo = _repo(tmp_path / "draft", tex="\\documentclass{article}\n")
     (tmp_path / "plain").mkdir()
     hub = hubmod.Hub([tmp_path], data=tmp_path / "data")
-    monkeypatch.setattr(hubmod, "FIRST_PROJECT_PORT", 18940)
     client = TestClient(hubmod.create_app(hub))
     try:
         page = client.get("/").text
         assert "icon.svg" not in page
         res = client.get("/hub/go", params={"path": str(repo)}, follow_redirects=False)
         assert res.status_code == 303
-        assert res.headers["location"].startswith("http://127.0.0.1:")
+        # Relative, so the same answer is right through an SSH tunnel.
+        assert res.headers["location"] == f"/p/{hubmod.slug_for(repo.resolve())}/"
         res = client.get("/hub/go", params={"path": str(tmp_path / "plain")})
         assert res.status_code == 400
         assert "git repository" in res.text and "back to the list" in res.text
@@ -90,14 +98,63 @@ def test_open_is_a_link_that_redirects_and_a_failure_says_why(tmp_path, monkeypa
         hub.stop(str(repo))
 
 
-def test_a_project_keeps_its_port_across_a_stop(tmp_path, monkeypatch) -> None:
+def test_the_hub_serves_a_project_under_its_own_address(tmp_path, monkeypatch) -> None:
+    """Everything a project serves, through the hub: a route, a write with a
+    body, a stream that never ends, and its terminal."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SHELL", "/bin/sh")
     repo = _repo(tmp_path / "draft", tex="\\documentclass{article}\n")
     hub = hubmod.Hub([tmp_path], data=tmp_path / "data")
-    monkeypatch.setattr(hubmod, "FIRST_PROJECT_PORT", 18950)
-    first = hub.open(str(repo)).port
-    try:
-        assert hubmod.answers(first)  # a real connection, so TIME_WAIT follows
-        hub.stop(str(repo))
-        assert hub.open(str(repo)).port == first
-    finally:
-        hub.stop(str(repo))
+    slug = hubmod.slug_for(repo.resolve())
+    with TestClient(hubmod.create_app(hub)) as client:
+        assert client.get(f"/p/{slug}/api/config").status_code == 404, "not opened yet"
+        hub.open(str(repo))
+        try:
+            assert client.get(f"/p/{slug}", follow_redirects=False).headers["location"] == f"/p/{slug}/"
+            config = client.get(f"/p/{slug}/api/config").json()
+            assert config["paper_repo"] == str(repo.resolve())
+            assert config["hub"] == "/"
+
+            made = client.post(f"/p/{slug}/api/files", json={"parent": "", "name": "notes.md"})
+            assert made.status_code == 200, made.text
+            wrote = client.put(f"/p/{slug}/api/files/notes.md", json={"content": "one\n"})
+            assert wrote.status_code == 200, wrote.text
+            assert (repo / "notes.md").read_text() == "one\n"
+            assert client.get(f"/p/{slug}/api/file", params={"path": "notes.md"}).json()["content"] == "one\n"
+            assert client.get(f"/p/{slug}/api/file", params={"path": "absent.md"}).status_code == 404
+
+            here = {"origin": "http://127.0.0.1:8120", "host": "127.0.0.1:8120"}
+            with client.websocket_connect(f"/p/{slug}/api/terminal?cols=90&rows=20", headers=here) as ws:
+                ws.send_bytes(b"pwd; echo size=$(stty size)\n")
+                seen = b""
+                while b"size=20 90" not in seen:
+                    seen += ws.receive_bytes()
+                assert str(repo.resolve()).encode() in seen
+                ws.send_text(json.dumps({"resize": [70, 10]}))
+                ws.send_bytes(b"echo now=$(stty size)\n")
+                while b"now=10 70" not in seen:
+                    seen += ws.receive_bytes()
+
+            # A bookmark to a project that was stopped starts it again.
+            hub.stop(str(repo))
+            assert client.get(f"/p/{slug}/api/config").status_code == 200
+        finally:
+            hub.stop(str(repo))
+
+
+def test_the_hub_refuses_a_terminal_to_a_page_from_elsewhere(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    repo = _repo(tmp_path / "draft")
+    hub = hubmod.Hub([tmp_path], data=tmp_path / "data")
+    hub._project(repo.resolve())
+    slug = hubmod.slug_for(repo.resolve())
+    with TestClient(hubmod.create_app(hub)) as client:
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(f"/p/{slug}/api/terminal", headers={"origin": "https://example.com"}):
+                pass
+    assert not hubmod.answers(hub.by_slug(slug).socket), "a refused page must not start anything"

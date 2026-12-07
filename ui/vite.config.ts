@@ -9,12 +9,17 @@ import react from '@vitejs/plugin-react'
 //    forwarding every /api call through to the backend. Editing a component
 //    swaps it into the running page; no build step.
 export default defineConfig({
+  // Every address in the built page is relative to the page, so the same
+  // build works on a port of its own and under the hub's /p/<name>/.
+  base: './',
   plugins: [react()],
   server: {
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:8124',
         changeOrigin: true,
+        // The terminal is a WebSocket.
+        ws: true,
         // The session log is one HTTP response that never ends. Without this
         // the proxy hangs up on it after two minutes and the log goes quiet
         // in dev but not in a built copy — which is a bad afternoon.

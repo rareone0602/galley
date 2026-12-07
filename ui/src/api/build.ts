@@ -1,4 +1,4 @@
-import { json, qs } from './client'
+import { at, json, qs } from './client'
 import type { Work } from './types'
 
 /** latexmk and latexdiff. Both are started and then polled: a real paper takes
@@ -17,5 +17,5 @@ export const buildApi = {
     json<Work>('/api/review', { method: 'POST', body: JSON.stringify({ branch }) }),
   reviewStatus: (branch: string) => json<Work>('/api/review' + qs({ branch })),
   pdfUrl: (branch: string | null, review: boolean, stamp: number) =>
-    '/api/pdf' + qs({ branch, review, t: stamp }),
+    at('/api/pdf' + qs({ branch, review, t: stamp })),
 }

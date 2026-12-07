@@ -18,7 +18,7 @@ export * from './types'
 export * from './project'
 export { applyOps } from './diff'
 export { textDigest } from './files'
-export { HttpError, json, qs } from './client'
+export { BASE, HttpError, at, json, qs } from './client'
 
 export const api = {
   ...configApi,

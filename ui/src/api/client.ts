@@ -6,9 +6,20 @@ export class HttpError extends Error {
   }
 }
 
+/**
+ * Where this Galley is served from: nothing when it has a port to itself,
+ * `/p/<name>` when the hub serves it beside others. It is the directory of the
+ * page, which is why the hub sends `/p/<name>` on to `/p/<name>/`.
+ */
+export const BASE = new URL('.', document.baseURI).pathname.replace(/\/$/, '')
+
+/** The address of one of this Galley's routes. Every request, stream, socket
+ *  and link goes through here, or it reaches the hub instead of the project. */
+export const at = (path: string): string => BASE + path
+
 /** The one place a request is made and an error is unwrapped. */
 export async function json<T>(input: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(input, {
+  const res = await fetch(at(input), {
     ...init,
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   })

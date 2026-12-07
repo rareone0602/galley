@@ -1,4 +1,4 @@
-import { json, qs } from './client'
+import { at, json, qs } from './client'
 import type { FileBody, TreeNode } from './types'
 
 /** What a route that changed the project answers with. */
@@ -36,7 +36,7 @@ export const filesApi = {
   /** `version` changes the address when the file does, or the browser keeps
    *  showing the copy it already has. */
   blobUrl: (path: string, sessionId?: string, version?: number) =>
-    '/api/blob' + qs({ path, session_id: sessionId, v: version }),
+    at('/api/blob' + qs({ path, session_id: sessionId, v: version })),
   /** `ifMatch` is the fingerprint the caller was given for what was on disk.
    *  A review holds a file for as long as it takes to answer it, and writes the
    *  whole buffer back; without this, a sentence typed in the editor meanwhile

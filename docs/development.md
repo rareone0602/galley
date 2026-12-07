@@ -56,6 +56,7 @@ galley/
   config.py        galley.local.toml -> a frozen Config
   db.py            SQLite: sessions, events, usage
   bus.py           in-process pub/sub, so one agent reaches every open tab
+  hub.py           every repository on the machine, each served under /p/<name>/
   routes/          one module per area of the API + deps.py, the shared object
   services/        the work itself: agent, git, worktree, latex, synctex, usage…
   segment/         sentence-granular LaTeX diffing
@@ -66,7 +67,7 @@ ui/src/
   editor/          languages and completion for CodeMirror
   styles/          one file per area, imported in cascade order by index.css
 tests/             behavioural tests for the backend
-probe/             the browser probe: fixture.py, drive.py, run.sh
+probe/             the browser probe: fixture.py, drive.py, run.sh; latency.py times a key and a request
 ```
 
 ---
@@ -82,6 +83,7 @@ Galley at once without colliding.
 | **an API area** | a module in `galley/routes/` with `register(app, deps)`, then import it and list it in `AREAS` | `galley/routes/__init__.py`, 2 lines |
 | **a client for it** | a module in `ui/src/api/` exporting `somethingApi`, then import and spread it | `ui/src/api/index.ts`, 2 lines |
 | **anything a route needs** | a method or field on `Deps` | `galley/routes/deps.py` |
+| **a WebSocket** | a route that calls `local_origin(ws.headers)` before `accept()`; the hub passes it through under `/p/<name>/` with nothing to add | `galley/routes/terminal.py` is the example |
 | **a stylesheet** | a file in `ui/src/styles/`, then one `@import` in cascade order | `ui/src/styles/index.css`, 1 line |
 | **a usage kind** | one `Kind(name, asks)` in `KINDS` | `galley/services/usage.py`. The vocabulary is closed on purpose: an unknown kind is refused and named back to the browser |
 | **a language for the editor** | one entry in `BY_EXTENSION` or `BY_FILENAME` | `ui/src/editor/languages.ts` |
@@ -279,6 +281,27 @@ with `--replay-user-messages`, each prompt it takes comes back, and the stream
 ends at a result only when everything sent has come back. A string-content
 `UserMessage` on the main thread is that echo, never text to show: `normalise`
 used to iterate it a character at a time.
+
+**Never write an address from the root.** The same build is served at `/` on a
+port of its own and at `/p/<name>/` under the hub, so `fetch('/api/…')` works in
+`./run.sh` and reaches the hub, which answers 404, everywhere else. Every
+request, stream, socket and `src` goes through `at()` in `ui/src/api/client.ts`
+(`json()` calls it for you), and Vite's `base` is `./`. The probe's own
+in-page requests are written `fetch("api/…")` for the same reason. After
+touching an address run the probe both ways: `./probe/run.sh` and
+`./probe/run.sh hub`.
+
+**A WebSocket is not protected by the same-origin rule.** Any page you visit may
+open one to `127.0.0.1`, and the terminal's is a shell. `local_origin()` in
+`galley/services/terminal.py` is the check, made by the project and again by
+the hub before it starts anything: the page's origin and the name the request
+was sent to must both be loopback. A new WebSocket route calls it first.
+
+**A port on loopback is shared with every account on the machine.** That is
+why the hub gives each project a Unix socket in a directory of mode 0700
+(`runtime_dir()` in `galley/hub.py`) and why `galley hub --socket` exists. The
+socket file's own mode protects nothing; uvicorn makes it world-writable. The
+path may not pass 107 bytes, which is why sockets are named by a hash.
 
 **`qs()` drops `false`.** It skips `undefined`, `null`, `false` and `''`, so
 `qs({ keep_branch: false })` sends nothing and the server's default — keep —
