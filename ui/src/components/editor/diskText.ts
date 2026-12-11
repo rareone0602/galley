@@ -3,32 +3,19 @@ import type { ChangeSpec } from '@codemirror/state'
 /* The editor and the disk do not spell a line break the same way.
  *
  * CodeMirror keeps every line break as "\n", whatever the file had; a file on
- * disk may have "\r\n" (or, rarely, a lone "\r"). Every comparison and every
- * diff between the two is made on the editor's spelling, and a write puts the
- * file's own spelling back, so a CRLF file stays CRLF and opening one is not a
- * change. `FileBuffer.saved` keeps the raw disk text: it is what the write
- * guard's fingerprint is taken of.
+ * disk may have "\r\n", a lone "\r", or a mix of the three. Every comparison
+ * and every diff between the two is made on the editor's spelling, and a write
+ * puts each line's own break back, so a one-character edit changes one
+ * character on disk and opening a file is not a change. `FileBuffer.saved`
+ * keeps the raw disk text: it is what the write guard's fingerprint is taken
+ * of, and where each line's break is read back from.
  */
 
-export type LineBreak = '\n' | '\r\n'
+export type LineBreak = '\n' | '\r\n' | '\r'
 
 /** Text as the editor holds it: every line break a "\n". */
 export function asEditorText(text: string): string {
   return text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text
-}
-
-/** The line break a file is written with: "\r\n" when most of its breaks
- *  are, else "\n". A file that mixes the two is written with the majority. */
-export function lineBreakOf(disk: string): LineBreak {
-  const crlf = disk.match(/\r\n/g)?.length ?? 0
-  if (crlf === 0) return '\n'
-  const all = disk.match(/\r\n|\r|\n/g)?.length ?? 0
-  return crlf * 2 >= all ? '\r\n' : '\n'
-}
-
-/** Editor text spelled for a file whose breaks are `lineBreak`. */
-export function asDiskText(text: string, lineBreak: LineBreak): string {
-  return lineBreak === '\n' ? text : text.replace(/\n/g, '\r\n')
 }
 
 /** Whether editor text and disk text say the same thing. */
@@ -36,15 +23,86 @@ export function sameText(editor: string, disk: string): boolean {
   return editor === asEditorText(disk)
 }
 
+/** Each line break in disk text, in order. The same split as `asEditorText`
+ *  and CodeMirror's own: "\r\n" is one break, "\r\r\n" two. */
+function breaksOf(disk: string): LineBreak[] {
+  return (disk.match(/\r\n|\r|\n/g) ?? []) as LineBreak[]
+}
+
+/** The break a file uses most, the first one in it on a tie; "\n" for a
+ *  file of one line. A line with no old break to keep is given this one. */
+function commonBreak(breaks: LineBreak[]): LineBreak {
+  const counts = new Map<LineBreak, number>()
+  for (const br of breaks) counts.set(br, (counts.get(br) ?? 0) + 1)
+  let best: LineBreak = '\n'
+  let most = 0
+  for (const [br, n] of counts) {
+    if (n > most) {
+      best = br
+      most = n
+    }
+  }
+  return best
+}
+
+/**
+ * Editor text spelled for the file whose raw text is `saved`.
+ *
+ * Every line keeps the break it ends with on disk, so in a CR-only or a mixed
+ * LF/CRLF file a one-character edit writes one character, not every break in
+ * the file respelled. Which editor line was which disk line comes from a line
+ * diff of the two. A line that was rewritten keeps the break of the line it
+ * replaced; a line that is new takes the break of the line it follows (the
+ * one Enter was pressed at the end of), or at the top of the file of the line
+ * after it.
+ */
+export function asDiskText(text: string, saved: string): string {
+  const breaks = breaksOf(saved)
+  const common = commonBreak(breaks)
+  if (breaks.every((br) => br === common)) return common === '\n' ? text : text.replace(/\n/g, common)
+  /* As in `diskChanges`, both sides get one more "\n" so every line ends in
+   * one; line i of the saved text then ends in `breaks[i]`, and the extra
+   * line at the end in none. That extra newline is never written. */
+  const a = lines(asEditorText(saved) + '\n')
+  const b = lines(text + '\n')
+  const breakOf = (i: number): LineBreak => breaks[i] ?? common
+  const out: string[] = []
+  let last: LineBreak | null = null
+  const put = (j: number, br: LineBreak) => {
+    const line = (b[j] ?? '').slice(0, -1)
+    out.push(line)
+    if (j === b.length - 1) return
+    // A "\r" then a "\n" would read back as one "\r\n", a line lost. Lines
+    // brought together by an edit can meet that way (a disk file cannot): an
+    // empty line after a CR line ends in a CR too.
+    last = line === '' && br === '\n' && last === '\r' ? '\r' : br
+    out.push(last)
+  }
+  let i = 0
+  let j = 0
+  for (const h of [...lineHunks(a, b), { a0: a.length, a1: a.length, b0: b.length, b1: b.length }]) {
+    // Between hunks the lines match one for one.
+    while (j < h.b0) put(j++, breakOf(i++))
+    for (let k = 0; k < h.b1 - h.b0; k++) {
+      const old = h.a1 > h.a0 ? Math.min(h.a0 + k, h.a1 - 1) : h.a0 > 0 ? h.a0 - 1 : h.a0
+      put(h.b0 + k, breakOf(old))
+    }
+    i = h.a1
+    j = h.b1
+  }
+  return out.join('')
+}
+
 /** Lines with their own "\n" kept on, so they join back to the text. */
 function lines(text: string): string[] {
   return text === '' ? [] : text.split(/(?<=\n)/)
 }
 
-/** The edit distance, in lines, past which Myers' search between two anchors
- *  stops and replaces that stretch as one hunk. Each step costs O(lines), so
- *  this bounds the work on a long paper; past it the text is still exactly
- *  right, but a selection inside the rewritten stretch collapses. */
+/** The edit distance, in lines (or, inside a changed stretch, in words), past
+ *  which Myers' search stops and replaces that stretch as one hunk. Each step
+ *  costs O(lines), so this bounds the work on a long paper; past it the text
+ *  is still exactly right, but a selection inside the rewritten stretch
+ *  collapses. */
 const MAX_EDITS = 400
 
 type Hunk = { a0: number; a1: number; b0: number; b1: number }
@@ -191,12 +249,69 @@ function lineHunks(a: string[], b: string[]): Hunk[] {
   return hunks
 }
 
+/** Words, runs of other space, and single other characters, with a line
+ *  break a token of its own. By code point, so no token is half a character. */
+function tokens(text: string): string[] {
+  return text.match(/[\p{L}\p{M}\p{N}_]+|[^\S\n]+|[^]/gu) ?? []
+}
+
+/** Where each token starts, and one past the end. */
+function offsets(toks: string[]): number[] {
+  const at = [0]
+  for (const t of toks) at.push((at[at.length - 1] ?? 0) + t.length)
+  return at
+}
+
+type Change = { from: number; to: number; insert: string }
+
+const isHigh = (code: number) => code >= 0xd800 && code <= 0xdbff
+const isLow = (code: number) => code >= 0xdc00 && code <= 0xdfff
+
+/** `old`, at `from`, becoming `insert`, less what both start and end with,
+ *  never cutting a surrogate pair in two. Null when they are the same. */
+function trimmed(old: string, insert: string, from: number): Change | null {
+  const most = Math.min(old.length, insert.length)
+  let pre = 0
+  while (pre < most && old[pre] === insert[pre]) pre++
+  if (pre > 0 && isHigh(old.charCodeAt(pre - 1))) pre--
+  let post = 0
+  while (post < most - pre && old[old.length - 1 - post] === insert[insert.length - 1 - post]) post++
+  if (post > 0 && isLow(old.charCodeAt(old.length - post))) post--
+  if (pre + post === old.length && pre + post === insert.length) return null
+  return { from: from + pre, to: from + old.length - post, insert: insert.slice(pre, insert.length - post) }
+}
+
+/** The changes inside one changed stretch of lines, `old` at `from` becoming
+ *  `insert`: a word-level diff, each run of changed words then trimmed to the
+ *  characters that differ. Words the edit left alone are not replaced, even
+ *  on a line it changed on both sides of them. Past MAX_EDITS word edits the
+ *  stretch is one change, trimmed at its ends. */
+function refine(old: string, insert: string, from: number, out: Change[]): void {
+  const a = tokens(old)
+  const b = tokens(insert)
+  const matches = (a.length > 0 && b.length > 0 ? myers(a, 0, a.length, b, 0, b.length) : null) ?? []
+  const sa = offsets(a)
+  const sb = offsets(b)
+  let i = 0
+  let j = 0
+  for (const [mi, mj] of [...matches, [a.length, b.length] as Match]) {
+    if (mi > i || mj > j) {
+      const oldFrom = sa[i] ?? 0
+      const change = trimmed(old.slice(oldFrom, sa[mi]), insert.slice(sb[j], sb[mj]), from + oldFrom)
+      if (change) out.push(change)
+    }
+    i = mi + 1
+    j = mj + 1
+  }
+}
+
 /**
  * The changes that turn the editor's text into what is on disk, as several
- * small ones rather than one: a line-level diff, each hunk then trimmed to the
- * characters that differ. Dispatched together in one transaction, they move a
- * selection or cursor that sits between them onto the same words, which one
- * splice from the first difference to the last does not.
+ * small ones rather than one: a line-level diff, then a word-level diff inside
+ * each changed stretch of lines, each changed run trimmed to the characters
+ * that differ. Dispatched together in one transaction, they move a selection
+ * or cursor that sits between them onto the same words, which one splice from
+ * the first difference to the last does not, on one line or across many.
  *
  * `disk` may have any line breaks; the changes are in the editor's offsets.
  */
@@ -210,36 +325,30 @@ export function diskChanges(now: string, disk: string): ChangeSpec[] {
   const B = target + '\n'
   const a = lines(A)
   const b = lines(B)
-  const starts: number[] = [0]
-  for (const line of a) starts.push((starts[starts.length - 1] ?? 0) + line.length)
-  const changes: ChangeSpec[] = []
+  const starts = offsets(a)
+  const found: Change[] = []
   for (const h of lineHunks(a, b)) {
-    let from = starts[h.a0] ?? 0
-    let to = starts[h.a1] ?? A.length
-    let insert = b.slice(h.b0, h.b1).join('')
-    const old = A.slice(from, to)
-    let pre = 0
-    while (pre < old.length && pre < insert.length && old[pre] === insert[pre]) pre++
-    let post = 0
-    while (post < old.length - pre && post < insert.length - pre && old[old.length - 1 - post] === insert[insert.length - 1 - post])
-      post++
-    from += pre
-    to -= post
-    insert = insert.slice(pre, insert.length - post)
+    const from = starts[h.a0] ?? 0
+    refine(A.slice(from, starts[h.a1] ?? A.length), b.slice(h.b0, h.b1).join(''), from, found)
+  }
+  const changes: ChangeSpec[] = []
+  for (const change of found) {
+    let { from, to, insert } = change
     if (from === A.length) {
-      // Lines added after the last one: "X\n" after the extra newline is
-      // "\nX" at the end of the real text.
+      // Added after the extra newline, so ending in "\n" as B does: "X\n"
+      // there is "\nX" at the end of the real text.
       from = to = now.length
       insert = '\n' + insert.slice(0, -1)
     } else if (to === A.length) {
-      // Lines removed through the end. Both texts end in the extra newline,
-      // so what is left before the cut ends in one too (`insert` is empty
-      // here: a non-empty one would end in "\n" and the trim would have kept
-      // it); removing that one instead keeps the change inside `now`.
+      // Removed through the end. Both texts end in the extra newline, so
+      // `insert` is empty (a non-empty one would end in "\n" and the trim
+      // would have kept it) and what is left before the cut ends in a newline
+      // no other change touches; removing that one instead keeps the change
+      // inside `now`.
       from -= 1
       to = now.length
     }
-    if (from < to || insert) changes.push({ from, to, insert })
+    changes.push({ from, to, insert })
   }
   return changes
 }
