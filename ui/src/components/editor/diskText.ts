@@ -249,10 +249,28 @@ function lineHunks(a: string[], b: string[]): Hunk[] {
   return hunks
 }
 
-/** Words, runs of other space, and single other characters, with a line
- *  break a token of its own. By code point, so no token is half a character. */
+/** Scripts written with no space between words. */
+const UNSPACED = '\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}'
+
+/* The pieces the word-level diff compares, so a part of a word the edit left
+ * alone is a piece of its own and stays put: "pre_temperature_raw" is "pre",
+ * "_", "temperature", "_", "raw". By code point, so no piece is half a
+ * character; a line break is a piece of its own. */
+const TOKEN = new RegExp(
+  [
+    `[${UNSPACED}]`, // one Han or kana character
+    '\\p{Lu}?[\\p{Ll}\\p{M}]+', // "pre", "Temperature": cut at a camelCase hump
+    '\\p{Lu}+(?![\\p{Ll}\\p{M}])', // "HTTP" in "HTTPHeader"
+    `(?:(?![${UNSPACED}])[\\p{L}\\p{M}])+`, // letters of other scripts
+    '\\p{N}+', // digits, apart from the letters around them
+    '[^\\S\\n]+', // a run of space other than a line break
+    '[^]', // anything else, "_" included, one at a time
+  ].join('|'),
+  'gu',
+)
+
 function tokens(text: string): string[] {
-  return text.match(/[\p{L}\p{M}\p{N}_]+|[^\S\n]+|[^]/gu) ?? []
+  return text.match(TOKEN) ?? []
 }
 
 /** Where each token starts, and one past the end. */
@@ -282,9 +300,9 @@ function trimmed(old: string, insert: string, from: number): Change | null {
 }
 
 /** The changes inside one changed stretch of lines, `old` at `from` becoming
- *  `insert`: a word-level diff, each run of changed words then trimmed to the
- *  characters that differ. Words the edit left alone are not replaced, even
- *  on a line it changed on both sides of them. Past MAX_EDITS word edits the
+ *  `insert`: a diff of words and parts of words (TOKEN), each changed run then
+ *  trimmed to the characters that differ. What the edit left alone is not
+ *  replaced, even on a line, or in an identifier, it changed on both sides. Past MAX_EDITS word edits the
  *  stretch is one change, trimmed at its ends. */
 function refine(old: string, insert: string, from: number, out: Change[]): void {
   const a = tokens(old)

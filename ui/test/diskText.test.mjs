@@ -69,6 +69,42 @@ describe('diskChanges keeps a selection on the words it was on', () => {
     ])
   })
 
+  test('the unchanged middle of an identifier stays selected', () => {
+    const doc = 'pre_temperature_raw\n'
+    const at = doc.indexOf('temperature')
+    const { before, after } = keeps(doc, at, at + 'temperature'.length, 'post_temperature_fit\n')
+    assert.equal(before, 'temperature')
+    assert.equal(after, 'temperature')
+  })
+
+  test('identifier parts: underscores, camelCase humps, digits, LaTeX labels', () => {
+    const cases = [
+      ['\\label{fig:pre_temperature_raw} and $x_1$\n', 'temperature', '\\label{fig:post_temperature_fit} and $x_2$\n'],
+      ['preTemperatureRaw = 1\n', 'Temperature', 'postTemperatureFit = 1\n'],
+      ['parseHTTPHeader()\n', 'HTTP', 'readHTTPBody()\n'],
+      ['run2temperature3\n', 'temperature', 'run5temperature9\n'],
+    ]
+    for (const [doc, word, disk] of cases) {
+      const at = doc.indexOf(word)
+      assert.equal(keeps(doc, at, at + word.length, disk).after, word, `${doc.trim()} -> ${disk.trim()}`)
+    }
+  })
+
+  test('a cursor inside an identifier whose ends changed stays inside it', () => {
+    const doc = 'pre_temperature_raw\n'
+    const at = doc.indexOf('temperature') + 4
+    const { next } = refresh(doc, EditorSelection.single(at), 'post_temperature_fit\n')
+    const head = next.selection.main.head
+    assert.equal(next.sliceDoc(head - 4, head + 7), 'temperature')
+  })
+
+  test('Han and kana text, which has no spaces, keeps an unchanged middle', () => {
+    const doc = '我們觀察到溫度上升。\n'
+    const word = '觀察到溫度'
+    const at = doc.indexOf(word)
+    assert.equal(keeps(doc, at, at + word.length, '他們觀察到溫度下降。\n').after, word)
+  })
+
   test('lines added or removed at the end of a file without a last newline', () => {
     const cases = [
       ['a', 'ab\nc'],
@@ -184,6 +220,7 @@ function random(seed) {
 
 describe('seeded fuzz', () => {
   const PIECES = ['the', 'cat', 'sat', ' ', ' ', ',', '.', '\\cite{a}', '\n', '\n', '\r\n', '\r', 'é', '😀']
+  PIECES.push('_', 'Temp', 'HTTP', '2', '溫度')
   const pick = (rnd, list) => list[Math.floor(rnd() * list.length)]
   const text = (rnd, n) => Array.from({ length: n }, () => pick(rnd, PIECES)).join('')
   const mutate = (rnd, s) => {
