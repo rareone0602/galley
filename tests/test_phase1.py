@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -368,6 +369,50 @@ def test_patch_rolls_back_if_the_parent_moves_during_exchange(client, paper_repo
     assert path.read_text() == live
     assert (moved / path.name).read_text() == original
     assert not list(moved.glob(".galley-upload-*"))
+
+
+@pytest.mark.parametrize(("error", "persistent"), [
+    (PermissionError, False), (PermissionError, True), (OSError, False), (RuntimeError, False),
+])
+def test_patch_rolls_back_if_destination_verification_raises(client, paper_repo, monkeypatch, error, persistent):
+    path = paper_repo / "notes.tex"
+    original = "original\n"
+    path.write_text(original)
+    request = _patch(client, path.name)
+    parent_fd = files._parent_fd
+    stamp = revision.stamp
+    denied = False
+
+    @contextmanager
+    def fail_after_exchange(target, *, create=False):
+        nonlocal denied
+        if target == path and ((persistent and denied) or path.read_text() == "replacement\n"):
+            denied = True
+            raise error("destination verification failed")
+        with parent_fd(target, create=create) as directory:
+            yield directory
+
+    def stamp_if_accessible(repo):
+        if persistent and denied:
+            raise error("current revision unavailable")
+        return stamp(repo)
+
+    monkeypatch.setattr(files, "_parent_fd", fail_after_exchange)
+    monkeypatch.setattr(revision, "stamp", stamp_if_accessible)
+    if issubclass(error, OSError):
+        response = client.post("/api/files/patch", json=request)
+        assert response.status_code == 409, response.text
+        assert response.json() == {
+            "detail": "The revision, file, or selected lines changed. Reload before applying.",
+            "current_rev": "" if persistent else request["base_rev"],
+            "current_fingerprint": files.digest("" if persistent else original),
+        }
+    else:
+        with pytest.raises(error, match="destination verification failed"):
+            client.post("/api/files/patch", json=request)
+
+    assert denied and path.read_text() == original
+    assert not list(paper_repo.glob(".galley-upload-*"))
 
 
 @pytest.mark.parametrize("operation", ["patch", "save"])

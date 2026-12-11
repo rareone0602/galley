@@ -131,8 +131,10 @@ def test_claim_and_version_edits_reopen_confirmation(evidence):
 @pytest.mark.parametrize(("registry", "identifier", "resolved", "record"), [
     ("arxiv", "arXiv:2410.12345", "2410.12345v2", r"A \& B"),
     ("dblp", "DBLP:conf/test/Author24", "conf/test/Author24", "@inproceedings{DBLP:conf/test/Author24,"),
+    ("crossref", "https://doi.org/10.1234/example?ref=paper#abstract", "10.1234/example", CROSSREF),
+    ("dblp", "https://dblp.org/rec/conf/test/Author24.bib?view=full#record", "conf/test/Author24", "@inproceedings{"),
 ])
-def test_other_registries_pin_the_returned_identity(evidence, registry, identifier, resolved, record):
+def test_registries_pin_the_returned_identity(evidence, registry, identifier, resolved, record):
     client, _ = evidence
     answer = _verify(client, registry=registry, resolved_id=identifier, version_label=None)
     assert answer.status_code == 200, answer.text
@@ -225,6 +227,30 @@ def test_arxiv_verification_checks_every_identifier(evidence, paper_repo, doi, e
     answer = _verify(client, registry="arxiv", resolved_id="2410.12345")
     assert answer.status_code == status, answer.text
     assert _gate(client)["draft_ok"] == (status == 200)
+
+
+@pytest.mark.parametrize("origin", ["author", "ai"])
+@pytest.mark.parametrize("url", [
+    "https://arxiv.org/pdf/2410.12345v1.pdf#page=2",
+    r"https://arxiv.org/pdf/2410.12345v1.pdf\#page=2",
+    "https://arxiv.org/abs/2410.12345v1?context=cs#details",
+])
+def test_arxiv_urls_keep_the_exact_version_with_queries_and_fragments(evidence, paper_repo, origin, url):
+    client, urls = evidence
+    bib = paper_repo / "references.bib"
+    bib.write_text(
+        rf"@misc{{measured,title={{A \& B}},eprint={{2410.12345}},url={{{url}}},source_origin={{{origin}}}}}"
+    )
+    answer = _verify(client, source_origin=origin, registry="arxiv", resolved_id="2410.12345v2")
+    assert answer.status_code == 409, answer.text
+    assert "does not match the bibliography entry" in answer.json()["detail"]
+
+    matching_url = url.replace("12345v1", "12345v2")
+    bib.write_text(bib.read_text().replace(url, matching_url))
+    answer = _verify(client, source_origin=origin, registry="arxiv", resolved_id=matching_url)
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["resolved_id"] == "2410.12345v2"
+    assert urls == ["https://export.arxiv.org/api/query?id_list=2410.12345v2"] * 2
 
 
 def test_matching_doi_cannot_verify_an_uncorroborated_arxiv_identifier(evidence, paper_repo):

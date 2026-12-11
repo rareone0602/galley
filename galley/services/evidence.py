@@ -147,20 +147,28 @@ _ATOM = "{http://www.w3.org/2005/Atom}"
 _ARXIV_ATOM = "{http://arxiv.org/schemas/atom}"
 
 
+def _strip_url_suffix(text: str) -> str:
+    text = text.strip()
+    if text.lower().startswith(("https://", "http://")):
+        # BibTeX values can escape the fragment delimiter.
+        return re.split(r"\\?[?#]", text, maxsplit=1)[0]
+    return text
+
+
 def _doi(text: str) -> str:
-    identifier = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", text.strip(), flags=re.I)
+    identifier = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", _strip_url_suffix(text), flags=re.I)
     return re.sub(r"\\([&%#_${}])", r"\1", identifier).lower()
 
 
 def _arxiv_id(text: str) -> str:
-    text = text.strip()
+    text = _strip_url_suffix(text)
     if text.lower().startswith(("https://arxiv.org/pdf/", "http://arxiv.org/pdf/")):
         text = text.removesuffix(".pdf")
     return _ARXIV_PREFIX.sub("", text)
 
 
 def _dblp_id(text: str) -> str:
-    return _DBLP_PREFIX.sub("", text).removesuffix(".bib").removesuffix(".html")
+    return _DBLP_PREFIX.sub("", _strip_url_suffix(text)).removesuffix(".bib").removesuffix(".html")
 
 
 def _bib_value(text: str) -> str:

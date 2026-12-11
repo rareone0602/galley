@@ -669,9 +669,11 @@ def _replace_at(
                         raise _ConcurrentEdit
                     if check_published is not None:
                         check_published(staged)
-                except _ConcurrentEdit as exc:
+                except BaseException as exc:
                     discard = _restore_exchange(directory, name, temporary, staged)
-                    raise _ConcurrentEdit(None if discard else temporary) from exc
+                    if isinstance(exc, (_ConcurrentEdit, OSError)):
+                        raise _ConcurrentEdit(None if discard else temporary) from exc
+                    raise
                 discard = True
             elif exclusive:
                 os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
@@ -924,8 +926,12 @@ def apply_patch(repo: Path, request: PatchApplyRequest) -> PatchApplyResponse:
             try:
                 with _edit_target(_write_path(repo, request.path), limit=MAX_TEXT_BYTES) as latest:
                     current = _decode_patch(latest.original)
-            except (_ConcurrentEdit, ValueError, FileNotFoundError):
+            except (_ConcurrentEdit, ValueError, OSError):
                 pass
+            try:
+                current_rev = revision.stamp(repo)
+            except OSError:
+                current_rev = ""
             hint = exc.recovery_hint if isinstance(exc, _ConcurrentEdit) else ""
-            raise StalePatch(revision.stamp(repo), digest(current), hint) from exc
+            raise StalePatch(current_rev, digest(current), hint) from exc
         return PatchApplyResponse(new_rev=revision.stamp(repo), new_fingerprint=digest(result))
