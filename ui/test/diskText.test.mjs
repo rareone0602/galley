@@ -69,6 +69,49 @@ describe('diskChanges keeps a selection on the words it was on', () => {
     ])
   })
 
+  test('a word shared inside a rewritten command stays selected', () => {
+    const doc = 'see \\oldtemperatureavg here\n'
+    const at = doc.indexOf('temperature')
+    const disk = 'see \\newtemperaturemax here\n'
+    const { before, after } = keeps(doc, at, at + 'temperature'.length, disk)
+    assert.equal(before, 'temperature')
+    assert.equal(after, 'temperature')
+    const { changes } = refresh(doc, EditorSelection.single(0), disk)
+    assert.deepEqual(changes, [
+      { from: 5, to: 8, insert: 'new' },
+      { from: 19, to: 22, insert: 'max' },
+    ])
+  })
+
+  test('a word shared inside one rewritten word with no boundary stays selected', () => {
+    const doc = 'pretemperatureraw\n'
+    const at = doc.indexOf('temperature')
+    assert.equal(keeps(doc, at, at + 'temperature'.length, 'posttemperaturefit\n').after, 'temperature')
+  })
+
+  test('no stray one- or two-character match inside a rewritten word', () => {
+    // "it" -> "them" shares only "t": one replacement, and a cursor after
+    // "it" ends after "them", not inside it.
+    const doc = 'of it\n'
+    const { next, changes } = refresh(doc, EditorSelection.single(5), 'of them\n')
+    assert.deepEqual(changes, [{ from: 3, to: 5, insert: 'them' }])
+    assert.equal(next.selection.main.head, 7)
+    assert.deepEqual(refresh('a cat\n', EditorSelection.single(0), 'a bath\n').changes, [
+      { from: 2, to: 5, insert: 'bath' },
+    ])
+  })
+
+  test('how long a shared middle must be: three letters, or four of anything', () => {
+    const keptIn = (doc, word, disk) => {
+      const at = doc.indexOf(word)
+      return keeps(doc, at, at + word.length, disk).after === word
+    }
+    assert.ok(keptIn('oldtheavg\n', 'the', 'newthemax\n'))
+    assert.ok(!keptIn('oldtoavg\n', 'to', 'newtomax\n'))
+    assert.ok(keptIn('123456\n', '2345', '923450\n'))
+    assert.ok(!keptIn('12345\n', '234', '92340\n'))
+  })
+
   test('the unchanged middle of an identifier stays selected', () => {
     const doc = 'pre_temperature_raw\n'
     const at = doc.indexOf('temperature')
