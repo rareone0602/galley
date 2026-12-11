@@ -210,7 +210,7 @@ export default function PdfPane({
    * reports one; a branch or marked-up build has only its compile log. */
   const problems: BuildProblem[] =
     mode === 'accepted' && status
-      ? status.problems
+      ? (status.problems ?? [])
       : work?.state === 'done'
         ? (work.problems ?? []).map(fromLog)
         : []
@@ -432,10 +432,10 @@ export default function PdfPane({
         {work?.state === 'done' && !work.ok && errors === 0 && (
           <div className="notice bad">
             <strong>compile failed</strong>, and the log says nothing this reader could pin down.
-            {(status?.log_excerpt ?? work.log_tail) && (
+            {(status?.log_tail ?? work.log_tail) && (
               <details className="log-excerpt">
                 <summary>the end of the log</summary>
-                <pre>{status?.log_excerpt ?? work.log_tail}</pre>
+                <pre>{status?.log_tail ?? work.log_tail}</pre>
               </details>
             )}
           </div>

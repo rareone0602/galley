@@ -35,8 +35,11 @@ export const paperApi = {
 
   evidence: (): Promise<EvidenceLedgerResponse> => getRoute('/api/evidence'),
 
-  verifyCitation: (bibKey: string): Promise<CitationEvidence> =>
-    postRoute('/api/evidence/verify', { bib_key: bibKey }),
+  verifyCitation: (
+    bibKey: string,
+    sourceOrigin: CitationEvidence['source_origin'] = 'author',
+  ): Promise<CitationEvidence> =>
+    postRoute('/api/evidence/verify', { bib_key: bibKey, source_origin: sourceOrigin }),
 
   locatePassage: (request: EvidencePassageRequest): Promise<CitationEvidence> =>
     postRoute('/api/evidence/passage', request),

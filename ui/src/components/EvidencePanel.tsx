@@ -26,13 +26,13 @@ function claimLocation(spanId: string): SourceLocation | null {
 
 const blocking = (entry: CitationEvidence) => entry.source_origin === 'ai' && !entry.record_verified
 const complete = (entry: CitationEvidence) =>
-  entry.record_verified && entry.claims.every((c) => c.passage_located && c.author_confirmed && !c.reopened)
+  entry.record_verified && (entry.claims ?? []).every((c) => c.passage_located && c.author_confirmed && !c.reopened)
 
 /** The order a referee would read the ledger in: what blocks the draft,
  *  then what was reopened, then what is unfinished, then what is done. */
 function urgency(entry: CitationEvidence): number {
   if (blocking(entry)) return 0
-  if (entry.claims.some((c) => c.reopened)) return 1
+  if ((entry.claims ?? []).some((c) => c.reopened)) return 1
   if (!complete(entry)) return 2
   return 3
 }
@@ -206,7 +206,11 @@ export default function EvidencePanel({
                   className="tiny"
                   disabled={busy !== null}
                   onClick={() =>
-                    void change(`verify:${entry.bib_key}`, () => api.verifyCitation(entry.bib_key), 'evidence.verify')
+                    void change(
+                      `verify:${entry.bib_key}`,
+                      () => api.verifyCitation(entry.bib_key, entry.source_origin),
+                      'evidence.verify',
+                    )
                   }
                 >
                   {busy === `verify:${entry.bib_key}` ? 'verifying…' : 'verify'}
@@ -215,10 +219,10 @@ export default function EvidencePanel({
             </li>
           </ol>
 
-          {entry.claims.length === 0 ? (
+          {(entry.claims ?? []).length === 0 ? (
             <p className="muted small claim-none">no claim in the paper cites it yet.</p>
           ) : (
-            entry.claims.map((claim) => (
+            (entry.claims ?? []).map((claim) => (
               <Claim
                 key={claim.claim_span_id}
                 entry={entry}

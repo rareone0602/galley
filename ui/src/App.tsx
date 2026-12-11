@@ -345,7 +345,7 @@ export default function App() {
                     title={tab.title}
                   >
                     {tab.label}
-                    {tab.id === 'evidence' && (buildStatus?.problems.some((p) => p.kind === 'unverified_ai_bib') ?? false) && (
+                    {tab.id === 'evidence' && (buildStatus?.problems ?? []).some((p) => p.kind === 'unverified_ai_bib') && (
                       <span className="tab-flag" aria-label="draft-blocking citations">
                         !
                       </span>

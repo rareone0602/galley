@@ -884,7 +884,7 @@ export default function Editor({
         line_start: lines.start,
         line_end: lines.end,
         base_rev: baseRev,
-        ...(instruction ? { instruction } : {}),
+        instruction: instruction ?? '',
       })
       record('quick.action', { action, mode: response.mode, notes: response.notes.length })
       if (response.mode === 'note') {
