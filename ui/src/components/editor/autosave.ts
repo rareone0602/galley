@@ -1,7 +1,7 @@
 import { HttpError, api, textDigest } from '../../api'
 import { record } from '../../usage'
 import { type SaveStatus, bufferFor, updateBuffer } from './buffers'
-import { asDiskText, lineBreakOf, sameText } from './diskText'
+import { asDiskText, sameText } from './diskText'
 
 /* Typing is saving.
  *
@@ -93,8 +93,8 @@ async function write(rel: string): Promise<void> {
     return
   }
   report(rel, { saving: true })
-  // Written with the file's own line breaks: the editor's are all "\n".
-  const out = asDiskText(text, lineBreakOf(buffer.saved))
+  // Written with each line's own break from disk: the editor's are all "\n".
+  const out = asDiskText(text, buffer.saved)
   try {
     const res = await api.writeFile(rel, out, await textDigest(buffer.saved))
     // Typing carries on during the write; anything after `text` is still to go.
