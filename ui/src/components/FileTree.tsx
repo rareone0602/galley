@@ -289,7 +289,7 @@ export default function FileTree({
     const from = want.length === 1 ? at + 1 : Math.max(at, 0)
     for (let step = 0; step < visible.length; step++) {
       const row = visible[(from + step + visible.length) % visible.length]
-      if (row.node.name.toLowerCase().startsWith(want)) {
+      if (row?.node.name.toLowerCase().startsWith(want)) {
         setCursor(row.node.path)
         return
       }
@@ -302,7 +302,8 @@ export default function FileTree({
     const row = at >= 0 ? visible[at] : null
     const move = (to: number) => {
       e.preventDefault()
-      setCursor(visible[Math.max(0, Math.min(visible.length - 1, to))].node.path)
+      const target = visible[Math.max(0, Math.min(visible.length - 1, to))]
+      if (target) setCursor(target.node.path)
     }
 
     switch (e.key) {

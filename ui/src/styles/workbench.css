@@ -15,72 +15,12 @@
 }
 
 /* -- the rail ----------------------------------------------------------- */
-.rail-head.row { display: flex; align-items: center; padding-right: 8px; }
-.rail-head .tiny.on { background: var(--mark-ring) center / 100% 100% no-repeat; }
+
 .rail .empty.small { font-size: var(--fs-sm); line-height: 1.6; color: var(--ink-2); padding: 8px 16px; }
-.session .meta > span:not(.dot) + span:not(.ago)::before { content: '· '; color: var(--ink-3); }
-.session .meta .ago { margin-left: auto; }
-.tiny.others { display: block; margin: 8px 8px 2px; color: var(--ink-2); }
-.rail-link {
-  flex: none;
-  text-align: left;
-  padding: 10px 16px;
-  border-top: 1px solid var(--border-divider);
-  font-size: var(--fs-sm);
-}
-.rail-link.on { font-weight: 600; color: var(--ink); }
 
 /* -- the editor's one word about saving -------------------------------- */
 .save-state { font-size: var(--fs-sm); color: var(--ink-2); white-space: nowrap; }
 .save-state.bad { color: var(--red); }
-
-/* -- a chat ------------------------------------------------------------- */
-.chat { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.chat .log-scroll { flex: 1; display: flex; flex-direction: column; }
-.chat .log { flex: 1; overflow-y: auto; padding: 16px 20px 24px; gap: 14px; }
-.ev.text.you { border-left-color: var(--ink); }
-.ev.text.you p { margin: 2px 0; white-space: pre-wrap; }
-.ev.waiting { opacity: .65; border-left-style: dashed; }
-.ev.working, .ev.done { border-left: 0; padding-left: 0; font-size: var(--fs-sm); color: var(--ink-3); }
-.ev.compact { border-left: 0; padding-left: 0; }
-.ev.compact .tiny { padding: 0 4px; text-decoration: underline; text-underline-offset: 4px; }
-
-/* A tool call and its result are one line until opened. */
-.ev.tool { border-left-color: var(--border-divider); }
-.ev.tool summary {
-  display: flex;
-  gap: 8px;
-  align-items: baseline;
-  cursor: pointer;
-  list-style: none;
-  font-size: var(--fs-sm);
-  min-width: 0;
-}
-.ev.tool summary::-webkit-details-marker { display: none; }
-.ev.tool .tool-name { font-family: var(--mono); color: var(--ink-2); flex: none; }
-.ev.tool .tool-gist {
-  font-family: var(--mono);
-  color: var(--ink-3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-.ev.tool .tool-state { flex: none; color: var(--ink-3); }
-.ev.tool.err .tool-state { color: var(--red); }
-.ev.tool.err { color: inherit; border-left-color: var(--red); }
-.ev.tool pre.tool-out { border-top: 1px dashed var(--border-divider); }
-
-.new-chat { max-width: 40em; }
-.new-chat p { margin: 0 0 12px; }
-
-/* -- the box you write to an agent in ----------------------------------- */
-.composer { flex: none; padding: 8px 16px 12px; border-top: 1px solid var(--border-divider); background: var(--paper); }
-.composer textarea { resize: none; max-height: 240px; overflow-y: auto; font-size: var(--fs); }
-.composer-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; min-height: 32px; }
-.composer-row .muted.small { display: inline-flex; align-items: center; gap: 4px; }
-.composer-hint { font-size: var(--fs-sm); color: var(--ink-2); margin-top: 4px; }
-.composer-hint.bad { color: var(--red); }
 
 /* -- a question before something cannot be undone ---------------------- */
 .dialog-backdrop {

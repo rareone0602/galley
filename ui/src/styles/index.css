@@ -15,7 +15,6 @@
 @import './shell.css';
 @import './rail.css';
 @import './panes.css';
-@import './log.css';
 @import './pdf.css';
 @import './preview.css';
 @import './notices.css';
@@ -26,3 +25,4 @@
 @import './notebook.css';
 @import './workbench.css';
 @import './terminal.css';
+@import './paper.css';

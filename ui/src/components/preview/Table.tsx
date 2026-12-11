@@ -46,7 +46,7 @@ export default function Table({ text, path }: { text: string; path: string }) {
   const lines = text.split(/\r?\n/).filter((line) => line.length > 0)
   if (lines.length === 0) return <div className="empty small">nothing in this file yet.</div>
 
-  const header = fields(lines[0], sep)
+  const header = fields(lines[0] ?? '', sep)
   const rows = lines.slice(1, MAX_ROWS + 1).map((line) => fields(line, sep))
   const numeric = header.map((_, i) =>
     rows.length > 0 && rows.every((row) => !row[i] || NUMERIC.test(row[i].trim())),

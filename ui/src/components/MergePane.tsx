@@ -598,7 +598,7 @@ export default function MergePane({
           disabled={!past.length}
           title={
             past.length
-              ? `Undo — you ${past[past.length - 1].says} (${chordFor('undo')})`
+              ? `Undo — you ${past[past.length - 1]?.says ?? 'changed something'} (${chordFor('undo')})`
               : 'Nothing to undo'
           }
         >

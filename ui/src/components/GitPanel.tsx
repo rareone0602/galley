@@ -188,7 +188,7 @@ export default function GitPanel({ onOpenFile }: { onOpenFile?: (path: string) =
           <span className="muted small">
             {pub.blocked
               ? `Sync is unavailable: ${pub.blocked}`
-              : "Pull with rebase, then push. Never a force. Claude's branches stay local."}
+              : "Pull with rebase, then push. Never a force. Other branches stay local."}
           </span>
         </div>
       </div>

@@ -1,4 +1,4 @@
-import { json, qs } from './client'
+import { json } from './client'
 
 /** A `\label` in the project, and enough context to tell two of them apart.
  *
@@ -47,6 +47,5 @@ export type ProjectIndex = {
 
 /** What the project defines, so the editor can offer it back to you. */
 export const projectApi = {
-  projectIndex: (sessionId?: string) =>
-    json<ProjectIndex>('/api/project/index' + qs({ session_id: sessionId })),
+  projectIndex: () => json<ProjectIndex>('/api/project/index'),
 }

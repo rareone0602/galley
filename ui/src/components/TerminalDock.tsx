@@ -5,23 +5,20 @@ import '@xterm/xterm/css/xterm.css'
 import { api } from '../api'
 import { at } from '../api/client'
 
-/** A request from elsewhere in the workbench: a shell in a chat's copy of the
- *  paper, or in the repository when `sessionId` is null. */
-export type TerminalAsk = { sessionId: string | null; nonce: number }
+type Tab = { id: string }
 
-type Tab = { id: string; sessionId: string | null }
-
-const fresh = (sessionId: string | null): Tab => ({
+const fresh = (): Tab => ({
   id: `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-  sessionId,
 })
 
 /**
  * Your shells, under whatever you are working on.
  *
  * A dock rather than a view of its own, because a terminal is used with
- * something: the file you are about to run, the chat whose change you are
- * about to test. It sits below the middle column and Ctrl+` puts it away.
+ * something: the figure script you are about to run, the TeX error you are
+ * chasing. It sits below the middle column and Ctrl+` puts it away. Every
+ * shell runs in the paper's own repository on this machine; the workbench
+ * opens no shells in agent checkouts and steers no workers.
  *
  * The shells belong to the server, not to this pane. Hiding the dock,
  * reloading the page or losing the connection leaves them running, and what
@@ -31,15 +28,11 @@ const fresh = (sessionId: string | null): Tab => ({
  */
 export default function TerminalDock({
   shown,
-  ask,
-  labelFor,
-  onHide,
+  onEmpty,
 }: {
   shown: boolean
-  ask: TerminalAsk | null
-  /** What to call a chat's shell: the chat's own title. */
-  labelFor: (sessionId: string) => string | null
-  onHide: () => void
+  /** The last shell has ended; the dock has nothing left to show. */
+  onEmpty: () => void
 }) {
   const [tabs, setTabs] = useState<Tab[] | null>(null)
   const [active, setActive] = useState<string | null>(null)
@@ -47,7 +40,6 @@ export default function TerminalDock({
    * a screenful it will not show. */
   const [looked, setLooked] = useState<Set<string>>(new Set())
   const enders = useRef(new Map<string, () => void>())
-  const answered = useRef(0)
   const now = useRef({ tabs: [] as Tab[], active })
   now.current = { tabs: tabs ?? [], active }
 
@@ -56,14 +48,11 @@ export default function TerminalDock({
     setLooked((seen) => (seen.has(id) ? seen : new Set(seen).add(id)))
   }, [])
 
-  const add = useCallback(
-    (sessionId: string | null) => {
-      const tab = fresh(sessionId)
-      setTabs((all) => [...(all ?? []), tab])
-      show(tab.id)
-    },
-    [show],
-  )
+  const add = useCallback(() => {
+    const tab = fresh()
+    setTabs((all) => [...(all ?? []), tab])
+    show(tab.id)
+  }, [show])
 
   useEffect(() => {
     let gone = false
@@ -72,10 +61,13 @@ export default function TerminalDock({
       .catch(() => [])
       .then((rows) => {
         if (gone) return
-        const left = rows.map((row) => ({ id: row.id, sessionId: row.session_id }))
+        const left: Tab[] = rows.map((row) => ({ id: row.id }))
         setTabs((all) => [...left, ...(all ?? [])])
-        if (left.length) setActive((id) => id ?? left[left.length - 1].id)
-        if (left.length) setLooked((seen) => new Set(seen).add(left[left.length - 1].id))
+        const newest = left[left.length - 1]
+        if (newest) {
+          setActive((id) => id ?? newest.id)
+          setLooked((seen) => new Set(seen).add(newest.id))
+        }
       })
     return () => {
       gone = true
@@ -85,29 +77,22 @@ export default function TerminalDock({
   /* Open with nothing in it, the dock starts a shell: that is what opening a
    * terminal means. */
   useEffect(() => {
-    if (shown && tabs !== null && tabs.length === 0) add(null)
+    if (shown && tabs !== null && tabs.length === 0) add()
   }, [shown, tabs, add])
-
-  useEffect(() => {
-    if (!ask || tabs === null || ask.nonce === answered.current) return
-    answered.current = ask.nonce
-    const there = tabs.find((tab) => tab.sessionId === ask.sessionId)
-    if (there) show(there.id)
-    else add(ask.sessionId)
-  }, [ask, tabs, add, show])
 
   const ended = useCallback(
     (id: string) => {
       enders.current.delete(id)
       const left = now.current.tabs.filter((tab) => tab.id !== id)
       setTabs(left)
-      if (!left.length) {
+      const newest = left[left.length - 1]
+      if (!newest) {
         // The last shell has gone, and an empty dock is nothing to look at.
         setActive(null)
-        onHide()
-      } else if (now.current.active === id) show(left[left.length - 1].id)
+        onEmpty()
+      } else if (now.current.active === id) show(newest.id)
     },
-    [onHide, show],
+    [onEmpty, show],
   )
 
   const register = useCallback((id: string, end: () => void) => {
@@ -116,19 +101,17 @@ export default function TerminalDock({
 
   return (
     <div className="dock">
-      <nav className="tabs dock-tabs">
-        <span className="view-title">terminal</span>
+      <nav className="tabs dock-tabs shells">
+        <span className="view-title">shells</span>
         {(tabs ?? []).map((tab, i) => {
-          const label = tab.sessionId ? (labelFor(tab.sessionId) ?? 'a chat') : null
           return (
             <span key={tab.id} className="dock-tab">
               <button
                 className={tab.id === active ? 'on' : ''}
                 onClick={() => show(tab.id)}
-                title={label ? `In the copy of the paper for: ${label}` : 'In the repository'}
+                title="In the repository"
               >
                 {i + 1}
-                {label && <span className="in"> · {label.slice(0, 22)}</span>}
               </button>
               <button
                 className="end"
@@ -141,12 +124,8 @@ export default function TerminalDock({
             </span>
           )
         })}
-        <button onClick={() => add(null)} title="Another shell in the repository">
+        <button onClick={add} title="Another shell in the repository">
           +
-        </button>
-        <span className="spacer" />
-        <button onClick={onHide} title="Hide the terminals. They keep running. Ctrl+`">
-          hide
         </button>
       </nav>
       <div className="dock-body">
@@ -156,7 +135,6 @@ export default function TerminalDock({
             <TerminalView
               key={tab.id}
               id={tab.id}
-              sessionId={tab.sessionId}
               hidden={!shown || tab.id !== active}
               onEnded={ended}
               register={register}
@@ -178,13 +156,11 @@ export default function TerminalDock({
  */
 function TerminalView({
   id,
-  sessionId,
   hidden,
   onEnded,
   register,
 }: {
   id: string
-  sessionId: string | null
   hidden: boolean
   onEnded: (id: string) => void
   register: (id: string, end: () => void) => void
@@ -265,7 +241,7 @@ function TerminalView({
     const connect = () => {
       if (el.clientWidth > 0 && el.clientHeight > 0) fit.fit()
       const scheme = location.protocol === 'https:' ? 'wss://' : 'ws://'
-      const query = `id=${id}${sessionId ? `&session_id=${sessionId}` : ''}&cols=${term.cols}&rows=${term.rows}`
+      const query = `id=${encodeURIComponent(id)}&cols=${term.cols}&rows=${term.rows}`
       const ws = new WebSocket(`${scheme}${location.host}${at('/api/terminal')}?${query}`)
       ws.binaryType = 'arraybuffer'
       let attached = false
@@ -332,7 +308,7 @@ function TerminalView({
       socket?.close()
       term.dispose()
     }
-  }, [id, sessionId])
+  }, [id])
 
   useEffect(() => {
     if (hidden) return

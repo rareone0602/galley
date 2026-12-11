@@ -30,7 +30,7 @@ export default function PreviewPane({
   kind: PreviewKind
   /** The live editor buffer, when the editor has this file. Undefined when it
    *  does not — another tab is open — and then the copy on disk is shown. */
-  text?: string
+  text?: string | undefined
   reloadKey: number
   onOpenFile: (path: string) => void
   /** Put the paper back, for a project where the PDF is the point. */

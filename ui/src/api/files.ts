@@ -24,24 +24,19 @@ export async function textDigest(text: string): Promise<string | undefined> {
 /**
  * The project rail and the editor: what is in the paper, and its contents.
  *
- * The four that change the project always act on the main worktree — the
- * backend gives them no session to work in, because rearranging the project is
- * your edit rather than the agent's.
+ * Every route here acts on the paper's main worktree.
  */
 export const filesApi = {
-  tree: (sessionId?: string) =>
-    json<{ root: string; tree: TreeNode[] }>('/api/tree' + qs({ session_id: sessionId })),
-  file: (path: string, sessionId?: string) =>
-    json<FileBody>('/api/file' + qs({ path, session_id: sessionId })),
+  tree: () => json<{ root: string; tree: TreeNode[] }>('/api/tree'),
+  file: (path: string) => json<FileBody>('/api/file' + qs({ path })),
   /** `version` changes the address when the file does, or the browser keeps
    *  showing the copy it already has. */
-  blobUrl: (path: string, sessionId?: string, version?: number) =>
-    at('/api/blob' + qs({ path, session_id: sessionId, v: version })),
+  blobUrl: (path: string, version?: number) => at('/api/blob' + qs({ path, v: version })),
   /** `ifMatch` is the fingerprint the caller was given for what was on disk.
    *  A review holds a file for as long as it takes to answer it, and writes the
    *  whole buffer back; without this, a sentence typed in the editor meanwhile
    *  is overwritten in silence. A write that no longer matches is refused. */
-  writeFile: (path: string, content: string, ifMatch?: string) =>
+  writeFile: (path: string, content: string, ifMatch?: string | undefined) =>
     json<{ ok: boolean; bytes: number; sha: string }>(`/api/files/${asUrl(path)}`, {
       method: 'PUT',
       body: JSON.stringify({ content, ...(ifMatch ? { if_match: ifMatch } : {}) }),

@@ -1,0 +1,357 @@
+/* The paper workbench, Phase 1: the drawer, the margin, the selection bar,
+   the revision stamp and the evidence ledger. Last in the cascade.
+
+   House rules kept here: graphite on paper; red only for what blocks
+   (an error, a draft-blocking citation); one extra ink, amber, for the one
+   state that means "what you see is out of date" (a stale PDF, a reopened
+   confirmation). Every mark is a pencil stroke from the kit; nothing is
+   filled, boxed in a pill or shadowed. */
+
+:root {
+  /* Not in the kit: an ochre deep enough for words (5.6:1 on the paper,
+     5.2:1 on the dark sheet), kept apart from the margin's red. */
+  --amber: #8a5a00;
+}
+@media screen and (prefers-color-scheme: dark) {
+  :root { --amber: #e0a84a; }
+}
+
+kbd {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+  margin-left: 5px;
+}
+
+button.link {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: var(--ink-3);
+  text-underline-offset: 4px;
+  cursor: pointer;
+}
+button.link:hover { text-decoration-color: var(--ink); }
+
+.tiny.toggle.on { background: var(--mark-ring) center / 100% 100% no-repeat; }
+
+/* A loading line: the kit's squiggle drawing itself, still under reduced motion. */
+.loading-squiggle {
+  display: inline-block;
+  width: 36px;
+  height: 9px;
+  margin-right: 8px;
+  vertical-align: middle;
+  background: var(--mark-drawing) left center / 90px 10px no-repeat;
+}
+@media (prefers-reduced-motion: reduce) {
+  .loading-squiggle { background-image: var(--mark-squiggle); }
+}
+
+/* -- the left drawer ---------------------------------------------------- */
+
+.drawer { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
+.drawer-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 44px;
+  flex: none;
+  padding: 0 8px 0 10px;
+}
+.drawer-tabs button {
+  border: 0;
+  background: transparent;
+  padding: 4px 10px;
+  font-size: var(--fs-sm);
+  color: var(--ink-2);
+}
+.drawer-tabs button.on { color: var(--ink); background: var(--mark-ring) center / 100% 100% no-repeat; }
+.drawer-tabs .hide-drawer { color: var(--ink-3); padding: 2px 6px; }
+.drawer-tabs .tab-flag { color: var(--red); font-weight: 600; margin-left: 3px; }
+.drawer-body { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.drawer-body[hidden] { display: none; }
+.drawer-body > .scroll { flex: 1; min-height: 0; overflow-y: auto; }
+
+.outline ol { list-style: none; margin: 0; padding: 4px 0 16px; }
+.outline-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  background: none;
+  padding: 3px 12px 3px 0;
+  text-align: left;
+  font-size: var(--fs-sm);
+  color: var(--ink);
+}
+.outline-item:hover .outline-title { text-decoration: underline; text-decoration-color: var(--ink-3); text-underline-offset: 4px; }
+.outline-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.outline-line { flex: none; font-family: var(--mono); font-size: 11px; color: var(--ink-2); }
+
+/* -- the source and its margin ----------------------------------------- */
+
+.editor-body { display: flex; flex: 1; min-height: 0; }
+.editor-body > .editor-host { flex: 1; min-width: 0; }
+
+.margin-lane {
+  position: relative;
+  flex: none;
+  width: 15.5rem;
+  overflow: hidden;
+  border-left: 1px solid color-mix(in srgb, var(--margin, var(--red)) 45%, transparent);
+  background: var(--paper);
+}
+.margin-empty { margin: 16px 14px; font-size: var(--fs-sm); color: var(--ink-2); }
+
+.margin-note {
+  position: absolute;
+  left: 18px;
+  right: 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink);
+  transform: rotate(-1deg);
+  transform-origin: left top;
+}
+/* The arrow from the note to the line it is about. */
+.margin-note::before {
+  content: '';
+  position: absolute;
+  left: -17px;
+  top: 3px;
+  width: 16px;
+  height: 8px;
+  background: var(--mark-arrow) center / contain no-repeat;
+  transform: scaleX(-1);
+  filter: url(#graphite);
+}
+.margin-note .note-head { display: flex; align-items: baseline; gap: 6px; }
+.margin-note .kind { --hand: 50; font-family: var(--font); color: var(--ink-2); }
+.margin-note.kind-objection .kind { color: var(--ink); font-weight: 600; }
+.margin-note .where,
+.margin-note .dismiss {
+  border: 0;
+  background: none;
+  padding: 0 2px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+}
+.margin-note .where:hover:not(:disabled) { color: var(--ink); text-decoration: underline; }
+.margin-note .dismiss { font-family: var(--font); font-size: 14px; color: var(--ink-3); }
+.margin-note .dismiss:hover { color: var(--ink); }
+.margin-note .message { margin: 2px 0 2px; overflow-wrap: anywhere; }
+.margin-note .note-foot .tiny { padding: 0; font-size: 11px; color: var(--ink-2); }
+.margin-note.gone { opacity: .6; }
+.margin-note.gone::before { display: none; }
+.margin-note .gone-note { margin: 0; font-size: 11px; color: var(--ink-2); }
+.margin-note.pending { color: var(--ink-2); }
+
+/* -- the selection bar -------------------------------------------------- */
+
+.ask-bubble .size { font-size: 12px; }
+.ask-popover { padding: 10px 12px; }
+.action-card { display: flex; flex-direction: column; gap: 8px; outline: none; }
+.action-card:focus-visible { outline: 1.5px dashed var(--ink-2); outline-offset: 4px; }
+.action-card .actions-row { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.action-card .action { padding: 3px 4px; }
+.action-card .action.proposes { margin-left: 6px; }
+.action-card .action.busy { background: var(--mark-ring) center / 100% 100% no-repeat; }
+.action-card .steer { color: var(--ink-2); }
+.action-card .steer.on { background: var(--mark-ring) center / 100% 100% no-repeat; }
+.action-card .result { margin: 0; }
+.action-card .running { margin: 0; color: var(--ink-2); }
+.action-card .bad { color: var(--red); margin: 0; }
+.action-title { --hand: 50; font-family: var(--font); font-size: var(--fs); }
+
+.proposal-diff {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 2px 0 2px 12px;
+  background: var(--mark-side) left top / 4px 100% no-repeat;
+}
+.proposal-diff del { color: var(--diff-old); background: var(--diff-old-bg); text-decoration: line-through; }
+.proposal-diff ins { color: var(--diff-new); background: var(--diff-new-bg); text-decoration: none; }
+.proposal-draft { font-family: var(--mono); font-size: 12px; line-height: 1.6; }
+
+.deltas p { margin: 0; }
+.deltas-head { font-weight: 600; font-size: var(--fs-sm); }
+.deltas ul { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 3px; }
+.delta { display: flex; gap: 10px; align-items: baseline; font-size: var(--fs-sm); }
+.delta-kind { flex: none; min-width: 7.5em; color: var(--ink-2); }
+.delta-change { min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; }
+.delta-change del { color: var(--diff-old); text-decoration: line-through; }
+.delta-change ins { color: var(--ink); text-decoration: none; padding: 0 2px; }
+.delta-arrow {
+  display: inline-block;
+  width: 18px;
+  height: 8px;
+  margin: 0 6px;
+  background: var(--mark-arrow) center / contain no-repeat;
+}
+/* Each kind of change in meaning is drawn differently, so the six stay
+   apart in grey and for colour-blind readers; the word says it as well. */
+.delta.kind-quantifier ins { text-decoration: underline double; text-underline-offset: 3px; }
+.delta.kind-qualifier ins { text-decoration: underline dotted; text-underline-offset: 3px; }
+.delta.kind-comparison ins { text-decoration: underline dashed; text-underline-offset: 3px; }
+.delta.kind-causal ins { text-decoration: underline wavy; text-decoration-color: var(--ink-2); text-underline-offset: 3px; }
+.delta.kind-term ins { text-decoration: underline solid; text-underline-offset: 3px; }
+.delta.kind-novelty ins { padding: 1px 8px; background: var(--mark-ring) center / 100% 100% no-repeat; }
+.delta.kind-novelty .delta-kind { color: var(--ink); font-weight: 600; }
+
+.action-keys .tiny { padding: 3px 6px; }
+.action-card.stale .stale-banner { margin: 0; color: var(--amber); }
+.action-card.stale p { margin: 0; }
+
+/* -- "take to discord" -------------------------------------------------- */
+
+.take-discord { white-space: nowrap; }
+.discord-manual { display: inline-flex; gap: 6px; align-items: flex-start; min-width: 0; }
+.discord-manual textarea { font-family: var(--mono); font-size: 11px; min-width: 16em; resize: none; }
+
+/* -- the PDF's revision ------------------------------------------------- */
+
+.rev-badge { font-family: var(--mono); font-size: 11px; color: var(--ink-2); white-space: nowrap; }
+.rev-badge.unknown { font-family: var(--font); font-size: 12px; }
+
+/* The one loud thing in the pane when it is out of date: the word, in
+   amber, ringed by the kit's pencil ring drawn in the same ink. */
+.stale-stamp {
+  position: relative;
+  display: inline-block;
+  padding: 1px 10px;
+  color: var(--amber);
+  font-weight: 600;
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+.stale-stamp::before {
+  content: '';
+  position: absolute;
+  inset: -4px -3px;
+  background: var(--amber);
+  -webkit-mask: var(--mark-ring) center / 100% 100% no-repeat;
+  mask: var(--mark-ring) center / 100% 100% no-repeat;
+  transform: rotate(-2deg);
+  pointer-events: none;
+}
+.pdf-pane.is-stale .pdf-body { border-top: 2px solid var(--amber); }
+.notice.stale-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--ink);
+  border-left-color: var(--amber);
+}
+.notice.draft-blocking { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.notice.draft-blocking code { color: var(--red); }
+.pdf-problem-list li { display: flex; align-items: baseline; gap: 6px; padding-right: 8px; }
+.pdf-problem-list li .pdf-problem { flex: 1; min-width: 0; }
+.pdf-problem-list li .take-discord { flex: none; font-size: 11px; padding: 0 2px; color: var(--ink-2); }
+.log-excerpt { margin-top: 6px; color: var(--ink-2); }
+.log-excerpt summary { cursor: pointer; }
+
+/* -- the evidence ledger ------------------------------------------------ */
+
+.evidence { padding: 4px 14px 24px; font-size: var(--fs-sm); }
+.evidence.empty { padding: 16px; }
+.evidence .gate { padding-bottom: 10px; margin-bottom: 8px; border-bottom: 1px solid var(--border-divider); }
+.evidence .gate h3 { margin: 0; font-size: var(--fs); font-weight: 300; }
+.evidence .gate p { margin: 4px 0; }
+.gate-line { display: flex; gap: 10px; align-items: baseline; }
+.gate-label { flex: none; min-width: 6.5em; color: var(--ink-2); }
+.gate-line.failed { color: var(--red); }
+.gate-line.failed .gate-label { color: var(--red); font-weight: 600; }
+.gate-line.ok > span:last-child::after {
+  content: '';
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  margin-left: 6px;
+  vertical-align: -2px;
+  background: var(--mark-tick) center / contain no-repeat;
+}
+
+.ev-entry { padding: 10px 0 12px; border-bottom: 1px solid var(--border-divider); }
+.ev-entry.complete { color: var(--ink-2); }
+.ev-entry .entry-head { gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.bib-key { font-size: 12px; color: var(--ink); }
+.ev-entry .origin { color: var(--ink-2); font-size: 12px; }
+.blocking-stamp { color: var(--red); font-weight: 600; font-size: 12px; white-space: nowrap; }
+.reopened-stamp { color: var(--amber); font-weight: 600; font-size: 12px; }
+
+.facts { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
+.fact { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; padding-left: 22px; position: relative; }
+.fact::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 2px;
+  width: 15px;
+  height: 15px;
+  background: center / contain no-repeat;
+}
+.fact.done::before { background-image: var(--mark-tick); }
+.fact.failed::before { background-image: var(--mark-cross); }
+.fact.todo::before { background-image: var(--mark-line); background-size: 12px 5px; top: 8px; height: 5px; }
+.fact-name { flex: none; min-width: 4.5em; color: var(--ink-2); }
+.fact.failed .fact-detail { color: var(--red); }
+.fact-detail { flex: 1 1 11em; min-width: 0; overflow-wrap: anywhere; }
+.fact .tiny { flex: none; margin-left: auto; padding: 0 4px; }
+.fact-detail.check { display: flex; gap: 6px; align-items: baseline; cursor: pointer; }
+/* The kit's pencil checkbox. The workbench's own field rule (a ruled line
+   under every input) is unlayered and would otherwise win over the kit's. */
+.fact-detail.check input[type='checkbox'] {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: none;
+  width: 1.22em;
+  height: 1.22em;
+  padding: 0;
+  margin: 0;
+  vertical-align: -.22em;
+  background: var(--mark-checkbox) 0 0 / 100% 100% no-repeat;
+  cursor: pointer;
+}
+.fact-detail.check input[type='checkbox']:checked {
+  background: var(--mark-tick) 0 0 / 100% 100% no-repeat, var(--mark-checkbox) 0 0 / 100% 100% no-repeat;
+}
+.fact-detail.check input[type='checkbox']:disabled { opacity: .4; cursor: default; }
+
+.passage-quote {
+  display: block;
+  padding-left: 10px;
+  color: var(--ink);
+  background: var(--mark-side) left top / 4px 100% no-repeat;
+}
+.passage-quote::before, .passage-quote::after { content: none; }
+.passage-where { display: block; color: var(--ink-2); font-size: 12px; padding-left: 10px; }
+
+.claim { margin: 8px 0 0 10px; }
+.claim .entry-head { gap: 6px; }
+.claim-label { color: var(--ink-2); }
+.claim .link { font-size: 11px; }
+.claim-none { margin: 6px 0 0 22px; }
+
+.locate-form { display: grid; gap: 6px; padding: 6px 0 6px 22px; }
+.locate-form label { display: grid; gap: 0; }
+.locate-form label > span { font-size: 12px; color: var(--ink-2); }
+
+/* -- the dock ----------------------------------------------------------- */
+
+.dock-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
+.dock-panel[hidden] { display: none; }
+.dock-git { overflow: auto; padding: 14px 16px; }
+.dock-tabs.shells { height: 32px; }
+.dock-tabs.shells .view-title { color: var(--ink-2); }
+.review-pick { width: auto; max-width: 22em; margin-left: 8px; font-size: var(--fs-sm); }
