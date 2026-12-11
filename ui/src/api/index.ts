@@ -17,7 +17,6 @@ import { projectApi } from './project'
 import { paperApi } from './paper'
 import { synctexApi } from './synctex'
 import { terminalsApi } from './terminals'
-import { usageApi } from './usage'
 
 export * from './types'
 export * from './contract'
@@ -36,7 +35,6 @@ export const api = {
   ...projectApi,
   ...buildApi,
   ...synctexApi,
-  ...usageApi,
   ...terminalsApi,
   ...paperApi,
 }

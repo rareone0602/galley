@@ -3,7 +3,7 @@ import { type ReactNode, useEffect, useRef } from 'react'
 /**
  * A question that needs an answer before anything happens: "delete this?".
  *
- * Instead of `window.confirm`, which cannot say which chat or how much work
+ * Instead of `window.confirm`, which cannot say which file or how much work
  * goes with it in anything but one grey paragraph, and which freezes every
  * other tab of the page while it is up. Escape and the backdrop cancel; the
  * safe button has the focus, so Enter cannot delete by accident.

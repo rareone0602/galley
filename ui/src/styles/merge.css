@@ -1,4 +1,4 @@
-/* -- review: your text against Claude's -------------------------------- */
+/* -- review: your text against the branch's ---------------------------- */
 
 .merge { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .merge-bar {
@@ -13,7 +13,7 @@
 }
 .merge-bar.second { background: var(--bg-primary); flex-wrap: wrap; row-gap: 4px; }
 .merge-bar .where { font-size: var(--fs-sm); white-space: nowrap; }
-.merge-bar .session-tally { white-space: nowrap; }
+.merge-bar .review-tally { white-space: nowrap; }
 .merge-bar button.tiny.on {
   background: var(--bg-accent-soft);
   border-color: var(--bg-accent);
@@ -204,7 +204,7 @@ button.take:disabled { opacity: 0.4; }
 /* -- writing your own, in place ---------------------------------------- */
 
 /* Both sides are live: clicking your sentence puts the caret where you
-   pointed, clicking Claude's starts from his and lets you change a word of
+   pointed, clicking the branch's starts from its text and lets you change a word of
    it. The cursor says so before the click does. */
 .drow.change .cell.old,
 .drow.change .cell.new,
@@ -214,7 +214,7 @@ button.take:disabled { opacity: 0.4; }
 .drow.change:not(.editing) .cell.rewritten:hover {
   box-shadow: inset 0 0 0 1px var(--border-active);
 }
-/* Claude's side is dimmed while unanswered; hovering it is about to be a
+/* The branch's side is dimmed while unanswered; hovering it is about to be a
    gesture, so it comes back up to full strength under the pointer. */
 .drow.change:not(.taken):not(.editing) .cell.new:hover { opacity: 1; }
 

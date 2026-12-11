@@ -114,10 +114,10 @@
 .notice.warn, .notice.good, .notice.info { background: transparent; color: var(--ink-2); border-color: var(--ink-3); }
 .notice.bad { background: transparent; color: var(--red); border-color: var(--red); }
 .empty { position: static; top: auto; min-height: 0; font: 300 var(--fs)/32px var(--font); padding: 24px 16px; text-align: left; }
-.tree-menu, .ask-popover, .shortcuts, .save-plan { box-shadow: none; }
-.tree-menu, .ask-popover { border: 1px solid var(--ink-3); background: var(--paper); }
-.ask-bubble { background: var(--paper); color: var(--ink); border-color: var(--ink-2); box-shadow: none; }
-.ask-bubble:hover:not(:disabled) { background: var(--paper); }
+.tree-menu, .selection-panel, .shortcuts, .save-plan { box-shadow: none; }
+.tree-menu, .selection-panel { border: 1px solid var(--ink-3); background: var(--paper); }
+.selection-bubble { background: var(--paper); color: var(--ink); border-color: var(--ink-2); box-shadow: none; }
+.selection-bubble:hover:not(:disabled) { background: var(--paper); }
 .tree-ask.danger, .tree-ask button.danger { color: var(--ink); border-color: var(--ink-2); background: transparent; }
 .tree-ask button.danger:hover:not(:disabled) { background: var(--bg-secondary); }
 .tree-ask button.danger:disabled { background: transparent; color: var(--ink-3); border-color: transparent; }
@@ -135,7 +135,7 @@ mark.ins { color: var(--diff-new); background: color-mix(in srgb, var(--diff-new
 .drow.change:not(.editing) .cell:is(.old, .new, .rewritten):hover { box-shadow: none; outline: 1px dashed var(--ink-2); outline-offset: -1px; }
 @keyframes jump-flash { 0%, 45% { background-color: var(--jump-highlight); } 100% { background-color: transparent; } }
 @keyframes pdf-jump-flash { 0%, 45% { background-color: rgb(109 106 99 / 20%); } 100% { background-color: transparent; } }
-@media (max-width: 1000px) { .toolbar { padding-inline: 16px; gap: 12px; } .toolbar .meta.model { display: none; } .editor-bar .seg { margin-left: auto; } }
+@media (max-width: 1000px) { .toolbar { padding-inline: 16px; gap: 12px; } .editor-bar .seg { margin-left: auto; } }
 @media (prefers-reduced-motion: reduce) { .cm-jump-flash, .pdf-mark { animation: none; } }
 @media (forced-colors: active) {
   button.primary { border: 1px solid ButtonText; }

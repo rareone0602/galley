@@ -126,12 +126,12 @@ function says(question: Question): string {
     case 'folder':
       return `New folder ${inside(question.parent)}`
     case 'rename':
-      return 'new path — change the folder to move it'
+      return 'new path: change the folder to move it'
     case 'delete':
       if (!question.folder)
         return `Delete ${question.path}? Every version you committed stays in git.`
       return question.held > 0
-        ? `${question.path} still holds ${question.held} thing${question.held === 1 ? '' : 's'}. Galley removes only empty folders — delete what is inside first.`
+        ? `${question.path} still holds ${question.held} thing${question.held === 1 ? '' : 's'}. Galley removes only empty folders; delete what is inside first.`
         : `Delete the empty folder ${question.path}?`
     case 'replace':
       return `${listed(question.files)} already ${question.files.length === 1 ? 'is' : 'are'} ${inside(question.parent)}. Replace ${question.files.length === 1 ? 'it' : 'them'}?`

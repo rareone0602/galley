@@ -193,7 +193,7 @@ export default function FileTree({
     const unsaved = unsavedIn(row.node.path)
     if (unsaved) {
       record('error.shown', { where: 'rail', reason: 'unsaved' })
-      setError(`${unsaved} has unsaved changes — save it before moving it.`)
+      setError(`${unsaved} has unsaved changes; save it before moving it.`)
       return
     }
     setQuestion({ kind: 'rename', path: row.node.path })
@@ -203,7 +203,7 @@ export default function FileTree({
     const unsaved = unsavedIn(row.node.path)
     if (unsaved) {
       record('error.shown', { where: 'rail', reason: 'unsaved' })
-      setError(`${unsaved} has unsaved changes — save it before deleting it.`)
+      setError(`${unsaved} has unsaved changes; save it before deleting it.`)
       return
     }
     setQuestion({
@@ -398,7 +398,7 @@ export default function FileTree({
         </button>
         <button
           className="tool"
-          title="Upload a file — or drop one anywhere on the rail"
+          title="Upload a file, or drop one anywhere on the rail"
           aria-label="Upload a file"
           disabled={busy}
           onClick={() => picker.current?.click()}

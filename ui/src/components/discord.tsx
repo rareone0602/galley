@@ -41,12 +41,13 @@ type CopyState = 'idle' | 'copied' | 'manual'
 export function TakeToDiscord({
   anchor,
   summary,
-  label = 'take to discord',
+  hint,
   className = 'tiny',
 }: {
   anchor: string
   summary: string
-  label?: string
+  /** The key that presses this button where one does, shown beside it. */
+  hint?: string
   className?: string
 }) {
   const [state, setState] = useState<CopyState>('idle')
@@ -99,7 +100,8 @@ export function TakeToDiscord({
       onClick={() => void copy()}
       title={`Copy a review link for Discord:\n${text}`}
     >
-      {state === 'copied' ? 'copied' : label}
+      {state === 'copied' ? 'copied' : 'take to discord'}
+      {hint && <kbd>{hint}</kbd>}
     </button>
   )
 }

@@ -4,8 +4,8 @@ import { changesIn, tally, type Decisions } from './decisions'
 /**
  * What a branch touched, before you read a word of it.
  *
- * A session usually changes one file and you go straight to the sentences. A
- * branch another agent worked on for an afternoon is a different animal: the
+ * A small branch changes one file and you go straight to the sentences. A
+ * branch someone worked on for an afternoon is a different animal: the
  * one that prompted this screen moved 1,537 lines across ten files, which is
  * more decisions in one sitting than this workbench had seen in a month. Met
  * one sentence at a time, that is not a review, it is an endurance test.
@@ -78,7 +78,7 @@ export default function FileOverview({
               <div className="oacts">
                 {file.deleted ? (
                   <span className="note gone" title={`${theirs} deleted this file`}>
-                    they deleted it — deleting yours is the rail's job
+                    they deleted it; deleting yours is the rail's job
                   </span>
                 ) : !file.editable ? (
                   <span className="note">not text</span>
@@ -87,7 +87,7 @@ export default function FileOverview({
                     {file.yours_moved && (
                       <span
                         className="both"
-                        title="you have changed this file too since they forked — taking theirs will replace what you wrote"
+                        title="you have changed this file too since they forked; taking theirs will replace what you wrote"
                       >
                         ●
                       </span>

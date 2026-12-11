@@ -7,6 +7,7 @@ import {
   type CitationGateResponse,
   type ClaimLink,
   type EvidenceLedgerResponse,
+  type EvidenceVerifyRequest,
   type SourceLocation,
 } from '../api'
 import { record } from '../usage'
@@ -16,6 +17,19 @@ type Load =
   | { kind: 'ok'; ledger: EvidenceLedgerResponse; gate: CitationGateResponse | null }
   | { kind: 'unsupported' }
   | { kind: 'error'; message: string }
+
+/** The registries a record can be verified against. */
+type Registry = NonNullable<EvidenceVerifyRequest['registry']>
+const REGISTRIES: { id: Registry; label: string; placeholder: string }[] = [
+  { id: 'crossref', label: 'crossref', placeholder: 'a DOI, like 10.1145/3292500' },
+  { id: 'arxiv', label: 'arxiv', placeholder: 'an arXiv id, like 2001.08361' },
+  { id: 'dblp', label: 'dblp', placeholder: 'a DBLP key, like conf/nips/VaswaniSPUJGKP17' },
+  { id: 'manual', label: 'by hand', placeholder: 'a name for the source, like isbn:9780262046824' },
+]
+
+/** Runs one change to the ledger. Resolves with the answer, or with null
+ *  after the refusal has been written on the row it belongs to. */
+type Change = <T>(scope: string, tag: string, what: () => Promise<T>, event: string) => Promise<T | null>
 
 /** Where a claim span points, when its id is written `path#L<n>`. */
 function claimLocation(spanId: string): SourceLocation | null {
@@ -53,15 +67,21 @@ function urgency(entry: CitationEvidence): number {
  */
 export default function EvidencePanel({
   shown,
+  stamp,
   onJump,
 }: {
-  /** The drawer is on screen; the ledger is read when it first is. */
+  /** The drawer is on screen. The ledger is read every time it comes into
+   *  view, so a banner's "open evidence" never opens an old ledger. */
   shown: boolean
+  /** Changes when the build status does: a new blocking key, a new source
+   *  revision. The ledger is read again when it changes while on screen. */
+  stamp: string
   onJump: (where: SourceLocation) => void
 }) {
   const [load, setLoad] = useState<Load>({ kind: 'loading' })
   const [busy, setBusy] = useState<string | null>(null)
-  const [problem, setProblem] = useState<string | null>(null)
+  /** Refusals, by the row they belong to: a citation's key, or a claim's. */
+  const [problems, setProblems] = useState<Record<string, string>>({})
   const [locating, setLocating] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
@@ -81,25 +101,24 @@ export default function EvidencePanel({
     }
   }, [])
 
-  const [looked, setLooked] = useState(false)
   useEffect(() => {
-    if (shown && !looked) {
-      setLooked(true)
-      void refresh()
-    }
-  }, [shown, looked, refresh])
+    if (shown) void refresh()
+  }, [shown, stamp, refresh])
 
   /** Run one change to the ledger, then read the ledger and the gate again:
-   *  a confirmation can change the gate, and the backend owns both. */
-  async function change(tag: string, what: () => Promise<unknown>, event: string) {
+   *  a confirmation can change the gate, and the backend owns both. A
+   *  refusal is written on the row the change was made from. */
+  const change: Change = async (scope, tag, what, event) => {
     setBusy(tag)
-    setProblem(null)
+    setProblems(({ [scope]: _dropped, ...rest }) => rest)
     try {
-      await what()
+      const answer = await what()
       record(event)
       await refresh()
+      return answer
     } catch (e) {
-      setProblem(e instanceof Error ? e.message : String(e))
+      setProblems((all) => ({ ...all, [scope]: e instanceof Error ? e.message : String(e) }))
+      return null
     } finally {
       setBusy(null)
     }
@@ -127,9 +146,9 @@ export default function EvidencePanel({
 
   return (
     <div className="evidence">
-      <section className="gate" aria-label="Submission check">
+      <section className="gate" aria-label="Citation gate">
         <div className="row">
-          <h3 className="hand">submission check</h3>
+          <h3 className="hand">citation gate</h3>
           <span className="grow" />
           <button className="tiny" onClick={() => void refresh()} disabled={busy !== null}>
             refresh
@@ -165,8 +184,6 @@ export default function EvidencePanel({
         </p>
       </section>
 
-      {problem && <p className="bad small">{problem}</p>}
-
       {entries.length === 0 && <p className="empty small">no citations in the ledger yet.</p>}
 
       {entries.map((entry) => (
@@ -183,40 +200,7 @@ export default function EvidencePanel({
           </div>
 
           <ol className="facts">
-            <li className={`fact ${entry.record_verified ? 'done' : blocking(entry) ? 'failed' : 'todo'}`}>
-              <span className="fact-name">record</span>
-              <span className="fact-detail">
-                {entry.record_verified ? (
-                  <>
-                    verified with {entry.registry ?? 'a registry'}
-                    {entry.resolved_id && (
-                      <>
-                        {' · '}
-                        <code>{entry.resolved_id}</code>
-                      </>
-                    )}
-                    {entry.version_label && ` · ${entry.version_label}`}
-                  </>
-                ) : (
-                  'not verified'
-                )}
-              </span>
-              {!entry.record_verified && (
-                <button
-                  className="tiny"
-                  disabled={busy !== null}
-                  onClick={() =>
-                    void change(
-                      `verify:${entry.bib_key}`,
-                      () => api.verifyCitation(entry.bib_key, entry.source_origin),
-                      'evidence.verify',
-                    )
-                  }
-                >
-                  {busy === `verify:${entry.bib_key}` ? 'verifying…' : 'verify'}
-                </button>
-              )}
-            </li>
+            <RecordFact entry={entry} busy={busy} problem={problems[entry.bib_key] ?? null} onChange={change} />
           </ol>
 
           {(entry.claims ?? []).length === 0 ? (
@@ -230,6 +214,7 @@ export default function EvidencePanel({
                 busy={busy}
                 locating={locating === `${entry.bib_key}:${claim.claim_span_id}`}
                 onLocate={(open) => setLocating(open ? `${entry.bib_key}:${claim.claim_span_id}` : null)}
+                problem={problems[`${entry.bib_key}:${claim.claim_span_id}`] ?? null}
                 onJump={onJump}
                 onChange={change}
               />
@@ -279,11 +264,167 @@ function GateLine({
   )
 }
 
+/**
+ * The first fact: does the cited record exist. "verify" first lets the
+ * backend read the registry off the bibliography entry (a DOI, an arXiv id);
+ * when it cannot, the row asks for the registry and identifier itself rather
+ * than leaving a red blocker with nothing to press. A source verified by
+ * hand takes one complete BibTeX entry, and only for a citation the author
+ * added: an AI-suggested one must match an external registry.
+ */
+function RecordFact({
+  entry,
+  busy,
+  problem,
+  onChange,
+}: {
+  entry: CitationEvidence
+  busy: string | null
+  problem: string | null
+  onChange: Change
+}) {
+  const [formOpen, setFormOpen] = useState(false)
+  const [hint, setHint] = useState<string | null>(null)
+  const [registry, setRegistry] = useState<Registry>(entry.registry && entry.registry !== 'manual' ? entry.registry : 'crossref')
+  const [identifier, setIdentifier] = useState(entry.resolved_id ?? '')
+  const [canonical, setCanonical] = useState(entry.canonical_bib ?? '')
+  const [version, setVersion] = useState(entry.version_label ?? '')
+  const tag = `verify:${entry.bib_key}`
+  const manualAllowed = entry.source_origin === 'author'
+  const manual = registry === 'manual' && manualAllowed
+  const choices = REGISTRIES.filter((r) => r.id !== 'manual' || manualAllowed)
+  const missing = !identifier.trim()
+    ? 'provide the registry and identifier to verify.'
+    : manual && !canonical.trim()
+      ? 'paste one complete BibTeX entry for a source verified by hand.'
+      : null
+
+  /** Let the backend read the registry off the entry. */
+  async function infer() {
+    setHint(null)
+    const answer = await onChange(
+      entry.bib_key,
+      tag,
+      () => api.verifyCitation({ bib_key: entry.bib_key, source_origin: entry.source_origin }),
+      'evidence.verify',
+    )
+    if (answer === null || !answer.record_verified) {
+      // Unchanged or refused: nothing could be read off the entry.
+      if (answer !== null) setHint('nothing in the entry names a registry. provide the registry and identifier.')
+      setFormOpen(true)
+    }
+  }
+
+  async function submit() {
+    if (missing) {
+      setHint(missing)
+      return
+    }
+    setHint(null)
+    const request: EvidenceVerifyRequest = {
+      bib_key: entry.bib_key,
+      source_origin: entry.source_origin,
+      registry: manual ? 'manual' : registry,
+      resolved_id: identifier.trim(),
+      ...(manual ? { canonical_bib: canonical.trim() } : {}),
+      ...(manual && version.trim() ? { version_label: version.trim() } : {}),
+    }
+    const answer = await onChange(entry.bib_key, tag, () => api.verifyCitation(request), 'evidence.verify')
+    if (answer?.record_verified) setFormOpen(false)
+  }
+
+  return (
+    <>
+      <li className={`fact ${entry.record_verified ? 'done' : blocking(entry) ? 'failed' : 'todo'}`}>
+        <span className="fact-name">record</span>
+        <span className="fact-detail">
+          {entry.record_verified ? (
+            <>
+              verified with {entry.registry === 'manual' ? 'a hand-checked entry' : (entry.registry ?? 'a registry')}
+              {entry.resolved_id && (
+                <>
+                  {' · '}
+                  <code>{entry.resolved_id}</code>
+                </>
+              )}
+              {entry.version_label && ` · ${entry.version_label}`}
+            </>
+          ) : (
+            'not verified'
+          )}
+        </span>
+        {!entry.record_verified && !formOpen && (
+          <button className="tiny" disabled={busy !== null} onClick={() => void infer()}>
+            {busy === tag ? 'verifying…' : 'verify'}
+          </button>
+        )}
+        {!entry.record_verified && formOpen && (
+          <button className="tiny" disabled={busy !== null} onClick={() => setFormOpen(false)}>
+            cancel
+          </button>
+        )}
+      </li>
+      {(problem ?? hint) && !entry.record_verified && (
+        <li className={`fact-problem small${problem ? ' refusal' : ''}`} role={problem ? 'alert' : 'status'}>
+          {problem ?? hint}
+        </li>
+      )}
+      {formOpen && !entry.record_verified && (
+        <li className="verify-form">
+          <div className="row">
+            <label className="registry-pick">
+              <span>registry</span>
+              <select value={manual ? 'manual' : registry} onChange={(e) => setRegistry(e.target.value as Registry)}>
+                {choices.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="grow">
+              <span>identifier</span>
+              <input
+                value={identifier}
+                onChange={(e) => setIdentifier(e.target.value)}
+                placeholder={REGISTRIES.find((r) => r.id === (manual ? 'manual' : registry))?.placeholder}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void submit()
+                }}
+              />
+            </label>
+          </div>
+          {manual && (
+            <>
+              <label>
+                <span>the source, as one complete BibTeX entry</span>
+                <textarea rows={4} value={canonical} onChange={(e) => setCanonical(e.target.value)} />
+              </label>
+              <label>
+                <span>version</span>
+                <input value={version} onChange={(e) => setVersion(e.target.value)} placeholder="2nd edition, 2021" />
+              </label>
+            </>
+          )}
+          {!manualAllowed && <p className="muted small">an entry an AI suggested is verified against a registry, never by hand.</p>}
+          <div className="row">
+            <span className="grow" />
+            <button className="tiny primary" disabled={busy !== null} onClick={() => void submit()}>
+              {busy === tag ? 'verifying…' : 'verify'}
+            </button>
+          </div>
+        </li>
+      )}
+    </>
+  )
+}
+
 function Claim({
   entry,
   claim,
   busy,
   locating,
+  problem,
   onLocate,
   onJump,
   onChange,
@@ -292,9 +433,10 @@ function Claim({
   claim: ClaimLink
   busy: string | null
   locating: boolean
+  problem: string | null
   onLocate: (open: boolean) => void
   onJump: (where: SourceLocation) => void
-  onChange: (tag: string, what: () => Promise<unknown>, event: string) => Promise<void>
+  onChange: Change
 }) {
   const where = claimLocation(claim.claim_span_id)
   const tag = `${entry.bib_key}:${claim.claim_span_id}`
@@ -358,6 +500,7 @@ function Claim({
                 disabled={busy !== null || !quote.trim() || !page.trim()}
                 onClick={() =>
                   void onChange(
+                    tag,
                     `passage:${tag}`,
                     () =>
                       api.locatePassage({
@@ -368,7 +511,9 @@ function Claim({
                         version_label: version.trim(),
                       }),
                     'evidence.passage',
-                  ).then(() => onLocate(false))
+                  ).then((answer) => {
+                    if (answer !== null) onLocate(false)
+                  })
                 }
               >
                 {busy === `passage:${tag}` ? 'saving…' : 'record passage'}
@@ -385,6 +530,7 @@ function Claim({
               disabled={busy !== null || !claim.passage_located}
               onChange={(e) =>
                 void onChange(
+                  tag,
                   `confirm:${tag}`,
                   () =>
                     api.confirmClaim({
@@ -407,6 +553,11 @@ function Claim({
             </span>
           </label>
         </li>
+        {problem && (
+          <li className="fact-problem small refusal" role="alert">
+            {problem}
+          </li>
+        )}
       </ol>
     </section>
   )

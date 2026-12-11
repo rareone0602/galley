@@ -1,3 +1,22 @@
+/* The shell's sixteen colours, from the kit's inks where the kit has one.
+   Magenta and cyan have no kit ink; theirs keep the same contrast on each
+   sheet. TerminalDock reads these when a shell opens. */
+:root {
+  --ansi-black: var(--ink);
+  --ansi-red: var(--red);
+  --ansi-green: var(--diff-new);
+  --ansi-yellow: var(--amber);
+  --ansi-blue: var(--blue-pencil);
+  --ansi-magenta: #8e3a9d;
+  --ansi-cyan: #0f7b7b;
+  --ansi-white: var(--ink-2);
+  --ansi-bright-black: var(--ink-2);
+  --ansi-bright-white: var(--ink);
+}
+@media screen and (prefers-color-scheme: dark) {
+  :root { --ansi-magenta: #d7a2e0; --ansi-cyan: #7cc7c7; }
+}
+
 /* The terminal pane. xterm.js draws inside; this only gives it the room. */
 .shell-pane {
   flex: 1;

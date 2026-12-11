@@ -4,6 +4,7 @@ import type {
   CitationEvidence,
   CitationGateResponse,
   EvidenceConfirmRequest,
+  EvidenceVerifyRequest,
   EvidenceLedgerResponse,
   EvidencePassageRequest,
   PatchApplyRequest,
@@ -30,16 +31,17 @@ export const paperApi = {
   applyPatch: (request: PatchApplyRequest): Promise<PatchApplyResponse> =>
     postRoute('/api/files/patch', request),
 
-  /** The last build, stamped with the source and PDF revisions. */
+  /** Your paper's last build, stamped with the source and PDF revisions. */
   buildStatus: (): Promise<BuildStatus> => getRoute('/api/build/status'),
 
   evidence: (): Promise<EvidenceLedgerResponse> => getRoute('/api/evidence'),
 
-  verifyCitation: (
-    bibKey: string,
-    sourceOrigin: CitationEvidence['source_origin'] = 'author',
-  ): Promise<CitationEvidence> =>
-    postRoute('/api/evidence/verify', { bib_key: bibKey, source_origin: sourceOrigin }),
+  /** Verify a citation's record. With no registry, the backend infers one
+   *  from the bibliography entry where it can; an entry it cannot infer comes
+   *  back unchanged (AI origin) or is refused with a 409 (author origin), and
+   *  the caller asks for the registry and identifier. */
+  verifyCitation: (request: EvidenceVerifyRequest): Promise<CitationEvidence> =>
+    postRoute('/api/evidence/verify', request),
 
   locatePassage: (request: EvidencePassageRequest): Promise<CitationEvidence> =>
     postRoute('/api/evidence/passage', request),

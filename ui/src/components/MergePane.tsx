@@ -37,9 +37,9 @@ const fingerprintOf = (state: string, files: FileDiff[]) =>
  * the left, theirs on the right, changed passages tinted, the exact words that
  * moved picked out inside them.
  *
- * What is on the right is whatever the branch has — a Claude session's last
- * commit, or another agent's checkout as it stands. This pane compares two
- * texts and never needs to know which agent wrote one of them. `theirs` is a
+ * What is on the right is whatever the branch has: its last commit, or its
+ * worktree as it stands. This pane compares two texts and never needs to know
+ * who wrote one of them. `theirs` is a
  * label, and that is the whole of what it knows.
  *
  * The merge is the middle column, and it has three answers, not two: keep
@@ -73,8 +73,8 @@ export default function MergePane({
   /** Who wrote the other side, for the columns and the controls to name. */
   theirs: string
   /** The branch's fingerprint as the rail last saw it. When it stops matching
-   *  the one this diff was read at, the ground has moved under the review —
-   *  another agent is a process, not a document. */
+   *  the one this diff was read at, the ground has moved under the review:
+   *  a worktree someone is still writing in is a process, not a document. */
   liveState?: string
   onSaved: (path: string) => void
 }) {
@@ -110,7 +110,7 @@ export default function MergePane({
       const body = await api.diff(branch)
       // A review starts when there is something in front of you to answer, so
       // that reviews opened against reviews saved reads as the drop-off. A
-      // session Claude changed nothing on is not a review you walked away from.
+      // branch that changed nothing is not a review you walked away from.
       if (body.files.length) {
         record('review.open', {
           files: body.files.length,
@@ -422,8 +422,8 @@ export default function MergePane({
       </div>
     )
 
-  /* The branch moved while you were reading it. Not an error — another agent is
-   * a process, not a document — but you are answering a copy that is no longer
+  /* The branch moved while you were reading it. Not an error (a worktree in use
+   * is a process, not a document), but you are answering a copy that is no longer
    * what is there, so say so once and offer the reload. */
   const moved = readAt !== null && liveState !== undefined && liveState !== readAt
 
@@ -511,7 +511,7 @@ export default function MergePane({
                   setCursor(0)
                   setEditing(null)
                 }}
-                title={`${f.path} — ${f.changes} changes, ${left} still open`}
+                title={`${f.path}: ${f.changes} changes, ${left} still open`}
               >
                 {short(f.path)}
                 <span className={`count${left ? '' : ' done'}`}>{left || '✓'}</span>
@@ -571,7 +571,7 @@ export default function MergePane({
         )}
         <span className="grow" />
         {files.length > 1 && (
-          <span className="muted small session-tally">
+          <span className="muted small review-tally">
             {everywhere.total - everywhere.open} of {everywhere.total} answered across{' '}
             {files.length} files
           </span>
@@ -598,7 +598,7 @@ export default function MergePane({
           disabled={!past.length}
           title={
             past.length
-              ? `Undo — you ${past[past.length - 1]?.says ?? 'changed something'} (${chordFor('undo')})`
+              ? `Undo: you ${past[past.length - 1]?.says ?? 'changed something'} (${chordFor('undo')})`
               : 'Nothing to undo'
           }
         >
@@ -635,7 +635,7 @@ export default function MergePane({
         <div className={`diff ${view}`} ref={setScroller}>
           {view === 'split' && (
             <div className="diff-head">
-              <div className="col-head yours">yours — {file.path}</div>
+              <div className="col-head yours">yours · {file.path}</div>
               <div className="col-head gutter" />
               <div className="col-head theirs">{theirs} proposes</div>
             </div>

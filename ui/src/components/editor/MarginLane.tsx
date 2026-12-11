@@ -109,7 +109,6 @@ export default function MarginLane({
               <TakeToDiscord
                 anchor={n.discordAnchor}
                 summary={`${KIND_LABEL[n.note.kind]}: ${n.note.message}`}
-                label="take to discord"
               />
             </div>
           </article>

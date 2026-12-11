@@ -120,23 +120,47 @@ type OperationOf<P extends keyof paths, M extends HttpMethod> = paths[P] extends
 
 /** The JSON body an operation takes. */
 export type RequestBodyOf<P extends keyof paths, M extends HttpMethod> =
-  OperationOf<P, M> extends { requestBody: { content: { 'application/json': infer B } } } ? B : never
+  OperationOf<P, M> extends { requestBody?: infer RB }
+    ? [NonNullable<RB>] extends [never]
+      ? never
+      : NonNullable<RB> extends { content: { 'application/json': infer B } }
+        ? B
+        : never
+    : never
 
 /** The JSON an operation answers with on success. */
 export type ResponseOf<P extends keyof paths, M extends HttpMethod> =
   OperationOf<P, M> extends { responses: { 200: { content: { 'application/json': infer R } } } } ? R : never
 
-/** GET a schema route. The path is checked against `schema.ts`, and so is
- *  the shape of the answer. */
-export function getRoute<P extends PathsWith<'get'>>(path: P, init?: RequestInit): Promise<ResponseOf<P, 'get'>> {
-  return json<ResponseOf<P, 'get'>>(path, init)
+/** The query parameters an operation declares, or `never` when it takes none. */
+export type QueryOf<P extends keyof paths, M extends HttpMethod> =
+  OperationOf<P, M> extends { parameters: { query?: infer Q } } ? Q : never
+
+/** GET a schema route. The path is checked against `schema.ts`, and so are
+ *  its query parameters and the shape of the answer. */
+export function getRoute<P extends PathsWith<'get'>>(
+  path: P,
+  query?: QueryOf<P, 'get'>,
+  init?: RequestInit,
+): Promise<ResponseOf<P, 'get'>> {
+  const search = query ? qs(query as Record<string, string | number | boolean | null | undefined>) : ''
+  return json<ResponseOf<P, 'get'>>(path + search, init)
 }
 
+/** The body argument a POST takes: none, an optional one, or a required one,
+ *  exactly as the operation declares its request body. */
+type BodyArgs<P extends keyof paths> = [RequestBodyOf<P, 'post'>] extends [never]
+  ? []
+  : OperationOf<P, 'post'> extends { requestBody: object }
+    ? [body: RequestBodyOf<P, 'post'>]
+    : [body?: RequestBodyOf<P, 'post'>]
+
 /** POST to a schema route. A route that declares a body requires one of
- *  exactly that shape; a route that declares none takes none. */
+ *  exactly that shape, an optional body may be left out, and a route that
+ *  declares none takes none. */
 export function postRoute<P extends PathsWith<'post'>>(
   path: P,
-  ...body: [RequestBodyOf<P, 'post'>] extends [never] ? [] : [RequestBodyOf<P, 'post'>]
+  ...body: BodyArgs<P>
 ): Promise<ResponseOf<P, 'post'>> {
   const [payload] = body
   return json<ResponseOf<P, 'post'>>(path, {

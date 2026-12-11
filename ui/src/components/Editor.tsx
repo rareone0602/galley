@@ -302,7 +302,7 @@ export default function Editor({
   const [status, setStatus] = useState<SaveStatus>(CLEAN)
   const [error, setError] = useState<string | null>(null)
   const [bubble, setBubble] = useState<Bubble | null>(null)
-  const [asking, setAsking] = useState(false)
+  const [panelOpen, setPanelOpen] = useState(false)
   const [autoRun, setAutoRun] = useState<{ action: QuickAction; nonce: number } | null>(null)
   const [fontSize, setFontSize] = useState(storedSize)
   const [vimOn, setVimOn] = useState(storedVim)
@@ -410,7 +410,7 @@ export default function Editor({
     setAutoRun(null)
     if (!rel || to - from < 3) {
       setBubble(null)
-      setAsking(false)
+      setPanelOpen(false)
       return
     }
     // Either end of the selection can be scrolled out of the rendered range.
@@ -441,8 +441,17 @@ export default function Editor({
   const dismissBubble = useCallback(() => {
     if (!bubbleRef.current) return false
     setBubble(null)
-    setAsking(false)
+    setPanelOpen(false)
     setAutoRun(null)
+    return true
+  }, [])
+
+  /** Alt+Enter: move the keyboard to an open proposal, where A, R, E and D
+   *  act on it. Declines the key when there is no proposal to move to. */
+  const focusProposal = useCallback(() => {
+    const card = view.current?.dom.parentElement?.parentElement?.querySelector<HTMLElement>('.action-card.proposal')
+    if (!card) return false
+    card.focus()
     return true
   }, [])
 
@@ -450,7 +459,7 @@ export default function Editor({
    *  the key when nothing is selected, so it types as it normally would. */
   const quickKey = useCallback((action: QuickAction) => {
     if (!bubbleRef.current) return false
-    setAsking(true)
+    setPanelOpen(true)
     setAutoRun({ action, nonce: Date.now() })
     return true
   }, [])
@@ -498,6 +507,8 @@ export default function Editor({
             { key: 'Alt-k', run: () => quickKey('check_citation') },
             { key: 'Alt-t', run: () => quickKey('typeset') },
             { key: 'Alt-w', run: () => quickKey('tighten') },
+            // A proposal never takes the keyboard by itself; this hands it over.
+            { key: 'Alt-Enter', run: () => focusProposal() },
             {
               key: 'Mod-s',
               preventDefault: true,
@@ -544,7 +555,7 @@ export default function Editor({
           }),
         ],
       }),
-    [bumpSize, dismissBubble, pushText, quickKey, refreshBubble, save],
+    [bumpSize, dismissBubble, focusProposal, pushText, quickKey, refreshBubble, save],
   )
 
   /** Put a state on screen. The font size and the language both live in the
@@ -727,7 +738,7 @@ export default function Editor({
     const v = view.current
     if (!host || !v) return
     setBubble(null)
-    setAsking(false)
+    setPanelOpen(false)
     setError(null)
     if (!path) {
       setFile(null)
@@ -863,7 +874,7 @@ export default function Editor({
   }
 
   /** Run one quick action on the selection, with its findings anchored. */
-  async function runAction(action: QuickAction, instruction: string): Promise<QuickActionResponse> {
+  async function runAction(action: QuickAction): Promise<QuickActionResponse> {
     const v = view.current
     const picked = bubbleRef.current?.selection
     const rel = pathRef.current
@@ -884,7 +895,8 @@ export default function Editor({
         line_start: lines.start,
         line_end: lines.end,
         base_rev: baseRev,
-        instruction: instruction ?? '',
+        // No free-text instruction: a sentence of steering belongs in Discord.
+        instruction: '',
       })
       record('quick.action', { action, mode: response.mode, notes: response.notes.length })
       if (response.mode === 'note') {
@@ -1008,8 +1020,8 @@ export default function Editor({
   }
 
   /** Back to the editor, where Escape reaches the bubble again. */
-  function stopAsking() {
-    setAsking(false)
+  function closePanel() {
+    setPanelOpen(false)
     setAutoRun(null)
     view.current?.focus()
   }
@@ -1078,7 +1090,7 @@ export default function Editor({
             className="save-state"
             title={
               file.truncated
-                ? `${file.bytes.toLocaleString()} bytes on disk — Galley read the front of it`
+                ? `${file.bytes.toLocaleString()} bytes on disk; Galley read the front of it`
                 : file.encoding === 'unknown'
                   ? 'Some bytes are not UTF-8. Saving would write U+FFFD over them.'
                   : undefined
@@ -1120,7 +1132,7 @@ export default function Editor({
             disabled={!path}
             title="Find this line in the PDF (Ctrl/Cmd+Alt+J)"
           >
-            show in PDF
+            find in pdf
           </button>
         )}
       </div>
@@ -1140,7 +1152,7 @@ export default function Editor({
             <iframe className="pdf" src={api.blobUrl(path, reloadKey)} title={path} />
           ) : (
             <div className="empty small">
-              Nothing to show for this one — {file.bytes.toLocaleString()} bytes of{' '}
+              Nothing to show for this one: {file.bytes.toLocaleString()} bytes of{' '}
               {file.type === 'figure' ? 'a figure the browser cannot draw' : 'something that is not text'}.
             </div>
           )}
@@ -1156,24 +1168,24 @@ export default function Editor({
           </div>
         )}
 
-        {bubble && bubbleAt && !asking && (
+        {bubble && bubbleAt && !panelOpen && (
           <button
-            className={`ask-bubble${bubbleAt.above ? ' above' : ''}`}
+            className={`selection-bubble${bubbleAt.above ? ' above' : ''}`}
             style={{ top: bubbleAt.top, left: bubble.left }}
             onKeyDown={(e) => {
               if (e.key === 'Escape') dismissBubble()
             }}
-            onClick={() => setAsking(true)}
+            onClick={() => setPanelOpen(true)}
             title="Challenge, check citations, typeset or tighten this passage (Alt+C, K, T, W)"
           >
-            notes
+            actions
             <span className="size">· {bubble.size}</span>
           </button>
         )}
 
-        {bubble && popoverAt && asking && (
+        {bubble && popoverAt && panelOpen && (
           <div
-            className={`ask-popover${popoverAt.above ? ' above' : ''}`}
+            className={`selection-panel${popoverAt.above ? ' above' : ''}`}
             style={panelBox(bubble, popoverAt.top)}
           >
             <SelectionActionBar
@@ -1184,7 +1196,7 @@ export default function Editor({
               autoRun={autoRun}
               run={runAction}
               apply={applyProposal}
-              onClose={stopAsking}
+              onClose={closePanel}
             />
           </div>
         )}

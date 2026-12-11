@@ -1,3 +1,5 @@
+import type { components } from './schema'
+
 // Every shape here matches a route in galley/routes/; nothing is invented on
 // the client. One file so a new area can read the shared vocabulary without
 // importing a sibling's module.
@@ -36,7 +38,8 @@ export type FileDiff = {
 
 export type Diff = {
   branch: string
-  kind: 'session' | 'branch'
+  /** What sort of branch it is, as the backend names it. */
+  kind: string
   label: string
   base: string
   /** Moves when the branch does. The rail polls it; the pane compares. */
@@ -44,23 +47,8 @@ export type Diff = {
   files: FileDiff[]
 }
 
-/** Something you can review. A session is a branch with a conversation. */
-export type Branch = {
-  branch: string
-  kind: 'session' | 'branch'
-  label: string
-  base: string
-  session_id: string | null
-  /** Galley made it for a chat, still here or not. Only these can be deleted here. */
-  made_here: boolean
-  /** Files changed in its checkout that nobody has committed yet. */
-  uncommitted: number
-  updated_at: number
-  state: string
-  files: number
-  added: number
-  removed: number
-}
+/** A branch or worktree you can review, as `/api/branches` lists it. */
+export type Branch = components['schemas']['BranchSummary']
 
 /** One entry in the project rail. Folders carry children; files do not. */
 export type TreeNode = {
@@ -167,75 +155,6 @@ export type Config = {
    *  machine; `[usage] enabled` in the config is the switch. */
   usage: boolean
   bind: string
-}
-
-/** The usage log, turned into the questions it was kept to answer. Shapes
- *  only — this record contains no sentence of the paper. */
-export type UsageReport = {
-  days: number
-  events: number
-  kept_since: number | null
-  kept_total: number
-  counts: Record<string, number>
-  never_used: string[]
-  attention: {
-    opened: number
-    tabs: Record<string, number>
-    files_opened: number
-    distinct_files: number
-    busiest_files: [string, number][]
-    saves: number
-  }
-  loop: {
-    sessions: Record<string, number>
-    sessions_total: number
-    continued: number
-    stopped_early: number
-    reviews_opened: number
-    saves: number
-    changes_offered: number
-    changes_taken: number
-    changes_rewritten: number
-    decisions: Record<string, number>
-    undos: number
-  }
-  waiting: {
-    compiles: number
-    compile_seconds: number
-    compile_median_seconds: number | null
-    compiles_failed: number
-    agent_turns: number
-    agent_seconds: number
-    agent_cost_usd: number
-  }
-  friction: {
-    errors: number
-    where: Record<string, number>
-    refusals: Record<string, number>
-    reloaded_under_you: number
-    buffers_restored: number
-  }
-}
-
-/** One thing the compile log says you should go and look at. `path` and `line`
- *  are null unless the log said so plainly or the guess could be checked: being
- *  sent to the wrong sentence is worse than being sent nowhere. */
-export type Problem = {
-  severity: 'error' | 'warning'
-  message: string
-  path: string | null
-  line: number | null
-}
-
-/** A long job's state. `ok`/`problems` are only present once state is "done". */
-export type Work = {
-  state: 'idle' | 'running' | 'done' | 'failed'
-  elapsed_seconds: number | null
-  error?: string
-  ok?: boolean
-  pdf?: string | null
-  problems?: Problem[]
-  log_tail?: string
 }
 
 export type SyncResult = {

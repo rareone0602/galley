@@ -17,8 +17,7 @@ const fresh = (): Tab => ({
  * A dock rather than a view of its own, because a terminal is used with
  * something: the figure script you are about to run, the TeX error you are
  * chasing. It sits below the middle column and Ctrl+` puts it away. Every
- * shell runs in the paper's own repository on this machine; the workbench
- * opens no shells in agent checkouts and steers no workers.
+ * shell runs in the paper's own repository on this machine.
  *
  * The shells belong to the server, not to this pane. Hiding the dock,
  * reloading the page or losing the connection leaves them running, and what
@@ -109,7 +108,7 @@ export default function TerminalDock({
               <button
                 className={tab.id === active ? 'on' : ''}
                 onClick={() => show(tab.id)}
-                title="In the repository"
+                title={`Shell ${i + 1}, in the paper's repository. It keeps running while the dock is hidden.`}
               >
                 {i + 1}
               </button>
@@ -181,18 +180,24 @@ function TerminalView({
     }
     const css = getComputedStyle(document.documentElement)
     const colour = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback
-    // The sixteen colours a shell prompt and `ls` use. The emulator's own are
-    // chosen for a black screen and wash out on paper, so a light page gets
-    // darker ones; a dark page keeps the defaults.
-    const onPaper = !window.matchMedia('(prefers-color-scheme: dark)').matches
-    const inks = onPaper
-      ? {
-          black: '#3d3c39', red: '#b3261e', green: '#2e7d32', yellow: '#8a6d00',
-          blue: '#1f5fbf', magenta: '#8e3a9d', cyan: '#0f7b7b', white: '#6b6a66',
-          brightBlack: '#6b6a66', brightRed: '#c62828', brightGreen: '#1b6e20', brightYellow: '#7a5d00',
-          brightBlue: '#174ea6', brightMagenta: '#7b1fa2', brightCyan: '#00695c', brightWhite: '#3d3c39',
-        }
-      : {}
+    // The sixteen colours a shell prompt and `ls` use, read from the
+    // stylesheet's `--ansi-*` tokens, which are the kit's inks. The emulator's
+    // own are chosen for a black screen and wash out on paper; these follow
+    // the sheet, light or dark.
+    const ansi = (name: string) => css.getPropertyValue(`--ansi-${name}`).trim()
+    const inks = Object.fromEntries(
+      (
+        [
+          ['black', 'black'], ['red', 'red'], ['green', 'green'], ['yellow', 'yellow'],
+          ['blue', 'blue'], ['magenta', 'magenta'], ['cyan', 'cyan'], ['white', 'white'],
+          ['brightBlack', 'bright-black'], ['brightRed', 'red'], ['brightGreen', 'green'],
+          ['brightYellow', 'yellow'], ['brightBlue', 'blue'], ['brightMagenta', 'magenta'],
+          ['brightCyan', 'cyan'], ['brightWhite', 'bright-white'],
+        ] as const
+      )
+        .map(([key, token]) => [key, ansi(token)] as const)
+        .filter(([, value]) => value !== ''),
+    )
     const term = new Terminal({
       fontFamily: colour('--mono', 'ui-monospace, Menlo, Consolas, monospace'),
       fontSize: 13,

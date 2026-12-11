@@ -1,14 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import {
-  HttpError,
-  Unreachable,
-  api,
-  type BuildProblem,
-  type BuildStatus,
-  type Problem,
-  type SourceLocation,
-  type Work,
-} from '../api'
+import { HttpError, Unreachable, api, type BuildProblem, type BuildStatus, type SourceLocation } from '../api'
 import { record } from '../usage'
 import { TakeToDiscord, paperAnchor, useRepo } from './discord'
 import { shortRev } from './editor/SelectionActionBar'
@@ -38,29 +29,26 @@ const UNVERIFIED_AI_BIB = 'unverified_ai_bib'
  *  itself, so it belongs to no branch even when one is open. */
 const shownBranch = (shown: Shown) => (shown.mode === 'accepted' ? null : shown.branch)
 
-/** A compile-log problem from the older `/api/compile` answer, in the
- *  contract's shape, for a backend that does not report `BuildStatus`. */
-function fromLog(problem: Problem): BuildProblem {
-  return {
-    kind: 'log',
-    file: problem.path,
-    line: problem.line,
-    message: problem.message,
-    severity: problem.severity,
-  }
-}
+/** The first non-empty line of a message, for a one-line Discord summary. */
+const firstLine = (text: string | null | undefined) =>
+  (text ?? '')
+    .split('\n')
+    .map((line) => line.trim())
+    .find(Boolean) ?? ''
 
 /**
  * The right-hand pane: the paper as it will look in print, always on screen,
  * and stamped with the revision it was built from.
  *
- * The PDF on screen is the last one that built. When the source has moved on
- * since (a save not yet built, or a build that failed) the pane says so with
- * a stale stamp and the two revisions, and keeps the last good paper up: a
- * blank pane would hide the very page the errors are about.
+ * The PDF on screen is the last one that built. While a build runs the bar
+ * says "rebuilding" in graphite and nothing else moves: a save is routine,
+ * and the amber stale stamp is kept for the case that needs attention, a
+ * build that failed or a PDF that has not been rebuilt since the source
+ * moved. The last good paper stays up either way.
  */
 export default function PdfPane({
   branch,
+  mainTex,
   latexdiffAvailable,
   onCollapse,
   onJump,
@@ -74,6 +62,8 @@ export default function PdfPane({
   /** A branch under review, whose copy of the paper can be shown instead of
    *  yours. Null when nothing is being reviewed. */
   branch: string | null
+  /** The paper's root file, which a failure with no located line points at. */
+  mainTex: string
   latexdiffAvailable: boolean
   onCollapse: () => void
   onJump: (where: SourceLocation) => void
@@ -91,7 +81,12 @@ export default function PdfPane({
   onOpenEvidence: () => void
 }) {
   const repo = useRepo()
-  const [work, setWork] = useState<Work | null>(null)
+  /** The build last asked for, as the build routes report it. */
+  const [work, setWork] = useState<BuildStatus | null>(null)
+  /** A build request that got no answer at all (as against a failed build). */
+  const [unreached, setUnreached] = useState<string | null>(null)
+  /** A build has been asked for and its first answer is not back yet. */
+  const [kicking, setKicking] = useState(false)
   const [mode, setMode] = useState<Mode>('accepted')
   const [shown, setShown] = useState<Shown | null>(null)
   const [listing, setListing] = useState(false)
@@ -123,8 +118,8 @@ export default function PdfPane({
     [],
   )
 
-  /** Read the stamped status again. A connection that drops keeps the last
-   *  answer; the toolbar already says the connection is down. */
+  /** Read the stamped status of your paper again. A connection that drops
+   *  keeps the last answer; the toolbar already says the connection is down. */
   async function readStatus() {
     const mine = ++statusGeneration.current
     try {
@@ -147,6 +142,8 @@ export default function PdfPane({
     setMode(which)
     stopPolling()
     missed.current = false
+    setUnreached(null)
+    setKicking(true)
     const mine = ++generation.current
     const built = which === 'accepted' ? null : branch
     const kick = () =>
@@ -158,7 +155,7 @@ export default function PdfPane({
         ? api.reviewStatus(branch)
         : api.compileStatus(which === 'branch' && branch ? branch : undefined)
 
-    const settle = (result: Work) => {
+    const settle = (result: BuildStatus) => {
       if (mine !== generation.current) return
       setWork(result)
       // Only a build that produced a PDF replaces the one on screen.
@@ -175,9 +172,16 @@ export default function PdfPane({
       }
     }
 
+    const lost = (e: unknown) => {
+      if (mine !== generation.current) return
+      record('error.shown', { where: 'pdf', reason: 'build' })
+      setUnreached(e instanceof Error ? e.message : String(e))
+    }
+
     try {
       const first = await kick()
       if (mine !== generation.current) return
+      setKicking(false)
       setWork(first)
       if (first.state !== 'running') return settle(first)
       const id = window.setInterval(async () => {
@@ -192,39 +196,43 @@ export default function PdfPane({
           }
         } catch (e) {
           window.clearInterval(id)
-          if (mine !== generation.current) return
-          record('error.shown', { where: 'pdf', reason: 'build' })
-          setWork({ state: 'failed', elapsed_seconds: null, error: String(e) })
+          lost(e)
         }
       }, 2000)
       poll.current = id
     } catch (e) {
-      if (mine !== generation.current) return
-      record('error.shown', { where: 'pdf', reason: 'build' })
-      setWork({ state: 'failed', elapsed_seconds: null, error: String(e) })
+      if (mine === generation.current) setKicking(false)
+      lost(e)
     }
   }
 
   const status = statusRead.kind === 'ok' ? statusRead.status : null
-  /* Your paper's problems come from the stamped status when the backend
-   * reports one; a branch or marked-up build has only its compile log. */
+  const workRunning = work?.state === 'running'
+  /** A build is under way: asked for, or reported running by either route. */
+  const building = kicking || workRunning || (mode === 'accepted' && status?.state === 'running')
+  const settled = work !== null && !workRunning
+  /* Your paper's problems come from the stamped status; a branch or marked-up
+   * build carries its own, from the route that built it. */
   const problems: BuildProblem[] =
-    mode === 'accepted' && status
-      ? (status.problems ?? [])
-      : work?.state === 'done'
-        ? (work.problems ?? []).map(fromLog)
-        : []
+    mode === 'accepted' && status ? (status.problems ?? []) : settled ? (work.problems ?? []) : []
   const unverifiedAi = problems.filter((p) => p.kind === UNVERIFIED_AI_BIB)
   const listed = problems.filter((p) => p.kind !== UNVERIFIED_AI_BIB)
   const errors = listed.filter((p) => p.severity === 'error').length
   const warnings = listed.length - errors
   const firstError = listed.find((p) => p.severity === 'error' && p.file)
-  const stale = mode === 'accepted' && status !== null && status.stale
+  /** Amber is for a PDF that needs attention: the build failed, or the source
+   *  moved and nothing is rebuilding it. Never for a routine rebuild. */
+  const stale = mode === 'accepted' && status !== null && status.stale && !building
+  /** The revision a review link is pinned to: the build's own source stamp.
+   *  A marked-up review's line numbers belong to latexdiff's generated files,
+   *  which nobody can open, so it offers no links. */
+  const pinRev: string | null =
+    mode === 'review' ? null : mode === 'accepted' ? (status?.source_rev ?? work?.source_rev ?? null) : (work?.source_rev ?? null)
 
   // Open the list when something actually failed; warnings stay folded.
   useEffect(() => {
-    if (work?.state === 'done') setListing(errors > 0)
-  }, [work, errors])
+    if (settled) setListing(errors > 0)
+  }, [work, settled, errors])
 
   // -- the editor asking the paper to go somewhere ----------------------
   useEffect(() => {
@@ -254,19 +262,19 @@ export default function PdfPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showInPdf?.nonce])
 
-  const busy = work?.state === 'running'
-
   /* Save is Recompile, for your paper only: a save cannot change a branch.
-   * The status is read straight away too, so the stale stamp shows while
-   * the new build runs rather than after it. */
+   * While another version is on screen, the status is read again instead, so
+   * coming back to your paper finds the stamp already true. */
   const lastSaved = useRef(savedAt)
   useEffect(() => {
     if (savedAt === undefined || savedAt === lastSaved.current) return
     lastSaved.current = savedAt
     if (!buildsPdf) return
-    void readStatus()
-    if (mode !== 'accepted') return
-    if (busy) {
+    if (mode !== 'accepted') {
+      void readStatus()
+      return
+    }
+    if (building) {
       missed.current = true
       return
     }
@@ -296,15 +304,25 @@ export default function PdfPane({
     onJump({ path: problem.file, line: problem.line ?? 1, in_project: true })
   }
 
-  /** A problem as a review link, when there is a revision to pin it to. */
+  /** Which version a summary is about, when it is not your paper. */
+  const whose = mode === 'branch' && branch ? ` on ${branch}` : ''
+
+  /** A located problem as a review link, pinned to the build's revision. */
   const linkFor = (problem: BuildProblem) =>
-    status && problem.file ? (
+    pinRev && problem.file ? (
       <TakeToDiscord
-        anchor={paperAnchor(repo, problem.file, problem.line ?? 1, problem.line ?? 1, status.source_rev)}
-        summary={`${problem.severity === 'error' ? 'build error' : 'build warning'}: ${problem.message}`}
-        label="copy review link"
+        anchor={paperAnchor(repo, problem.file, problem.line ?? 1, problem.line ?? 1, pinRev)}
+        summary={`${problem.severity === 'error' ? 'build error' : 'build warning'}${whose}: ${problem.message}`}
       />
     ) : null
+
+  /** A failure with no located line, pinned to the paper's root file. */
+  const linkForFailure = (summary: string) =>
+    pinRev ? <TakeToDiscord anchor={paperAnchor(repo, mainTex, 1, 1, pinRev)} summary={summary} /> : null
+
+  const failedOutright = settled && work.state === 'failed'
+  const failedUnlocated = settled && work.state === 'done' && work.ok === false && errors === 0
+  const logTail = (mode === 'accepted' ? status?.log_tail : null) ?? work?.log_tail ?? null
 
   return (
     <section className={`pane-column pdf-pane${stale ? ' is-stale' : ''}`}>
@@ -312,10 +330,10 @@ export default function PdfPane({
         <button
           className="primary tiny"
           onClick={() => run(mode)}
-          disabled={busy || !buildsPdf}
+          disabled={building || !buildsPdf}
           title="Build this version of the paper again. Writing a file does this for you."
         >
-          {busy ? 'compiling…' : 'compile'}
+          compile
         </button>
         {branch && (
           <div className="seg" role="radiogroup" aria-label="Which version of the paper">
@@ -324,7 +342,7 @@ export default function PdfPane({
               aria-checked={mode === 'accepted'}
               className={mode === 'accepted' ? 'on' : ''}
               onClick={() => run('accepted')}
-              disabled={busy}
+              disabled={building}
               title="Your files, as they are"
             >
               yours
@@ -334,7 +352,7 @@ export default function PdfPane({
               aria-checked={mode === 'branch'}
               className={mode === 'branch' ? 'on' : ''}
               onClick={() => run('branch')}
-              disabled={busy}
+              disabled={building}
               title={`The copy on ${branch}`}
             >
               {branch}
@@ -345,7 +363,7 @@ export default function PdfPane({
                 aria-checked={mode === 'review'}
                 className={mode === 'review' ? 'on' : ''}
                 onClick={() => run('review')}
-                disabled={busy}
+                disabled={building}
                 title={`Yours, with ${branch}'s changes marked in it. Takes a few minutes.`}
               >
                 marked up
@@ -354,19 +372,20 @@ export default function PdfPane({
           </div>
         )}
         <span className="spacer" />
-        {mode === 'accepted' && <RevisionStamp read={statusRead} stale={stale} />}
-        {busy && (
-          <span className="muted small">
-            {mode === 'review' ? 'latexdiff' : 'latexmk'} · {work?.elapsed_seconds ?? 0}s
+        {building && (
+          <span className="rebuilding" role="status">
+            {mode === 'review' ? 'running latexdiff…' : 'rebuilding…'}
+            {work?.elapsed_seconds ? ` ${work.elapsed_seconds}s` : ''}
           </span>
         )}
+        {mode === 'accepted' && <RevisionStamp read={statusRead} stale={stale} />}
         <button className="tiny" onClick={onCollapse} title="Hide the PDF">
           hide
         </button>
       </header>
 
       <div className="pdf-body">
-        {busy && mode === 'review' && (
+        {building && mode === 'review' && (
           <div className="notice warn">
             latexdiff flattens and compares the whole paper, which takes a few minutes on one this size. It keeps going
             if you look away.
@@ -378,7 +397,9 @@ export default function PdfPane({
             <span className="grow">
               {status.pdf_rev ? `This is the build of ${shortRev(status.pdf_rev)}` : 'No build has succeeded yet'}
               ; the source is at {shortRev(status.source_rev)}.{' '}
-              {busy ? 'Rebuilding now.' : !status.ok ? 'The last build failed.' : 'It has not been rebuilt since.'}
+              {status.ok === false || status.state === 'failed'
+                ? 'The last build failed.'
+                : 'It has not been rebuilt since.'}
             </span>
             {firstError && (
               <button className="tiny" onClick={() => jumpTo(firstError)} title="Open the source at the first error">
@@ -423,19 +444,35 @@ export default function PdfPane({
           <div className="notice warn">the build status could not be read: {statusRead.message}</div>
         )}
 
-        {work?.state === 'failed' && (
+        {unreached && (
           <div className="notice bad">
-            <strong>could not build.</strong>
-            <pre style={{ marginTop: 6 }}>{work.error}</pre>
+            <strong>the build could not be asked for.</strong>
+            <pre style={{ marginTop: 6 }}>{unreached}</pre>
           </div>
         )}
-        {work?.state === 'done' && !work.ok && errors === 0 && (
-          <div className="notice bad">
-            <strong>compile failed</strong>, and the log says nothing this reader could pin down.
-            {(status?.log_tail ?? work.log_tail) && (
+        {failedOutright && (
+          <div className="notice bad failure-notice">
+            <div className="row">
+              <strong className="grow">could not build{whose}.</strong>
+              {linkForFailure(`build could not run${whose}: ${firstLine(work.error) || 'no reason given'}`)}
+            </div>
+            {work.error && <pre style={{ marginTop: 6 }}>{work.error}</pre>}
+          </div>
+        )}
+        {failedUnlocated && (
+          <div className="notice bad failure-notice">
+            <div className="row">
+              <span className="grow">
+                <strong>compile failed{whose}</strong>, and the log says nothing this reader could pin down.
+              </span>
+              {linkForFailure(
+                `compile failed${whose}, no line located${logTail ? `; log ends: ${firstLine(logTail.split('\n').slice(-3).join('\n'))}` : ''}`,
+              )}
+            </div>
+            {logTail && (
               <details className="log-excerpt">
                 <summary>the end of the log</summary>
-                <pre>{status?.log_tail ?? work.log_tail}</pre>
+                <pre>{logTail}</pre>
               </details>
             )}
           </div>
@@ -445,7 +482,7 @@ export default function PdfPane({
           <div className={`pdf-problems${errors ? ' failed' : ''}`}>
             <div className="pdf-problems-head">
               <button className="fold" onClick={() => setListing((open) => !open)} aria-expanded={listing}>
-                <span className="fold-caret">{listing ? '▾' : '▸'}</span>
+                <span className={`fold-caret${listing ? '' : ' shut'}`} aria-hidden="true" />
                 <span>
                   {errors > 0 && <strong>{errors === 1 ? '1 error' : `${errors} errors`}</strong>}
                   {errors > 0 && warnings > 0 && ', '}
@@ -459,7 +496,7 @@ export default function PdfPane({
                   <li key={i} className={problem.severity}>
                     <button
                       className="pdf-problem"
-                      disabled={!problem.file}
+                      disabled={!problem.file || mode === 'review'}
                       title={problem.file ? `Open ${problem.file}` : 'The log did not say where'}
                       onClick={() => jumpTo(problem)}
                     >
@@ -492,13 +529,13 @@ export default function PdfPane({
             }}
             mark={mark}
           />
-        ) : busy ? (
+        ) : building ? (
           <div className="empty small">building the paper…</div>
         ) : (
           <div className="empty">
             {buildsPdf ? (
               <>
-                {work?.state === 'done' && !work.ok
+                {settled && work.ok === false
                   ? 'no pdf: the build failed. what LaTeX said is above.'
                   : 'the paper has not been built yet.'}
                 <div style={{ marginTop: 10 }}>
@@ -523,7 +560,7 @@ export default function PdfPane({
   )
 }
 
-/** The PDF's revision, and a stamp when the source has moved past it. */
+/** The PDF's revision, and a stamp when it needs attention. */
 function RevisionStamp({ read, stale }: { read: StatusRead; stale: boolean }) {
   if (read.kind === 'unsupported') {
     return (
@@ -543,7 +580,7 @@ function RevisionStamp({ read, stale }: { read: StatusRead; stale: boolean }) {
         pdf @ {status.pdf_rev ? shortRev(status.pdf_rev) : 'none'}
       </span>
       {stale && (
-        <span className="stale-stamp" role="status" aria-label="Stale PDF: the source has changed since this build">
+        <span className="stale-stamp" role="status" aria-label="Stale PDF: the build failed or has not caught up">
           stale pdf
         </span>
       )}

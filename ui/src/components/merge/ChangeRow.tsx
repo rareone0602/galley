@@ -100,9 +100,9 @@ export function ChangeRow({
 }: {
   op: DiffOp
   view: View
-  /** Who wrote the other side — a session says "Claude", a branch says its
-   *  name. The pane compares two texts; which agent made one of them is a fact
-   *  about the work, not something to hard-code into the controls. */
+  /** What the other side is called: the branch's name. The pane compares two
+   *  texts; who wrote one of them is a fact about the work, not something to
+   *  hard-code into the controls. */
   theirs: string
   /** 1-based position among this file's changes, as the header counts them. */
   index: number
@@ -192,7 +192,7 @@ export function ChangeRow({
   const writing = (
     <div className="cell old writing">
       {view === 'split' && <span className="idx">{index}</span>}
-      <span className="tag">yours — editing</span>
+      <span className="tag">yours, editing</span>
       <textarea
         ref={box}
         value={text}
@@ -273,7 +273,7 @@ export function ChangeRow({
       <div className={classes} data-change-id={op.id}>
         <div className="cell rewritten" onClick={(e) => startFrom(answer.text, e, mine.current)}>
           <span className="idx">{index}</span>
-          <span className="tag">yours, rewritten — click to carry on</span>
+          <span className="tag">yours, rewritten: click to carry on</span>
           <span className="txt" ref={mine}>
             {answer.text.replace(/\n+$/, '') || <span className="nothing">deleted</span>}
           </span>

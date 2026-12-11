@@ -78,7 +78,13 @@ iframe.pdf {
   color: inherit;
 }
 .pdf-problems.failed .pdf-problems-head { color: var(--content-danger); }
-.pdf-problems-head .fold-caret { color: var(--content-disabled); }
+.pdf-problems-head .fold-caret {
+  display: inline-block;
+  width: 11px;
+  height: 10px;
+  background: var(--mark-caret) center / contain no-repeat;
+}
+.pdf-problems-head .fold-caret.shut { rotate: -90deg; }
 .pdf-problem-list {
   list-style: none;
   margin: 0;

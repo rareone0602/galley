@@ -72,7 +72,7 @@ export default function PreviewPane({
         {body?.truncated && (
           <span
             className="badge amber"
-            title={`${body.bytes.toLocaleString()} bytes on disk — too big to open whole`}
+            title={`${body.bytes.toLocaleString()} bytes on disk; too big to open whole`}
           >
             first {Math.round((body.content?.length ?? 0) / 1024).toLocaleString()} KB
           </span>

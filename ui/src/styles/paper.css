@@ -3,17 +3,20 @@
 
    House rules kept here: graphite on paper; red only for what blocks
    (an error, a draft-blocking citation); one extra ink, amber, for the one
-   state that means "what you see is out of date" (a stale PDF, a reopened
-   confirmation). Every mark is a pencil stroke from the kit; nothing is
-   filled, boxed in a pill or shadowed. */
+   state that needs looking at because it is out of date (a stale PDF, a
+   reopened confirmation). A routine rebuild is graphite. Every mark is a
+   pencil stroke from the kit; nothing is filled, boxed in a pill or shadowed. */
 
-:root {
-  /* Not in the kit: an ochre deep enough for words (5.6:1 on the paper,
-     5.2:1 on the dark sheet), kept apart from the margin's red. */
-  --amber: #8a5a00;
-}
-@media screen and (prefers-color-scheme: dark) {
-  :root { --amber: #e0a84a; }
+/* Proposed to the kit, not yet in it: an ochre deep enough for words (5.6:1
+   on the paper, 5.2:1 on the dark sheet), kept apart from the margin's red.
+   It sits in `house.proposed`, a sub-layer of the kit's own layer, and a
+   layer's own rules outrank its sub-layers: the day the kit ships `--amber`,
+   the kit's wins without a change here. */
+@layer house.proposed {
+  :root { --amber: #8a5a00; }
+  @media screen and (prefers-color-scheme: dark) {
+    :root { --amber: #e0a84a; }
+  }
 }
 
 kbd {
@@ -114,8 +117,6 @@ button.link:hover { text-decoration-color: var(--ink); }
   font-size: 13px;
   line-height: 1.5;
   color: var(--ink);
-  transform: rotate(-1deg);
-  transform-origin: left top;
 }
 /* The arrow from the note to the line it is about. */
 .margin-note::before {
@@ -153,16 +154,14 @@ button.link:hover { text-decoration-color: var(--ink); }
 
 /* -- the selection bar -------------------------------------------------- */
 
-.ask-bubble .size { font-size: 12px; }
-.ask-popover { padding: 10px 12px; }
+.selection-bubble .size { font-size: 12px; }
+.selection-panel { padding: 10px 12px; }
 .action-card { display: flex; flex-direction: column; gap: 8px; outline: none; }
 .action-card:focus-visible { outline: 1.5px dashed var(--ink-2); outline-offset: 4px; }
 .action-card .actions-row { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
 .action-card .action { padding: 3px 4px; }
 .action-card .action.proposes { margin-left: 6px; }
 .action-card .action.busy { background: var(--mark-ring) center / 100% 100% no-repeat; }
-.action-card .steer { color: var(--ink-2); }
-.action-card .steer.on { background: var(--mark-ring) center / 100% 100% no-repeat; }
 .action-card .result { margin: 0; }
 .action-card .running { margin: 0; color: var(--ink-2); }
 .action-card .bad { color: var(--red); margin: 0; }
@@ -185,8 +184,9 @@ button.link:hover { text-decoration-color: var(--ink); }
 
 .deltas p { margin: 0; }
 .deltas-head { font-weight: 600; font-size: var(--fs-sm); }
-.deltas ul { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 3px; }
-.delta { display: flex; gap: 10px; align-items: baseline; font-size: var(--fs-sm); }
+.deltas ol { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 3px; }
+.delta { display: flex; gap: 8px; align-items: baseline; font-size: var(--fs-sm); }
+.delta > .delta-n { flex: none; min-width: 1em; font-family: var(--mono); font-size: 11px; color: var(--ink-2); }
 .delta-kind { flex: none; min-width: 7.5em; color: var(--ink-2); }
 .delta-change { min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; }
 .delta-change del { color: var(--diff-old); text-decoration: line-through; }
@@ -198,18 +198,19 @@ button.link:hover { text-decoration-color: var(--ink); }
   margin: 0 6px;
   background: var(--mark-arrow) center / contain no-repeat;
 }
-/* Each kind of change in meaning is drawn differently, so the six stay
-   apart in grey and for colour-blind readers; the word says it as well. */
-.delta.kind-quantifier ins { text-decoration: underline double; text-underline-offset: 3px; }
-.delta.kind-qualifier ins { text-decoration: underline dotted; text-underline-offset: 3px; }
-.delta.kind-comparison ins { text-decoration: underline dashed; text-underline-offset: 3px; }
-.delta.kind-causal ins { text-decoration: underline wavy; text-decoration-color: var(--ink-2); text-underline-offset: 3px; }
-.delta.kind-term ins { text-decoration: underline solid; text-underline-offset: 3px; }
-.delta.kind-novelty ins { padding: 1px 8px; background: var(--mark-ring) center / 100% 100% no-repeat; }
-.delta.kind-novelty .delta-kind { color: var(--ink); font-weight: 600; }
+/* A change in meaning, ringed where it stands in the diff, numbered to its
+   line in the list. One mark for all six kinds: the list names the kind. */
+.proposal-diff mark.delta-ring {
+  color: inherit;
+  background: var(--mark-ring) center / 100% 100% no-repeat;
+  padding: 1px 6px;
+  margin: 0 -2px;
+}
+.proposal-diff .delta-n { font-size: 9px; color: var(--ink-2); margin-left: 1px; }
 
 .action-keys .tiny { padding: 3px 6px; }
 .action-card.stale .stale-banner { margin: 0; color: var(--amber); }
+.action-card .keys-hint { margin: 0; }
 .action-card.stale p { margin: 0; }
 
 /* -- "take to discord" -------------------------------------------------- */
@@ -221,6 +222,9 @@ button.link:hover { text-decoration-color: var(--ink); }
 /* -- the PDF's revision ------------------------------------------------- */
 
 .rev-badge { font-family: var(--mono); font-size: 11px; color: var(--ink-2); white-space: nowrap; }
+/* A routine rebuild: graphite, in the bar, moving nothing. */
+.rebuilding { font-size: var(--fs-sm); color: var(--ink-2); white-space: nowrap; }
+.failure-notice .row { align-items: baseline; flex-wrap: wrap; }
 .rev-badge.unknown { font-family: var(--font); font-size: 12px; }
 
 /* The one loud thing in the pane when it is out of date: the word, in
@@ -343,9 +347,15 @@ button.link:hover { text-decoration-color: var(--ink); }
 .claim .link { font-size: 11px; }
 .claim-none { margin: 6px 0 0 22px; }
 
-.locate-form { display: grid; gap: 6px; padding: 6px 0 6px 22px; }
-.locate-form label { display: grid; gap: 0; }
-.locate-form label > span { font-size: 12px; color: var(--ink-2); }
+.locate-form, .verify-form { display: grid; gap: 6px; padding: 6px 0 6px 22px; }
+.locate-form label, .verify-form label { display: grid; gap: 0; }
+.locate-form label > span, .verify-form label > span { font-size: 12px; color: var(--ink-2); }
+.verify-form .row { align-items: flex-end; }
+.verify-form .registry-pick { flex: none; min-width: 7.5em; }
+.verify-form .registry-pick select { font-size: var(--fs-sm); }
+.verify-form textarea { font-family: var(--mono); font-size: 11px; }
+.fact-problem { padding-left: 22px; overflow-wrap: anywhere; color: var(--ink-2); }
+.fact-problem.refusal { color: var(--red); }
 
 /* -- the dock ----------------------------------------------------------- */
 

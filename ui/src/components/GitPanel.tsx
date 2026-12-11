@@ -65,7 +65,7 @@ export default function GitPanel({ onOpenFile }: { onOpenFile?: (path: string) =
     <>
       {failure}
       <div className="card">
-        <h3>working tree — {status.branch} @ {status.head ?? 'no commits yet'}</h3>
+        <h3>working tree · {status.branch} @ {status.head ?? 'no commits yet'}</h3>
         {status.files.length === 0 ? (
           <div className="muted small">clean.</div>
         ) : (
@@ -124,7 +124,7 @@ export default function GitPanel({ onOpenFile }: { onOpenFile?: (path: string) =
       </div>
 
       <div className="card">
-        <h3>publish — {target}</h3>
+        <h3>publish · {target}</h3>
         <div className="row small" style={{ marginBottom: 8 }}>
           <span className={pub.on_main ? 'muted' : ''} style={{ color: pub.on_main ? undefined : 'var(--del)' }}>
             on {pub.branch}
@@ -158,7 +158,7 @@ export default function GitPanel({ onOpenFile }: { onOpenFile?: (path: string) =
                 )}
               </span>
             ))}
-            . Open each one, keep the text you want, delete the conflict markers and save —
+            . Open each one, keep the text you want, delete the conflict markers and save;
             Continue stages every file that has none left.
             <div className="row" style={{ marginTop: 8 }}>
               <button className="tiny" disabled={busy} onClick={() => act(async () => setSync(await api.rebase('continue')))}>

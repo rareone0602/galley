@@ -14,7 +14,7 @@ import { previewKind } from './components/preview/kinds'
 import { configure, record } from './usage'
 
 // Loaded when first opened: the terminal emulator is a third of a megabyte
-// that a session spent writing never needs.
+// that an afternoon spent writing never needs.
 const TerminalDock = lazy(() => import('./components/TerminalDock'))
 
 /** What the left drawer shows. */
@@ -261,6 +261,15 @@ export default function App() {
     else panel.collapse()
   }
 
+  /* What the evidence drawer re-reads on: a finished build, or a change in
+   * which citations the build calls draft-blocking. Not every save. */
+  const evidenceStamp = buildStatus
+    ? `${buildStatus.pdf_rev ?? ''}|${(buildStatus.problems ?? [])
+        .filter((p) => p.kind === 'unverified_ai_bib')
+        .map((p) => p.key ?? '')
+        .join(',')}`
+    : ''
+
   const repo = config ? (config.paper_repo.split('/').filter(Boolean).slice(-1)[0] ?? 'paper') : 'paper'
   const drawerTabs: { id: Drawer; label: string; title: string }[] = [
     { id: 'outline', label: 'outline', title: 'The open file’s sections' },
@@ -383,7 +392,11 @@ export default function App() {
               </div>
               <div className="drawer-body" hidden={drawer !== 'evidence'}>
                 <div className="scroll">
-                  <EvidencePanel shown={drawerOpen && drawer === 'evidence'} onJump={jumpToSource} />
+                  <EvidencePanel
+                    shown={drawerOpen && drawer === 'evidence'}
+                    stamp={evidenceStamp}
+                    onJump={jumpToSource}
+                  />
                 </div>
               </div>
             </aside>
@@ -530,6 +543,7 @@ export default function App() {
               {config && (
                 <PdfPane
                   branch={reviewing ? (picked?.branch ?? null) : null}
+                  mainTex={config.main_tex}
                   latexdiffAvailable={config.latexdiff}
                   onCollapse={togglePdf}
                   onJump={jumpToSource}

@@ -7,6 +7,7 @@ import {
   type SemanticDelta,
 } from '../../api'
 import { TakeToDiscord } from '../discord'
+import { placeRings, ringed } from './deltaMarks'
 import { wordDiff } from './wordDiff'
 
 /** What applying a proposal came to. */
@@ -43,16 +44,20 @@ type Phase =
 /**
  * The selection bar: four actions on a passage, notes first.
  *
- * Challenge, check citation and typeset never touch the text. Their findings
- * go to the margin, level with the passage, and a clean passage is said to be
- * clean rather than padded out with something to say. Tighten is the one
- * action that proposes new words: it shows what changed, word by word, and
- * separately every change in meaning the backend flagged (a quantifier, a
- * hedge, a causal verb), because a shorter sentence that claims more is not a
- * tighter one.
+ * Challenge, check citation and typeset write notes in the margin and never
+ * touch the text; a clean passage is said to be clean rather than padded out
+ * with something to say. Tighten proposes new words. A proposal shows what
+ * changed, word by word, with every change in meaning the backend flagged (a
+ * quantifier, a hedge, a causal verb) ringed where it stands, because a
+ * shorter sentence that claims more is not a tighter one.
+ *
+ * There is no free-text instruction here: anything that needs a sentence of
+ * explanation belongs in the Discord thread.
  *
  * Keys, from the editor with a passage selected: Alt+C, Alt+K, Alt+T, Alt+W.
- * On a proposal: A accepts, R rejects, E edits, D copies a review link.
+ * A proposal does not take the keyboard when it arrives, so a keystroke meant
+ * for the text cannot accept it. Alt+Enter (or a click) moves to it; then A
+ * accepts, R rejects, E edits and D takes it to Discord.
  */
 export default function SelectionActionBar({
   size,
@@ -71,13 +76,13 @@ export default function SelectionActionBar({
   canEdit: boolean
   /** An action asked for by key from the editor. The nonce is the gesture. */
   autoRun: { action: QuickAction; nonce: number } | null
-  run: (action: QuickAction, instruction: string) => Promise<QuickActionResponse>
+  run: (action: QuickAction) => Promise<QuickActionResponse>
   apply: (response: QuickActionResponse, patch: RevisionPatch, replacement: string) => Promise<ApplyOutcome>
   onClose: () => void
 }) {
   const [state, setState] = useState<Phase>({ phase: 'choose' })
-  const [instruction, setInstruction] = useState('')
-  const [steering, setSteering] = useState(false)
+  /** Whether the proposal has the keyboard, so A, R, E and D reach it. */
+  const [holdsKeys, setHoldsKeys] = useState(false)
   const card = useRef<HTMLDivElement>(null)
   const draftBox = useRef<HTMLTextAreaElement>(null)
   /** Which request is current; an answer to an older one is dropped. */
@@ -98,7 +103,7 @@ export default function SelectionActionBar({
     const mine = ++generation.current
     setState({ phase: 'running', action })
     try {
-      const response = await run(action, instruction.trim())
+      const response = await run(action)
       if (mine !== generation.current || !alive.current) return
       if (response.mode === 'patch' && response.patch) {
         setState({
@@ -127,12 +132,6 @@ export default function SelectionActionBar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoRun?.nonce])
 
-  /* A proposal takes the keyboard, so A, R, E and D reach it rather than the
-   * editor (or Vim) underneath. */
-  const proposalShown = state.phase === 'proposal' && !state.editing
-  useEffect(() => {
-    if (proposalShown) card.current?.focus()
-  }, [proposalShown])
   const editingNow = state.phase === 'proposal' && state.editing
   useEffect(() => {
     if (editingNow) draftBox.current?.focus()
@@ -174,20 +173,35 @@ export default function SelectionActionBar({
     [state],
   )
 
+  const rings = useMemo(
+    () => (state.phase === 'proposal' && pieces ? placeRings(pieces, state.patch.semantic_deltas) : null),
+    [state, pieces],
+  )
+
   if (state.phase === 'proposal') {
     const { patch, response } = state
+    const label = ACTION_INFO[response.action].label
     const unchanged = patch.original.trim() === patch.proposed.trim()
     const deltas = patch.semantic_deltas
+    /* Offsets into the original and the proposal, advanced piece by piece,
+     * so each piece knows which rings fall inside it. */
+    let inOld = 0
+    let inNew = 0
+    const deltaLabel = (kind: SemanticDelta['kind']) => DELTA_LABEL[kind]
     return (
       <div
         ref={card}
-        className="action-card proposal"
+        className={`action-card proposal${holdsKeys ? ' holds-keys' : ''}`}
         tabIndex={-1}
         onKeyDown={onProposalKey}
-        aria-label="Tighten proposal. A accepts, R rejects, E edits, D copies a review link."
+        onFocus={() => setHoldsKeys(true)}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) setHoldsKeys(false)
+        }}
+        aria-label={`${label} proposal. A accepts, R rejects, E edits, D takes it to Discord.`}
       >
         <div className="row card-head">
-          <span className="action-title">tighten</span>
+          <span className="action-title">{label}</span>
           <span className="muted small">
             ll. {response.line_start}–{response.line_end} @ {shortRev(patch.base_rev)}
           </span>
@@ -219,15 +233,18 @@ export default function SelectionActionBar({
           />
         ) : (
           <div className="proposal-diff" aria-live="polite">
-            {pieces?.map((p, i) =>
-              p.kind === 'same' ? (
-                <span key={i}>{p.text}</span>
-              ) : p.kind === 'gone' ? (
-                <del key={i}>{p.text}</del>
-              ) : (
-                <ins key={i}>{p.text}</ins>
-              ),
-            )}
+            {pieces?.map((p, i) => {
+              if (p.kind === 'gone') {
+                const node = <del key={i}>{ringed(p.text, inOld, rings?.before ?? [], deltaLabel)}</del>
+                inOld += p.text.length
+                return node
+              }
+              const content = ringed(p.text, inNew, rings?.after ?? [], deltaLabel)
+              inNew += p.text.length
+              if (p.kind === 'new') return <ins key={i}>{content}</ins>
+              inOld += p.text.length
+              return <span key={i}>{content}</span>
+            })}
           </div>
         )}
 
@@ -239,9 +256,10 @@ export default function SelectionActionBar({
               <p className="deltas-head">
                 {deltas.length === 1 ? '1 change in meaning' : `${deltas.length} changes in meaning`}
               </p>
-              <ul>
+              <ol>
                 {deltas.map((d, i) => (
-                  <li key={i} className={`delta kind-${d.kind}`}>
+                  <li key={i} className="delta">
+                    <span className="delta-n">{i + 1}</span>
                     <span className="delta-kind">{DELTA_LABEL[d.kind]}</span>
                     <span className="delta-change">
                       <del>{d.before || '∅'}</del>
@@ -250,7 +268,7 @@ export default function SelectionActionBar({
                     </span>
                   </li>
                 ))}
-              </ul>
+              </ol>
             </>
           )}
         </section>
@@ -278,9 +296,11 @@ export default function SelectionActionBar({
           <span className="grow" />
           <TakeToDiscord
             anchor={response.discord_anchor}
-            summary={`tighten proposal${deltas.length ? `, ${deltas.length} change${deltas.length === 1 ? '' : 's'} in meaning` : ''}: “${oneLine(patch.proposed, 90)}”`}
+            hint="d"
+            summary={`${label} proposal${deltas.length ? `, ${deltas.length} change${deltas.length === 1 ? '' : 's'} in meaning` : ''}: “${oneLine(patch.proposed, 90)}”`}
           />
         </div>
+        {!holdsKeys && !state.editing && <p className="muted small keys-hint">alt+enter from the text to use the keys.</p>}
       </div>
     )
   }
@@ -297,14 +317,22 @@ export default function SelectionActionBar({
           {state.currentRev ? `; the file is now at ${shortRev(state.currentRev)}` : ''}. {state.detail}
         </p>
         <div className="row card-foot">
-          <button className="tiny primary" onClick={() => void start('tighten')} disabled={disabledWhy !== null}>
+          <button
+            className="tiny primary"
+            onClick={() => void start(state.response.action)}
+            disabled={disabledWhy !== null}
+            title={`Run ${ACTION_INFO[state.response.action].label} again on the passage as it is now`}
+          >
             refresh
           </button>
           <button className="tiny" onClick={onClose}>
             discard
           </button>
           <span className="grow" />
-          <TakeToDiscord anchor={state.response.discord_anchor} summary={`stale tighten proposal: ${state.detail}`} />
+          <TakeToDiscord
+            anchor={state.response.discord_anchor}
+            summary={`stale ${ACTION_INFO[state.response.action].label} proposal: ${state.detail}`}
+          />
         </div>
       </div>
     )
@@ -336,29 +364,7 @@ export default function SelectionActionBar({
             </button>
           )
         })}
-        <button
-          className={`tiny steer${steering ? ' on' : ''}`}
-          onClick={() => setSteering((on) => !on)}
-          title="Add an instruction to the next action"
-        >
-          …
-        </button>
       </div>
-      {steering && (
-        <input
-          autoFocus
-          value={instruction}
-          placeholder="optional: what to look for, or what to keep"
-          aria-label="Instruction for the next action"
-          onChange={(e) => setInstruction(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.stopPropagation()
-              setSteering(false)
-            }
-          }}
-        />
-      )}
       {disabledWhy && <p className="muted small">{disabledWhy}</p>}
       {state.phase === 'running' && (
         <p className="small running" role="status">

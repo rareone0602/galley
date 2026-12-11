@@ -1,7 +1,6 @@
-/* The pieces of the redesigned workbench: the chat, the box you write to an
-   agent in, the delete question, and the one-word save state. Last in the
-   cascade, in the notebook's idiom — quiet words for actions, a pencil box
-   for the one that goes. */
+/* Shared pieces of the workbench: the middle's title, the delete question
+   and the one-word save state, in the notebook's idiom: quiet words for
+   actions, a pencil box for the one that goes. */
 
 /* -- the middle's title, where there is one ---------------------------- */
 .tabs .view-title {

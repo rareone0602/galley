@@ -5,8 +5,8 @@ import { type SaveStatus, bufferFor, updateBuffer } from './buffers'
 /* Typing is saving.
  *
  * There is no Save button to forget. What you type is written to disk a moment
- * after you stop, and at once when you leave the file, the tab or the page —
- * so the file on disk, the PDF built from it and the copy an agent starts from
+ * after you stop, and at once when you leave the file, the tab or the page,
+ * so the file on disk, the PDF built from it and the text a quick action reads
  * are always the text on your screen. A Save button made those three quietly
  * differ, and the difference only showed when you went looking for a change
  * that was not there.
@@ -17,8 +17,8 @@ import { type SaveStatus, bufferFor, updateBuffer } from './buffers'
  * and nothing more is written until you say.
  *
  * Module-level, like the buffers, because a write must still land after the
- * editor that started it has gone: you typed, and opened a chat within the
- * second.
+ * editor that started it has gone: you typed, and opened the git tab within
+ * the second.
  */
 
 /** How long after the last keystroke the file is written. */
