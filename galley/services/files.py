@@ -613,30 +613,46 @@ class _FileVersion:
     info: os.stat_result
     data: bytes
 
-    def matches(self, directory: int, name: str) -> bool:
+    def matching_stat(
+        self, directory: int, name: str, *, expected: os.stat_result | None = None,
+    ) -> os.stat_result | None:
+        # The first check accepts the ctime change from exchange. Later checks
+        # also compare ctime against the stat observed after exchange.
+        baseline = self.info if expected is None else expected
+        include_ctime = expected is not None
         try:
             named = os.stat(name, dir_fd=directory, follow_symlinks=False)
-            # An exchange changes ctime even when the inode and bytes are identical.
-            if _file_signature(named, include_ctime=False) != _file_signature(self.info, include_ctime=False):
-                return False
-            return (
+            signature = _file_signature(baseline, include_ctime=include_ctime)
+            if _file_signature(named, include_ctime=include_ctime) != signature:
+                return None
+            if (
                 os.pread(self.descriptor, len(self.data) + 1, 0) == self.data
                 and _file_signature(os.fstat(self.descriptor)) == _file_signature(named)
                 and _file_signature(os.stat(name, dir_fd=directory, follow_symlinks=False)) == _file_signature(named)
-            )
+            ):
+                return named
         except OSError:
-            return False
+            return None
+        return None
 
 
 def _restore_exchange(directory: int, name: str, temporary: str, staged: _FileVersion) -> bool:
-    if not staged.matches(directory, name):
+    if staged.matching_stat(directory, name) is None:
         return False
     try:
         _exchange_at(directory, temporary, name)
     except (OSError, Refused):
         return False
     # An editor may have saved after the check above. Keep that copy as well.
-    return staged.matches(directory, temporary)
+    if staged.matching_stat(directory, temporary) is None:
+        return False
+    try:
+        os.unlink(temporary, dir_fd=directory)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    return True
 
 
 def _replace_at(
@@ -665,16 +681,19 @@ def _replace_at(
                     discard = True
                     raise
                 try:
-                    if not original.matches(directory, temporary):
+                    displaced = original.matching_stat(directory, temporary)
+                    if displaced is None:
                         raise _ConcurrentEdit
                     if check_published is not None:
                         check_published(staged)
+                    if original.matching_stat(directory, temporary, expected=displaced) is None:
+                        raise _ConcurrentEdit
+                    os.unlink(temporary, dir_fd=directory)
                 except BaseException as exc:
-                    discard = _restore_exchange(directory, name, temporary, staged)
+                    restored = _restore_exchange(directory, name, temporary, staged)
                     if isinstance(exc, (_ConcurrentEdit, OSError)):
-                        raise _ConcurrentEdit(None if discard else temporary) from exc
+                        raise _ConcurrentEdit(None if restored else temporary) from exc
                     raise
-                discard = True
             elif exclusive:
                 os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
             else:
@@ -762,7 +781,7 @@ def _write_path(repo: Path, rel: str) -> Path:
 def _file_signature(info: os.stat_result | None, *, include_ctime: bool = True) -> tuple[int, ...] | None:
     if info is None:
         return None
-    signature = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    signature = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_mtime_ns, info.st_size)
     return (*signature, info.st_ctime_ns) if include_ctime else signature
 
 

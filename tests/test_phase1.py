@@ -341,7 +341,7 @@ def test_patch_rolls_back_if_the_parent_moves_during_exchange(client, paper_repo
     request = _patch(client, "sections/notes.tex")
     moved = paper_repo / "moved-sections"
     exchange_at = files._exchange_at
-    matches = files._FileVersion.matches
+    matching_stat = files._FileVersion.matching_stat
 
     def swap_parent():
         parent.rename(moved)
@@ -353,8 +353,8 @@ def test_patch_rolls_back_if_the_parent_moves_during_exchange(client, paper_repo
             swap_parent()
         exchange_at(directory, first, second)
 
-    def match_with_parent_swap(version, directory, name):
-        matched = matches(version, directory, name)
+    def match_with_parent_swap(version, directory, name, **kwargs):
+        matched = matching_stat(version, directory, name, **kwargs)
         if not moved.exists():
             swap_parent()
         return matched
@@ -362,7 +362,7 @@ def test_patch_rolls_back_if_the_parent_moves_during_exchange(client, paper_repo
     if swap_at == "before_exchange":
         monkeypatch.setattr(files, "_exchange_at", exchange_with_parent_swap)
     else:
-        monkeypatch.setattr(files._FileVersion, "matches", match_with_parent_swap)
+        monkeypatch.setattr(files._FileVersion, "matching_stat", match_with_parent_swap)
 
     response = client.post("/api/files/patch", json=request)
     assert response.status_code == 409, response.text
@@ -443,6 +443,50 @@ def test_patch_rolls_back_if_result_revision_cannot_be_read(client, paper_repo, 
     }
     assert path.read_text() == original
     assert not list(paper_repo.glob(".galley-upload-*"))
+
+
+@pytest.mark.parametrize("save", ["content", "metadata", "both_files"])
+def test_patch_preserves_editor_writes_to_displaced_fd_during_result_revision(client, paper_repo, monkeypatch, save):
+    path = paper_repo / "notes.tex"
+    original = b"original\n"
+    path.write_bytes(original)
+    path.chmod(0o600)
+    request = _patch(client, path.name)
+    stamp = revision.stamp
+    author_text = b"authored\n"
+    other_text = b"Another editor's save\n"
+
+    with path.open("r+b", buffering=0) as editor:
+        def finish_save_during_revision(repo):
+            if path.read_bytes() == b"replacement\n":
+                info = os.fstat(editor.fileno())
+                assert not os.path.samestat(info, path.stat())
+                if save == "metadata":
+                    os.fchmod(editor.fileno(), 0o640)
+                else:
+                    editor.write(author_text)
+                    os.utime(editor.fileno(), ns=(info.st_atime_ns, info.st_mtime_ns))
+                if save == "both_files":
+                    incoming = path.with_suffix(".swap")
+                    incoming.write_bytes(other_text)
+                    incoming.replace(path)
+            return stamp(repo)
+
+        monkeypatch.setattr(revision, "stamp", finish_save_during_revision)
+        response = client.post("/api/files/patch", json=request)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["current_fingerprint"] == files.digest(path.read_bytes().decode())
+    assert response.json()["current_rev"] == stamp(paper_repo)
+    copies = list(paper_repo.glob(".galley-upload-*.conflict"))
+    if save == "both_files":
+        copy, = copies
+        assert path.read_bytes() == other_text and copy.read_bytes() == author_text
+        assert copy.name in response.json()["detail"]
+    else:
+        assert path.read_bytes() == (original if save == "metadata" else author_text)
+        assert path.stat().st_mode & 0o777 == (0o640 if save == "metadata" else 0o600)
+        assert not copies
 
 
 @pytest.mark.parametrize("operation", ["patch", "save"])

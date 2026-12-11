@@ -133,8 +133,8 @@ def test_claim_and_version_edits_reopen_confirmation(evidence):
 @pytest.mark.parametrize(("registry", "identifier", "resolved", "record"), [
     ("arxiv", "arXiv:2410.12345", "2410.12345v2", r"A \& B"),
     ("dblp", "DBLP:conf/test/Author24", "conf/test/Author24", "@inproceedings{DBLP:conf/test/Author24,"),
-    ("crossref", "https://doi.org/10.1234/example?ref=paper#abstract", "10.1234/example", CROSSREF),
-    ("dblp", "https://dblp.org/rec/conf/test/Author24.bib?view=full#record", "conf/test/Author24", "@inproceedings{"),
+    ("crossref", "https://doi.org:443/10.1234/example?ref=paper#abstract", "10.1234/example", CROSSREF),
+    ("dblp", "https://dblp.org:443/rec/conf/test/Author24.bib?view=full#record", "conf/test/Author24", "@inproceedings{"),
 ])
 def test_registries_pin_the_returned_identity(evidence, registry, identifier, resolved, record):
     client, _ = evidence
@@ -241,6 +241,9 @@ def test_arxiv_verification_checks_every_identifier(evidence, paper_repo, doi, e
     "https://arxiv.org/e-print/2410.12345v1?download=1#source",
     "https://arxiv.org/format/2410.12345v1#formats",
     "https://arxiv.org/ps/2410.12345v1.ps#page=2",
+    "https://arxiv.org:443/html/2410.12345v1#S2",
+    "http://www.arxiv.org:80/abs/2410.12345v1?context=cs",
+    "https://export.arxiv.org:443/pdf/2410.12345v1.pdf#page=2",
 ])
 def test_arxiv_urls_keep_the_exact_version_with_queries_and_fragments(evidence, paper_repo, origin, url):
     client, urls = evidence
@@ -299,7 +302,7 @@ def test_matching_doi_cannot_verify_an_uncorroborated_arxiv_identifier(evidence,
 @pytest.mark.parametrize(("registry", "identifier", "bib_fields", "matching_title"), [
     ("crossref", "10.1234/example", "doi={10.1234/example}", "{MEASURED} -- result!"),
     ("arxiv", "2410.12345", "eprint={2410.12345}", "{A} -- B!"),
-    ("dblp", "conf/test/Author24", "url={https://dblp.org/rec/conf/test/Author24}", "{MEASURED} -- result!"),
+    ("dblp", "conf/test/Author24", "url={https://dblp.org:443/rec/conf/test/Author24}", "{MEASURED} -- result!"),
 ])
 def test_matching_registry_identifiers_cannot_verify_unrelated_titles(
     evidence, paper_repo, registry, identifier, bib_fields, matching_title,

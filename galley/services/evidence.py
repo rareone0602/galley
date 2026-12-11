@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal, Self
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from xml.etree import ElementTree
 
 import httpx
@@ -139,41 +139,51 @@ def fetch_registry(url: str) -> str:
 
 _DOI = re.compile(r"10\.\d{4,9}/\S+", re.IGNORECASE)
 _ARXIV = re.compile(r"(?:\d{4}\.\d{4,5}|[A-Za-z][\w.-]*/\d{7})(?:v[1-9]\d*)?")
-_ARXIV_PREFIX = re.compile(
-    r"^(?:https?://arxiv\.org/(?P<route>abs|pdf|html|src|e-print|format|ps)/|arxiv:\s*)", re.I,
-)
+_ARXIV_PATH = re.compile(r"^/(?P<route>abs|pdf|html|src|e-print|format|ps)/", re.I)
 _ARXIV_VERSION = re.compile(r"v\d+$")
 _DBLP = re.compile(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)+")
-_DBLP_PREFIX = re.compile(r"^(?:https?://dblp\.org/rec/|DBLP:)", re.I)
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _ARXIV_ATOM = "{http://arxiv.org/schemas/atom}"
 
 
-def _strip_url_suffix(text: str) -> str:
-    text = text.strip()
-    if text.lower().startswith(("https://", "http://")):
-        # BibTeX values can escape the fragment delimiter.
-        return re.split(r"\\?[?#]", text, maxsplit=1)[0]
-    return text
+def _url_path(text: str, hosts: tuple[str, ...]) -> str | None:
+    try:
+        # BibTeX values can escape URL delimiters.
+        parsed = urlsplit(re.sub(r"\\([?#])", r"\1", text))
+    except ValueError:
+        return None
+    if parsed.scheme in ("http", "https") and parsed.hostname in hosts:
+        return parsed.path
+    return None
 
 
 def _doi(text: str) -> str:
-    identifier = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", _strip_url_suffix(text), flags=re.I)
+    text = text.strip()
+    path = _url_path(text, ("doi.org", "dx.doi.org"))
+    identifier = path.removeprefix("/") if path is not None else re.sub(r"^doi:\s*", "", text, flags=re.I)
     return re.sub(r"\\([&%#_${}])", r"\1", identifier).lower()
 
 
 def _arxiv_id(text: str) -> str:
-    text = _strip_url_suffix(text)
-    prefix = _ARXIV_PREFIX.match(text)
+    text = text.strip()
+    path = _url_path(text, ("arxiv.org", "www.arxiv.org", "export.arxiv.org"))
+    if path is None:
+        return re.sub(r"^arxiv:\s*", "", text, flags=re.I)
+    prefix = _ARXIV_PATH.match(path)
     if prefix is None:
         return text
-    identifier = text[prefix.end():]
-    route = (prefix["route"] or "").lower()
+    identifier = path[prefix.end():]
+    route = prefix["route"].lower()
     return identifier.removesuffix(f".{route}") if route in ("pdf", "html", "ps") else identifier
 
 
 def _dblp_id(text: str) -> str:
-    return _DBLP_PREFIX.sub("", _strip_url_suffix(text)).removesuffix(".bib").removesuffix(".html")
+    text = text.strip()
+    path = _url_path(text, ("dblp.org",))
+    identifier = path[5:] if path is not None and path.lower().startswith("/rec/") else re.sub(
+        r"^dblp:", "", text, flags=re.I,
+    )
+    return identifier.removesuffix(".bib").removesuffix(".html")
 
 
 def _bib_value(text: str) -> str:
@@ -382,7 +392,7 @@ def _record_identifiers(record: BibEntry) -> Iterator[tuple[Registry, str]]:
     if record.key.lower().startswith("arxiv:") and _ARXIV.fullmatch(arxiv := _arxiv_id(record.key)):
         yield "arxiv", arxiv
     for raw in (record.key, url):
-        if _DBLP_PREFIX.match(raw) and _DBLP.fullmatch(dblp := _dblp_id(raw)):
+        if raw.lower().startswith(("dblp:", "http://", "https://")) and _DBLP.fullmatch(dblp := _dblp_id(raw)):
             yield "dblp", dblp
 
 
