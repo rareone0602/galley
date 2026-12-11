@@ -48,7 +48,9 @@ export type FileBuffer = {
    *  when you leave it, and when the editor is taken down. */
   state: EditorState
   /** The text this buffer was based on — the last thing read from or written
-   *  to disk. Dirtiness is measured against it, not against the first load. */
+   *  to disk. Dirtiness is measured against it, not against the first load.
+   *  Kept as the disk has it, line breaks and all, because the write guard
+   *  fingerprints it; compare it with the editor through `sameText`. */
   saved: string
   /** A newer text found on disk under an unsaved buffer, kept so the bar's
    *  Reload has something to put in. Null when the two agree. */

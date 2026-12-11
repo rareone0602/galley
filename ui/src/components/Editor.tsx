@@ -46,6 +46,7 @@ import { paperAnchor, useRepo } from './discord'
 import MarginLane from './editor/MarginLane'
 import SelectionActionBar, { type ApplyOutcome } from './editor/SelectionActionBar'
 import { attach, flush, schedule } from './editor/autosave'
+import { asEditorText, diskChanges, sameText } from './editor/diskText'
 import {
   type AnchoredNote,
   type MarginState,
@@ -531,7 +532,7 @@ export default function Editor({
               if (rel) pushText(rel, update.state.doc.toString(), PUSH_DELAY)
               const buffer = rel ? bufferFor(rel) : undefined
               if (rel && buffer) {
-                const dirty = update.state.doc.toString() !== buffer.saved
+                const dirty = !sameText(update.state.doc.toString(), buffer.saved)
                 if (dirty !== buffer.status.dirty) {
                   const next = { ...buffer.status, dirty }
                   updateBuffer(rel, { status: next })
@@ -689,8 +690,11 @@ export default function Editor({
         return
       }
       setFile(body)
-      if (disk === remembered.saved) {
-        updateBuffer(rel, { meta: body })
+      if (sameText(asEditorText(remembered.saved), disk)) {
+        // The same text, though perhaps not the same bytes (a file's line
+        // breaks rewritten): the disk's bytes are what the next write is
+        // guarded against.
+        updateBuffer(rel, { saved: disk, meta: body })
         setStatus(remembered.status)
         return
       }
@@ -699,11 +703,12 @@ export default function Editor({
         // a file that agrees with disk rather than a moment of false dirt.
         const status = { ...remembered.status, dirty: false, changedOnDisk: false }
         updateBuffer(rel, { saved: disk, diskText: null, status, meta: body })
-        // Only the stretch that differs is replaced, so the cursor and a
-        // selected passage outside it stay on the same words. A quick action
-        // refreshed after the file moved reads that selection again.
+        // Only what differs is replaced, hunk by hunk in one transaction, so
+        // the cursor and a selected passage between the edits stay on the
+        // same words. A quick action refreshed after the file moved reads
+        // that selection again.
         v.dispatch({
-          changes: splice(v.state.doc.toString(), disk),
+          changes: diskChanges(v.state.doc.toString(), disk),
           effects: editable.current.reconfigure(EditorView.editable.of(body.editable)),
           annotations: [
             // Undo should not reach back into a version of the file that is
@@ -826,7 +831,7 @@ export default function Editor({
     const next = { ...buffer.status, dirty: false, changedOnDisk: false, failed: null }
     updateBuffer(rel, { saved: buffer.diskText, diskText: null, status: next })
     v.dispatch({
-      changes: { from: 0, to: v.state.doc.length, insert: buffer.diskText },
+      changes: diskChanges(v.state.doc.toString(), buffer.diskText),
       annotations: RELOADING.of(true),
     })
     updateBuffer(rel, { state: v.state })
@@ -961,7 +966,7 @@ export default function Editor({
     const status = { ...kept.status, dirty: false, changedOnDisk: false, failed: null }
     updateBuffer(rel, { saved: disk, diskText: null, status, meta: body })
     v.dispatch({
-      changes: splice(v.state.doc.toString(), disk),
+      changes: diskChanges(v.state.doc.toString(), disk),
       // Not typed by you, so not a change to save; but in the history, so
       // Ctrl+Z takes the proposal back out (and that undo is then saved).
       annotations: RELOADING.of(true),
@@ -971,7 +976,7 @@ export default function Editor({
     setFile(body)
     setStatus(status)
     reportDirty.current(rel, false)
-    pushText(rel, disk)
+    pushText(rel, asEditorText(disk))
   }
 
   /** Apply an accepted proposal through the revision-pinned patch route. */
@@ -1221,21 +1226,6 @@ export default function Editor({
       </div>
     </div>
   )
-}
-
-/** The one change that turns `now` into `next`: everything between their
- *  common start and common end. */
-function splice(now: string, next: string): { from: number; to: number; insert: string } {
-  let head = 0
-  while (head < now.length && head < next.length && now[head] === next[head]) head++
-  let tail = 0
-  while (
-    tail < now.length - head &&
-    tail < next.length - head &&
-    now[now.length - 1 - tail] === next[next.length - 1 - tail]
-  )
-    tail++
-  return { from: head, to: now.length - tail, insert: next.slice(head, next.length - tail) }
 }
 
 /** Whether a file is open but cannot be written. */
