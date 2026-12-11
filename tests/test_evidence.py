@@ -36,6 +36,8 @@ def evidence(config):
         if "api.crossref.org" in url:
             return CROSSREF
         if "export.arxiv.org" in url:
+            if url.endswith("?id_list=2410.12345v1"):
+                return ARXIV.replace("2410.12345v2", "2410.12345v1")
             return ARXIV
         if "dblp.org" in url:
             return DBLP
@@ -234,6 +236,11 @@ def test_arxiv_verification_checks_every_identifier(evidence, paper_repo, doi, e
     "https://arxiv.org/pdf/2410.12345v1.pdf#page=2",
     r"https://arxiv.org/pdf/2410.12345v1.pdf\#page=2",
     "https://arxiv.org/abs/2410.12345v1?context=cs#details",
+    "https://arxiv.org/html/2410.12345v1#S2",
+    "https://arxiv.org/src/2410.12345v1?download=1",
+    "https://arxiv.org/e-print/2410.12345v1?download=1#source",
+    "https://arxiv.org/format/2410.12345v1#formats",
+    "https://arxiv.org/ps/2410.12345v1.ps#page=2",
 ])
 def test_arxiv_urls_keep_the_exact_version_with_queries_and_fragments(evidence, paper_repo, origin, url):
     client, urls = evidence
@@ -251,6 +258,32 @@ def test_arxiv_urls_keep_the_exact_version_with_queries_and_fragments(evidence, 
     assert answer.status_code == 200, answer.text
     assert answer.json()["resolved_id"] == "2410.12345v2"
     assert urls == ["https://export.arxiv.org/api/query?id_list=2410.12345v2"] * 2
+
+
+@pytest.mark.parametrize("url", [
+    "https://arxiv.org/pdf/2410.12345v1.pdf",
+    "https://arxiv.org/html/2410.12345v1#S2",
+])
+def test_verify_by_key_prefers_the_exact_arxiv_version(evidence, paper_repo, url):
+    client, urls = evidence
+    (paper_repo / "references.bib").write_text(
+        rf"@misc{{measured,title={{A \& B}},eprint={{2410.12345}},url={{{url}}}}}"
+    )
+    answer = client.post("/api/evidence/verify", json={"bib_key": "measured"})
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["record_verified"] and answer.json()["resolved_id"] == "2410.12345v1"
+    assert urls == ["https://export.arxiv.org/api/query?id_list=2410.12345v1"]
+
+
+@pytest.mark.parametrize("eprint", ["2410.12345v2", "2410.54321"])
+def test_verify_by_key_refuses_conflicting_arxiv_identifiers(evidence, paper_repo, eprint):
+    client, urls = evidence
+    (paper_repo / "references.bib").write_text(
+        rf"@misc{{measured,title={{A \& B}},eprint={{{eprint}}},url={{https://arxiv.org/pdf/2410.12345v1.pdf}}}}"
+    )
+    answer = client.post("/api/evidence/verify", json={"bib_key": "measured"})
+    assert answer.status_code == 409, answer.text
+    assert not urls
 
 
 def test_matching_doi_cannot_verify_an_uncorroborated_arxiv_identifier(evidence, paper_repo):

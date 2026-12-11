@@ -139,7 +139,9 @@ def fetch_registry(url: str) -> str:
 
 _DOI = re.compile(r"10\.\d{4,9}/\S+", re.IGNORECASE)
 _ARXIV = re.compile(r"(?:\d{4}\.\d{4,5}|[A-Za-z][\w.-]*/\d{7})(?:v[1-9]\d*)?")
-_ARXIV_PREFIX = re.compile(r"^(?:https?://arxiv\.org/(?:abs|pdf)/|arxiv:\s*)", re.I)
+_ARXIV_PREFIX = re.compile(
+    r"^(?:https?://arxiv\.org/(?P<route>abs|pdf|html|src|e-print|format|ps)/|arxiv:\s*)", re.I,
+)
 _ARXIV_VERSION = re.compile(r"v\d+$")
 _DBLP = re.compile(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)+")
 _DBLP_PREFIX = re.compile(r"^(?:https?://dblp\.org/rec/|DBLP:)", re.I)
@@ -162,9 +164,12 @@ def _doi(text: str) -> str:
 
 def _arxiv_id(text: str) -> str:
     text = _strip_url_suffix(text)
-    if text.lower().startswith(("https://arxiv.org/pdf/", "http://arxiv.org/pdf/")):
-        text = text.removesuffix(".pdf")
-    return _ARXIV_PREFIX.sub("", text)
+    prefix = _ARXIV_PREFIX.match(text)
+    if prefix is None:
+        return text
+    identifier = text[prefix.end():]
+    route = (prefix["route"] or "").lower()
+    return identifier.removesuffix(f".{route}") if route in ("pdf", "html", "ps") else identifier
 
 
 def _dblp_id(text: str) -> str:
@@ -382,9 +387,23 @@ def _record_identifiers(record: BibEntry) -> Iterator[tuple[Registry, str]]:
 
 
 def _infer_registry(records: list[BibEntry]) -> tuple[Registry, str] | None:
-    choices = {
-        choice for record in records if (choice := next(_record_identifiers(record), None)) is not None
-    }
+    choices: set[tuple[Registry, str]] = set()
+    for record in records:
+        identifiers = _record_identifiers(record)
+        preferred = next(identifiers, None)
+        if preferred is None:
+            continue
+        choices.add(preferred)
+        if preferred[0] == "arxiv":
+            choices.update(choice for choice in identifiers if choice[0] == "arxiv")
+
+    # A versioned ID subsumes its own base ID. Different bases and versions
+    # remain separate choices and require an explicit lookup.
+    for registry, identifier in tuple(choices):
+        if registry == "arxiv":
+            base = _ARXIV_VERSION.sub("", identifier)
+            if base != identifier:
+                choices.discard((registry, base))
     return next(iter(choices)) if len(choices) == 1 else None
 
 

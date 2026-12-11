@@ -790,7 +790,11 @@ class _EditTarget:
     original: bytes
     limit: int | None
 
-    def replace(self, data: bytes, resolve_again: Callable[[], Path]) -> None:
+    def replace(
+        self, data: bytes, resolve_again: Callable[[], Path], *, read_revision: Callable[[], str] | None = None,
+    ) -> str | None:
+        new_rev: str | None = None
+
         def check_path(expected: os.stat_result | None, *, include_ctime: bool = True) -> None:
             try:
                 with _parent_fd(self.path) as fresh:
@@ -822,6 +826,10 @@ class _EditTarget:
             check_path(self.info)
 
         def check_published(staged: _FileVersion) -> None:
+            nonlocal new_rev
+            # Keep the original file available until the result revision is readable.
+            if read_revision is not None:
+                new_rev = read_revision()
             # The exchange can succeed through a directory FD after its path moves.
             check_path(staged.info, include_ctime=False)
 
@@ -834,6 +842,7 @@ class _EditTarget:
             self.parent, self.path.name, data, mode, check=check, check_published=check_published,
             exclusive=self.info is None, original=original,
         )
+        return new_rev
 
 
 @contextmanager
@@ -920,7 +929,10 @@ def apply_patch(repo: Path, request: PatchApplyRequest) -> PatchApplyResponse:
                 ending = re.search(r"\r\n|\r|\n", original + after + before)
                 replacement = normalize_lines(request.replacement).replace("\n", ending[0] if ending else "\n")
                 result = before + replacement + after
-                edit.replace(result.encode(), lambda: _write_path(repo, request.path))
+                new_rev = edit.replace(
+                    result.encode(), lambda: _write_path(repo, request.path), read_revision=lambda: revision.stamp(repo),
+                )
+                assert new_rev is not None
         except (_ConcurrentEdit, _UnsafeWritePath, FileNotFoundError, IndexError) as exc:
             current = ""
             try:
@@ -934,4 +946,4 @@ def apply_patch(repo: Path, request: PatchApplyRequest) -> PatchApplyResponse:
                 current_rev = ""
             hint = exc.recovery_hint if isinstance(exc, _ConcurrentEdit) else ""
             raise StalePatch(current_rev, digest(current), hint) from exc
-        return PatchApplyResponse(new_rev=revision.stamp(repo), new_fingerprint=digest(result))
+        return PatchApplyResponse(new_rev=new_rev, new_fingerprint=digest(result))

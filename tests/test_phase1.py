@@ -249,8 +249,13 @@ def test_patch_preserves_crlf_and_serializes_competing_requests(client, paper_re
     with ThreadPoolExecutor(2) as pool:
         replies = list(pool.map(lambda _: client.post("/api/files/patch", json=request), range(2)))
     assert sorted(reply.status_code for reply in replies) == [200, 409]
-    assert path.read_bytes() == b"first\r\nsecond\r\nkeep\r\n"
+    result = b"first\r\nsecond\r\nkeep\r\n"
+    assert path.read_bytes() == result
     assert path.stat().st_mode & 0o777 == 0o640
+    success, = (reply for reply in replies if reply.status_code == 200)
+    assert success.json() == {
+        "ok": True, "new_rev": revision.stamp(paper_repo), "new_fingerprint": files.digest(result.decode()),
+    }
 
 
 def _before_final_write_check(monkeypatch, redirect):
@@ -412,6 +417,31 @@ def test_patch_rolls_back_if_destination_verification_raises(client, paper_repo,
             client.post("/api/files/patch", json=request)
 
     assert denied and path.read_text() == original
+    assert not list(paper_repo.glob(".galley-upload-*"))
+
+
+@pytest.mark.parametrize("error", [PermissionError, OSError])
+def test_patch_rolls_back_if_result_revision_cannot_be_read(client, paper_repo, monkeypatch, error):
+    path = paper_repo / "notes.tex"
+    original = "original\n"
+    path.write_text(original)
+    request = _patch(client, path.name)
+    stamp = revision.stamp
+
+    def fail_when_replacement_is_live(repo):
+        if path.read_text() == "replacement\n":
+            raise error("result revision unavailable")
+        return stamp(repo)
+
+    monkeypatch.setattr(revision, "stamp", fail_when_replacement_is_live)
+    response = client.post("/api/files/patch", json=request)
+    assert response.status_code == 409, response.text
+    assert response.json() == {
+        "detail": "The revision, file, or selected lines changed. Reload before applying.",
+        "current_rev": request["base_rev"],
+        "current_fingerprint": files.digest(original),
+    }
+    assert path.read_text() == original
     assert not list(paper_repo.glob(".galley-upload-*"))
 
 
