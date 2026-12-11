@@ -299,11 +299,74 @@ function trimmed(old: string, insert: string, from: number): Change | null {
   return { from: from + pre, to: from + old.length - post, insert: insert.slice(pre, insert.length - post) }
 }
 
+/** Past this many cells (characters of one side times the other) a changed
+ *  run is not searched for a shared middle, only trimmed at its ends: words
+ *  are short, and the search is quadratic. As in `wordDiff`. */
+const MAX_CELLS = 400_000
+
+/** Whether a stretch two rewritten words share is the same word part and not
+ *  a letter or two in common by chance: three letters ("the", the
+ *  "temperature" in "\oldtemperatureavg"), or four characters of anything.
+ *  "it" and "them" share a "t", which is not kept. */
+function worthKeeping(shared: string[]): boolean {
+  return shared.length >= 4 || (shared.length >= 3 && shared.every((ch) => /\p{L}/u.test(ch)))
+}
+
+/** The longest stretch `old` and `insert` share, as UTF-16 offsets into each
+ *  and its length, if `worthKeeping`; by code point, so never half a pair. */
+function sharedMiddle(old: string, insert: string): { i: number; j: number; length: number } | null {
+  const a = Array.from(old)
+  const b = Array.from(insert)
+  if (a.length === 0 || b.length === 0 || a.length * b.length > MAX_CELLS) return null
+  // Longest common substring, one row of the table at a time.
+  const row = new Int32Array(b.length + 1)
+  let best = 0
+  let endA = 0
+  let endB = 0
+  for (let x = 1; x <= a.length; x++) {
+    let diagonal = 0
+    for (let y = 1; y <= b.length; y++) {
+      const above = row[y] ?? 0
+      const run = a[x - 1] === b[y - 1] ? diagonal + 1 : 0
+      row[y] = run
+      diagonal = above
+      if (run > best) {
+        best = run
+        endA = x
+        endB = y
+      }
+    }
+  }
+  if (!worthKeeping(a.slice(endA - best, endA))) return null
+  const sa = offsets(a)
+  const sb = offsets(b)
+  const i = sa[endA - best] ?? 0
+  return { i, j: sb[endB - best] ?? 0, length: (sa[endA] ?? 0) - i }
+}
+
+/** A changed run, `old` at `from` becoming `insert`, kept around the longest
+ *  stretch the two share when it is `worthKeeping`, and the same again on
+ *  each side of it; what is left is trimmed at its ends. So "temperature"
+ *  stays put when "\oldtemperatureavg" becomes "\newtemperaturemax", one
+ *  token each with no boundary to cut at. */
+function aroundShared(old: string, insert: string, from: number, out: Change[]): void {
+  const shared = sharedMiddle(old, insert)
+  if (!shared) {
+    const change = trimmed(old, insert, from)
+    if (change) out.push(change)
+    return
+  }
+  const { i, j, length } = shared
+  aroundShared(old.slice(0, i), insert.slice(0, j), from, out)
+  aroundShared(old.slice(i + length), insert.slice(j + length), from + i + length, out)
+}
+
 /** The changes inside one changed stretch of lines, `old` at `from` becoming
- *  `insert`: a diff of words and parts of words (TOKEN), each changed run then
- *  trimmed to the characters that differ. What the edit left alone is not
- *  replaced, even on a line, or in an identifier, it changed on both sides. Past MAX_EDITS word edits the
- *  stretch is one change, trimmed at its ends. */
+ *  `insert`: a diff of words and parts of words (TOKEN), then each changed
+ *  run kept around what its two sides share (`aroundShared`) and trimmed to
+ *  the characters that differ. What the edit left alone is not replaced,
+ *  even on a line, in an identifier or in a word it changed on both sides.
+ *  Past MAX_EDITS word edits the stretch is one run. */
 function refine(old: string, insert: string, from: number, out: Change[]): void {
   const a = tokens(old)
   const b = tokens(insert)
@@ -315,8 +378,7 @@ function refine(old: string, insert: string, from: number, out: Change[]): void 
   for (const [mi, mj] of [...matches, [a.length, b.length] as Match]) {
     if (mi > i || mj > j) {
       const oldFrom = sa[i] ?? 0
-      const change = trimmed(old.slice(oldFrom, sa[mi]), insert.slice(sb[j], sb[mj]), from + oldFrom)
-      if (change) out.push(change)
+      aroundShared(old.slice(oldFrom, sa[mi]), insert.slice(sb[j], sb[mj]), from + oldFrom, out)
     }
     i = mi + 1
     j = mj + 1
@@ -326,10 +388,11 @@ function refine(old: string, insert: string, from: number, out: Change[]): void 
 /**
  * The changes that turn the editor's text into what is on disk, as several
  * small ones rather than one: a line-level diff, then a word-level diff inside
- * each changed stretch of lines, each changed run trimmed to the characters
- * that differ. Dispatched together in one transaction, they move a selection
- * or cursor that sits between them onto the same words, which one splice from
- * the first difference to the last does not, on one line or across many.
+ * each changed stretch of lines, each changed run then kept around what its
+ * two sides share and trimmed to the characters that differ. Dispatched
+ * together in one transaction, they move a selection or cursor that sits
+ * between them onto the same words, which one splice from the first
+ * difference to the last does not, on one line or across many.
  *
  * `disk` may have any line breaks; the changes are in the editor's offsets.
  */
