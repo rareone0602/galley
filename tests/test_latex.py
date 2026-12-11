@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 
 import pytest
 
@@ -165,6 +166,57 @@ def test_a_review_with_no_changed_tex_says_so(tmp_path) -> None:
     result = latex.latexdiff_pdf(tmp_path, tmp_path, "main.tex", tmp_path / "out", changed=[])
     assert not result.ok
     assert "nothing to mark up" in result.problems[0].message
+
+
+@pytest.mark.parametrize("driver_path", ["absolute", "parent", "linked-directory", "linked-root"])
+def test_marked_review_cannot_insert_a_preamble_into_a_driver_outside_scratch(
+    tmp_path, monkeypatch, driver_path,
+) -> None:
+    accepted, proposed = tmp_path / "accepted", tmp_path / "proposed"
+    accepted.mkdir()
+    proposed.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    driver = outside / "driver.tex"
+    driver.write_text(MINIMAL)
+    main = accepted / "main.tex"
+    if driver_path == "linked-root":
+        main.symlink_to(driver)
+    else:
+        include = str(driver.with_suffix(""))
+        if driver_path == "parent":
+            include = "../../outside/driver"
+        elif driver_path == "linked-directory":
+            (accepted / "linked").symlink_to(outside, target_is_directory=True)
+            include = "linked/driver"
+        main.write_text(r"\input{" + include + "}\n")
+    (accepted / "body.tex").write_text("Before.\n")
+    (proposed / "body.tex").write_text("After.\n")
+    monkeypatch.setattr(latex, "latexdiff_available", lambda: True)
+    monkeypatch.setattr(latex.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, "Markup\n"))
+    monkeypatch.setattr(latex, "_dif_preamble", lambda *a, **kw: latex.DIF_PREAMBLE_MARK)
+    monkeypatch.setattr(latex, "compile_pdf", lambda *a, **kw: pytest.fail("the driver must be inside scratch"))
+
+    result = latex.latexdiff_pdf(accepted, proposed, "main.tex", tmp_path / "out", changed=["body.tex"])
+    assert not result.ok and "documentclass" in result.problems[0].message
+    assert driver.read_text() == MINIMAL
+
+
+def test_marked_review_temporary_preamble_cannot_overwrite_a_paper_file(tmp_path, monkeypatch) -> None:
+    accepted, proposed = tmp_path / "accepted", tmp_path / "proposed"
+    accepted.mkdir()
+    proposed.mkdir()
+    (accepted / "main.tex").write_text(MINIMAL)
+    (accepted / "body.tex").write_text("Before.\n")
+    (proposed / "body.tex").write_text("After.\n")
+    scratch_name = accepted / "_dif_a.tex"
+    scratch_name.write_text("The author's own source.\n")
+    monkeypatch.setattr(latex, "latexdiff_available", lambda: True)
+    monkeypatch.setattr(latex.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, "Markup\n"))
+    monkeypatch.setattr(latex, "compile_pdf", lambda *a, **kw: latex.CompileResult(True, None, [], ""))
+
+    result = latex.latexdiff_pdf(accepted, proposed, "main.tex", tmp_path / "out", changed=["body.tex"])
+    assert result.ok and scratch_name.read_text() == "The author's own source.\n"
 
 
 @needs_latexmk

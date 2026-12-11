@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Literal
 
 from fastapi import Body, FastAPI, HTTPException, Query
@@ -15,6 +16,20 @@ from ..segment.tokenizer import SegmentKind, segment
 from ..services import files, revision
 from ..services.files import PatchApplyRequest, PatchApplyResponse, StalePatchError
 from .deps import Deps
+
+_INLINE_BLOB_TYPES = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".txt": "text/plain",
+    ".tex": "text/plain",
+    ".bib": "text/plain",
+    ".md": "text/plain",
+    ".log": "text/plain",
+}
 
 
 class TreeNode(BaseModel):
@@ -103,7 +118,7 @@ def _refusals() -> Generator[None, None, None]:
 
 
 def register(app: FastAPI, d: Deps) -> None:
-    repo = d.cfg.paths.paper_repo
+    repo = d.cfg.paths.paper_repo.resolve()
 
     @app.get("/api/tree", response_model=TreeResponse, response_model_exclude_none=True)
     def read_tree() -> TreeResponse:
@@ -129,7 +144,15 @@ def register(app: FastAPI, d: Deps) -> None:
             target = files.editable_path(repo, path)
         if not target.is_file():
             raise HTTPException(404, f"no such file: {path}")
-        return FileResponse(target)
+        headers = {"X-Content-Type-Options": "nosniff"}
+        media_type = _INLINE_BLOB_TYPES.get(target.suffix.lower())
+        if media_type is not None and _INLINE_BLOB_TYPES.get(Path(path).suffix.lower()) == media_type:
+            return FileResponse(target, media_type=media_type, headers=headers)
+        headers["Content-Security-Policy"] = "sandbox"
+        return FileResponse(
+            target, media_type="application/octet-stream", filename=target.name, headers=headers,
+            content_disposition_type="attachment",
+        )
 
     @app.get("/api/segments", response_model=SegmentsResponse)
     def read_segments(path: str = Query(...)) -> SegmentsResponse:
@@ -150,12 +173,8 @@ def register(app: FastAPI, d: Deps) -> None:
     @app.put("/api/files/{path:path}", response_model=WriteFileResponse)
     def write_file(path: str, body: WriteFileRequest) -> WriteFileResponse:
         with _refusals(), files.edit_lock(repo):
-            target = files.editable_path(repo, path)
-            if body.if_match is not None and body.if_match not in files.fingerprints(target):
-                raise HTTPException(409, f"{path} changed on disk. Reload before saving.")
-            target.parent.mkdir(parents=True, exist_ok=True)
             written = body.content.encode("utf-8")
-            files.atomic_write(target, written, mode=target.stat().st_mode & 0o777 if target.exists() else 0o644)
+            files.write_file(repo, path, written, if_match=body.if_match)
         return WriteFileResponse(path=path, bytes=len(written), sha=files.digest(body.content))
 
     @app.post("/api/files", response_model=EntryResponse)

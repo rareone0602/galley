@@ -64,14 +64,17 @@ def _locate(client, **overrides):
     })
 
 
-def _gate(client):
-    return client.post("/api/evidence/gate").json()
+def _gate(client, **body):
+    return client.post("/api/evidence/gate", json=body).json()
 
 
 def test_facts_and_submission_gate_survive_reload(evidence, paper_repo):
     client, urls = evidence
     tex = paper_repo / "main.tex"
-    tex.write_text(tex.read_text() + r"\parencite[see][p. 3]{measured} % \cite{ignored}" + "\n")
+    claim_text = r"\parencite[see][p. 3]{measured} % \cite{ignored}"
+    original = tex.read_text()
+    tex.write_text(original + claim_text + "\n")
+    claim = {"claim_span_id": f"main.tex#L{len(original.splitlines()) + 1}", "claim_text": claim_text}
     (paper_repo / "references.bib").write_text("@article{measured, title={Measured result}, source_origin={ai}}")
     assert _gate(client) == {
         "draft_ok": False, "submission_ok": False, "blocking_draft_keys": ["measured"],
@@ -84,13 +87,13 @@ def test_facts_and_submission_gate_survive_reload(evidence, paper_repo):
     assert record["registry"] == "crossref" and record["resolved_id"] == "10.1234/example"
     assert urls == ["https://api.crossref.org/works/10.1234%2Fexample/transform/application/x-bibtex"]
     assert _gate(client)["draft_ok"] and not _gate(client)["submission_ok"]
-    assert client.post("/api/evidence/confirm", json=_claim()).status_code == 409
-    located = _locate(client).json()["claims"][0]
+    assert client.post("/api/evidence/confirm", json=_claim(**claim)).status_code == 409
+    located = _locate(client, **claim).json()["claims"][0]
     assert located["passage_located"] and not located["author_confirmed"]
     assert not _gate(client)["submission_ok"]
-    link = client.post("/api/evidence/confirm", json=_claim()).json()["claims"][0]
+    link = client.post("/api/evidence/confirm", json=_claim(**claim)).json()["claims"][0]
     assert link["author_confirmed"] and not link["reopened"]
-    assert link["claim_hash"] == hashlib.sha256(_claim()["claim_text"].encode()).hexdigest()
+    assert link["claim_hash"] == hashlib.sha256(claim_text.encode()).hexdigest()
     assert link["confirmed_version"] == "published"
     assert _gate(client)["submission_ok"]
     assert EvidenceLedger(paper_repo).listing().entries[0].claims[0].author_confirmed
@@ -98,9 +101,9 @@ def test_facts_and_submission_gate_survive_reload(evidence, paper_repo):
     assert json.loads((paper_repo / ".galley" / "evidence.json").read_bytes())["entries"]
 
 
-def test_claim_and_version_edits_reopen_confirmation(evidence, paper_repo):
+def test_claim_and_version_edits_reopen_confirmation(evidence):
     client, _ = evidence
-    (paper_repo / "main.tex").write_text(r"\cite{measured}")
+    cited = {"cited_keys": ["measured"]}
     _verify(client).raise_for_status()
     _locate(client).raise_for_status()
     client.post("/api/evidence/confirm", json=_claim()).raise_for_status()
@@ -108,20 +111,20 @@ def test_claim_and_version_edits_reopen_confirmation(evidence, paper_repo):
     updated_claim = _claim(claim_text="Every result is positive.")
     changed = client.post("/api/evidence/confirm", json=updated_claim).json()["claims"][0]
     assert changed["reopened"] and not changed["author_confirmed"]
-    assert not _gate(client)["submission_ok"]
+    assert not _gate(client, **cited)["submission_ok"]
     assert client.post("/api/evidence/confirm", json=updated_claim).json()["claims"][0]["author_confirmed"]
 
     updated_version = _verify(client, version_label="corrected").json()
     invalidated = updated_version["claims"][0]
     assert invalidated["reopened"] and not invalidated["author_confirmed"] and not invalidated["passage_located"]
-    assert not _gate(client)["submission_ok"]
+    assert not _gate(client, **cited)["submission_ok"]
     revised = {**updated_claim, "version_label": "corrected"}
     _locate(client, claim_text=revised["claim_text"], version_label="corrected").raise_for_status()
     assert client.post("/api/evidence/confirm", json=revised).json()["claims"][0]["confirmed_version"] == "corrected"
-    assert _gate(client)["submission_ok"]
+    assert _gate(client, **cited)["submission_ok"]
 
     _locate(client, claim_span_id="second-claim", version_label="corrected").raise_for_status()
-    assert _gate(client)["unresolved_submission_keys"] == ["measured"]
+    assert _gate(client, **cited)["unresolved_submission_keys"] == ["measured"]
 
 
 @pytest.mark.parametrize(("registry", "identifier", "resolved", "record"), [
@@ -201,3 +204,73 @@ def test_a_verified_key_cannot_authorize_a_different_registry_record(evidence, p
     assert _verify(client).json()["record_verified"] and _gate(client)["draft_ok"]
     path.write_text(path.read_text().replace("10.1234/example", "10.1234/another"))
     assert not _gate(client)["draft_ok"]
+
+
+def test_every_live_span_needs_its_own_confirmation(evidence, paper_repo):
+    client, _ = evidence
+    tex = paper_repo / "main.tex"
+    tex.write_text(r"The first result is positive. \cite{measured}" + "\n")
+    _verify(client).raise_for_status()
+    first = {"claim_span_id": "main.tex#L1", "claim_text": None}
+    _locate(client, **first).raise_for_status()
+    client.post("/api/evidence/confirm", json=_claim(**first)).raise_for_status()
+    assert _gate(client)["submission_ok"]
+
+    tex.write_text(tex.read_text() + r"The second result is also positive. \cite{measured}" + "\n")
+    claims = client.get("/api/evidence").json()["entries"][0]["claims"]
+    assert [(link["claim_span_id"], link["author_confirmed"]) for link in claims] == [
+        ("main.tex#L1", True), ("main.tex#L2", False),
+    ]
+    blocked = _gate(client)
+    assert blocked["draft_ok"] and not blocked["submission_ok"]
+    assert blocked["unresolved_submission_keys"] == ["measured"]
+
+    second = {"claim_span_id": "main.tex#L2", "claim_text": None}
+    _locate(client, **second).raise_for_status()
+    client.post("/api/evidence/confirm", json=_claim(**second)).raise_for_status()
+    assert _gate(client)["submission_ok"]
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("Measured result", "Different study"),
+    ("R. Author", "S. Author"),
+    ("2024", "2023"),
+    ("https://example.org/record", "https://example.org/revised"),
+    ("P. 3", "P. 9"),
+    ("doi={10.1234/example}, ", ""),
+])
+def test_bib_edits_invalidate_verification_and_confirmations(evidence, paper_repo, old, new):
+    client, urls = evidence
+    (paper_repo / "main.tex").write_text(r"A positive result. \cite{measured}" + "\n")
+    path = paper_repo / "references.bib"
+    original = (
+        "@article{measured, title={Measured result}, author={R. Author}, year={2024}, "
+        "doi={10.1234/example}, url={https://example.org/record}, note={P. 3}, source_origin={ai}}"
+    )
+    path.write_text(original)
+    _verify(client).raise_for_status()
+    claim = {"claim_span_id": "main.tex#L1", "claim_text": None}
+    _locate(client, **claim).raise_for_status()
+    client.post("/api/evidence/confirm", json=_claim(**claim)).raise_for_status()
+    assert _gate(client)["submission_ok"]
+
+    path.write_text(original.replace(old, new))
+    implicit = client.post("/api/evidence/verify", json={"bib_key": "measured", "source_origin": "ai"})
+    assert implicit.status_code == 200 and implicit.json()["record_verified"] is False
+    assert client.post("/api/evidence/verify", json={"bib_key": "measured"}).status_code == 409
+    assert len(urls) == 1
+    entry = client.get("/api/evidence").json()["entries"][0]
+    assert entry["record_verified"] is False
+    assert entry["claims"][0]["reopened"] and not entry["claims"][0]["author_confirmed"]
+    assert _gate(client)["blocking_draft_keys"] == ["measured"]
+    path.write_text(original)
+    assert not EvidenceLedger(paper_repo).listing().entries[0].record_verified
+
+
+def test_listing_invalidates_author_verification_when_bib_content_changes(evidence, paper_repo):
+    client, _ = evidence
+    path = paper_repo / "references.bib"
+    path.write_text('@string{authors = "R. Author"}\n@article{measured, author=authors, title={Measured result}}')
+    assert _verify(client, source_origin="author").json()["record_verified"]
+    path.write_text(path.read_text().replace("R. Author", "S. Author"))
+    assert not client.get("/api/evidence").json()["entries"][0]["record_verified"]

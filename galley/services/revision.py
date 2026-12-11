@@ -1,4 +1,4 @@
-"""Content revisions for the TeX and bibliography inputs in a paper checkout."""
+"""Content revisions for build inputs in a paper checkout."""
 
 from __future__ import annotations
 
@@ -8,8 +8,16 @@ from pathlib import Path
 
 from . import git
 
-_INPUT_SUFFIXES = {".tex", ".bib"}
+_INPUT_SUFFIXES = {".tex", ".bib", ".sty", ".cls", ".bst", ".bbx", ".cbx", ".def", ".cfg"}
 _INTERNAL_DIRECTORIES = {".git", ".galley", ".worktrees"}
+
+
+def contained_path(root: Path, path: Path) -> Path | None:
+    try:
+        resolved = path.resolve()
+    except RuntimeError:  # Symlink loop.
+        return None
+    return resolved if resolved.is_relative_to(root) else None
 
 
 def input_paths(repo: Path) -> list[Path]:
@@ -25,10 +33,33 @@ def input_paths(repo: Path) -> list[Path]:
         paths.extend(
             root / name for name in names
             if Path(name).suffix.lower() in _INPUT_SUFFIXES
-            and (root / name).resolve().is_relative_to(repo)
+            and contained_path(repo, root / name) is not None
             and (root / name).is_file()
         )
     return sorted(paths)
+
+
+def confine_source_links(tree: Path, *originals: Path) -> None:
+    """Keep links within the inputs copied into a scratch tree."""
+    tree = tree.resolve()
+    roots = [original.resolve() for original in originals]
+    links: list[Path] = []
+    for directory, children, names in os.walk(tree):
+        for name in (*children, *names):
+            link = Path(directory) / name
+            if not link.is_symlink():
+                continue
+            links.append(link)
+            target = link.readlink()
+            for root in roots:
+                if target.is_relative_to(root):
+                    link.unlink()
+                    link.symlink_to(tree / target.relative_to(root))
+                    break
+    # Resolve after rewriting absolute links, including chains of links.
+    for link in links:
+        if contained_path(tree, link) is None:
+            link.unlink()
 
 
 def head(repo: Path, ref: str = "HEAD") -> str:

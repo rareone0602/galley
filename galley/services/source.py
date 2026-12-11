@@ -205,8 +205,14 @@ def build_tree(cfg: Config, source: Source, *, review: bool = False) -> Path:
             rel = item.relative_to(source.live.resolve())
             if git.run(source.live, "check-ignore", "--", str(rel), check=False):
                 target = path / rel
+                if revision.contained_path(path.resolve(), target.parent) is None:
+                    raise ValueError(f"{rel} is outside the build checkout")
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(item, target)
+                target.unlink(missing_ok=True)
+                if item.is_symlink():
+                    target.symlink_to(item.readlink())
+                else:
+                    shutil.copyfile(item, target)
     return path
 
 

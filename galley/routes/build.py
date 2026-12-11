@@ -82,16 +82,25 @@ def register(app: FastAPI, d: Deps) -> None:
         store = d.build_store(source, review)
         current = stamp(source, review)
         prepared: Path | None = None
+        branch_ledger: Path | None = None
+        review_tree: Path | None = None
+
+        def allow_review_compile(tree: Path) -> bool:
+            nonlocal review_tree
+            review_tree = tree
+            return not blockers()
 
         def compile_in(directory: Path) -> latex.CompileResult:
-            nonlocal prepared
+            nonlocal prepared, branch_ledger
             branch_rev = current.split("~", 1)[0]
             if source is None:
                 prepared = latex.snapshot_source(repo, directory, d.cfg.paths.state_dir)
                 prepared_rev = revision.stamp(repo, content_root=prepared)
             else:
-                prepared = build_tree(d.cfg, source, review=review)
-                prepared_rev = revision.stamp(prepared)
+                checkout = build_tree(d.cfg, source, review=review)
+                branch_ledger = source.live or checkout
+                prepared = latex.snapshot_source(checkout, directory, d.cfg.paths.state_dir, mirrored_from=source.live)
+                prepared_rev = revision.stamp(checkout, working=source.live is not None, content_root=prepared)
             if prepared_rev != branch_rev:
                 return latex.CompileResult(
                     False, None, [latex.Problem("error", "The build checkout changed while preparing it.")], "",
@@ -102,7 +111,9 @@ def register(app: FastAPI, d: Deps) -> None:
             if source is not None and review:
                 changed = [entry["path"] for entry in source.changed() if entry["editable"]]
                 output = directory / ".galley"
-                result = latex.latexdiff_pdf(repo, prepared, main_tex, output, changed=changed)
+                result = latex.latexdiff_pdf(
+                    repo, prepared, main_tex, output, changed=changed, allow_compile=allow_review_compile,
+                )
                 if result.ok and result.pdf:
                     for suffix in (".synctex.gz", ".synctex"):
                         sidecar = output / (Path(main_tex).stem + suffix)
@@ -113,14 +124,14 @@ def register(app: FastAPI, d: Deps) -> None:
 
         def blockers() -> list[str]:
             # Check both sides of a review because latexdiff builds from the accepted bibliography.
-            trees: list[Path] = []
-            if source is None or review:
-                trees.append(repo)
+            keys: set[str] = set(d.evidence.draft_blockers(repo)) if source is None or review else set()
             if prepared is not None:
-                trees.append(prepared)
-            elif source is not None and source.live is not None:
-                trees.append(source.live)
-            return sorted({key for tree in trees for key in d.evidence.draft_blockers(tree)})
+                keys.update(d.evidence.draft_blockers(prepared, ledger_tree=branch_ledger or repo))
+            if review_tree is not None:
+                keys.update(d.evidence.draft_blockers(review_tree, ledger_tree=repo))
+            if source is not None and source.live is not None:
+                keys.update(d.evidence.draft_blockers(source.live))
+            return sorted(keys)
 
         result = store.run(
             current, compile_in, lambda: stamp(source, review), blockers,

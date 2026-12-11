@@ -25,6 +25,7 @@ from pathlib import Path
 # owner for it, or the log and the PDF could disagree about which file a line
 # is in.
 from ..config import child_env
+from . import revision
 from .synctex import project_path
 from .files import atomic_write
 
@@ -114,7 +115,7 @@ def compile_pdf(repo: Path, main_tex: str, outdir: Path, timeout: float = 600) -
     )
 
 
-def snapshot_source(repo: Path, directory: Path, state_dir: Path) -> Path:
+def snapshot_source(repo: Path, directory: Path, state_dir: Path, *, mirrored_from: Path | None = None) -> Path:
     """Copy the build inputs before TeX starts so a save cannot mix revisions."""
     tree = directory / ".galley" / "source"
     repo, state_dir = repo.resolve(), state_dir.resolve()
@@ -130,14 +131,7 @@ def snapshot_source(repo: Path, directory: Path, state_dir: Path) -> Path:
         }
 
     shutil.copytree(repo, tree, symlinks=True, ignore=ignored)
-    for root, dirs, names in os.walk(tree):
-        for name in (*dirs, *names):
-            link = Path(root) / name
-            if link.is_symlink():
-                target = Path(os.readlink(link))
-                if target.is_absolute() and target.is_relative_to(repo):
-                    link.unlink()
-                    link.symlink_to(tree / target.relative_to(repo))
+    revision.confine_source_links(tree, repo, mirrored_from or repo)
     return tree
 
 
@@ -411,16 +405,13 @@ def _dif_preamble(workdir: Path, timeout: float = 60) -> str:
     Galley diffs section files, which carry no preamble, so the block has to be
     fetched once and put into the paper's main file by hand.
     """
-    a, b = workdir / "_dif_a.tex", workdir / "_dif_b.tex"
-    a.write_text("\\documentclass{article}\n\\begin{document}\nold\n\\end{document}\n")
-    b.write_text("\\documentclass{article}\n\\begin{document}\nnew\n\\end{document}\n")
-    try:
+    with tempfile.TemporaryDirectory(dir=workdir) as directory:
+        a, b = Path(directory) / "old.tex", Path(directory) / "new.tex"
+        a.write_text("\\documentclass{article}\n\\begin{document}\nold\n\\end{document}\n")
+        b.write_text("\\documentclass{article}\n\\begin{document}\nnew\n\\end{document}\n")
         proc = subprocess.run(
             ["latexdiff", str(a), str(b)], capture_output=True, text=True, timeout=timeout, env=child_env(),
         )
-    finally:
-        a.unlink(missing_ok=True)
-        b.unlink(missing_ok=True)
     match = _PREAMBLE_BLOCK.search(proc.stdout)
     return match.group(0) if match else ""
 
@@ -435,11 +426,13 @@ def find_documentclass(tree: Path, main_tex: str, depth: int = 4) -> Path | None
     document class and the build dies on "Command \\abovecaptionskip already
     defined".
     """
+    tree = tree.resolve()
     seen: set[Path] = set()
     queue = [(tree / main_tex, 0)]
     while queue:
-        path, level = queue.pop(0)
-        if path in seen or level > depth or not path.is_file():
+        candidate, level = queue.pop(0)
+        path = revision.contained_path(tree, candidate)
+        if path is None or path in seen or level > depth or not path.is_file():
             continue
         seen.add(path)
         text = path.read_text(errors="replace")
@@ -458,6 +451,8 @@ def latexdiff_pdf(
     outdir: Path,
     changed: list[str] | None = None,
     timeout: float = 900,
+    *,
+    allow_compile: Callable[[Path], bool] | None = None,
 ) -> CompileResult:
     """Marked-up PDF of the paper: accepted state against the proposed one.
 
@@ -494,7 +489,7 @@ def latexdiff_pdf(
         )
 
     outdir.mkdir(parents=True, exist_ok=True)
-    tree = outdir / "tree"
+    tree = outdir.resolve() / "tree"
     if tree.exists():
         shutil.rmtree(tree, ignore_errors=True)
     # Hard links: near-instant, and cheap on disk. Every write below unlinks
@@ -516,11 +511,15 @@ def latexdiff_pdf(
             return shutil.copy2(src, dst)
 
     shutil.copytree(accepted_repo, tree, symlinks=True, ignore=ignored, copy_function=link_or_copy)
+    revision.confine_source_links(tree, accepted_repo)
 
     marked = 0
+    accepted_root, proposed_root = accepted_repo.resolve(), proposed_repo.resolve()
     for rel in changed:
-        accepted_file, proposed_file = accepted_repo / rel, proposed_repo / rel
-        if not proposed_file.is_file():
+        accepted_file = revision.contained_path(accepted_root, accepted_root / rel)
+        proposed_file = revision.contained_path(proposed_root, proposed_root / rel)
+        target = revision.contained_path(tree, tree / rel)
+        if accepted_file is None or proposed_file is None or target is None or not proposed_file.is_file():
             continue
         proc = subprocess.run(
             ["latexdiff", str(accepted_file), str(proposed_file)],
@@ -531,7 +530,6 @@ def latexdiff_pdf(
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             continue
-        target = tree / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.unlink(missing_ok=True)  # break the hard link, never write through it
         target.write_text(proc.stdout)
@@ -568,6 +566,8 @@ def latexdiff_pdf(
         driver.unlink(missing_ok=True)
         driver.write_text(source)
 
+    if allow_compile is not None and not allow_compile(tree):
+        return CompileResult(False, None, [], "")
     result = compile_pdf(tree, main_tex, outdir, timeout=timeout)
     # The UI fetches this under a fixed name.
     if result.ok and result.pdf and result.pdf.exists():
@@ -609,6 +609,7 @@ class BuildStore:
         self.legacy_pdf = legacy_pdf
         self.directory = legacy_pdf.parent
         self.manifest = self.directory / "last-build.json"
+        self.generations = self.directory / "generations"
 
     def read(self) -> BuildAttempt:
         try:
@@ -655,7 +656,8 @@ class BuildStore:
             problems = self._citation_problems(blockers())
             attempt = BuildAttempt(pdf=previous.pdf, pdf_rev=previous.pdf_rev, ok=False)
             if not problems:
-                directory = Path(tempfile.mkdtemp(prefix="build-", dir=self.directory))
+                self.generations.mkdir(exist_ok=True)
+                directory = Path(tempfile.mkdtemp(prefix="build-", dir=self.generations))
                 built = compile_in(directory)
                 attempt.log_tail = built.log_tail
                 problems.extend(
@@ -692,8 +694,11 @@ class BuildStore:
             if published and directory is not None:
                 # Leave the previous generation readable for requests that already
                 # resolved its path. Discard older generations from this slot.
-                keep = {directory.name, Path(previous.pdf or "").parts[0] if previous.pdf else ""}
-                for old in self.directory.glob("build-????????"):
+                keep = {directory.name}
+                previous_parts = Path(previous.pdf or "").parts
+                if len(previous_parts) > 1 and previous_parts[0] == self.generations.name:
+                    keep.add(previous_parts[1])
+                for old in self.generations.glob("build-????????"):
                     if old.is_dir() and old.name not in keep:
                         shutil.rmtree(old, ignore_errors=True)
             return attempt

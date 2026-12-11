@@ -589,6 +589,7 @@ class BibEntry:
     entry_type: str
     fields: dict[str, str]
     line: int
+    raw: str
 
 
 def citations_in(text: str, rel: str) -> list[Citation]:
@@ -641,7 +642,7 @@ def bib_entries(text: str) -> list[BibEntry]:
         key, pos = _entry_key(text, pos, closing)
         fields, i = _fields(text, pos, closing, strings)
         if key:
-            out.append(BibEntry(key, entry_type, fields, _line_of(starts, at)))
+            out.append(BibEntry(key, entry_type, fields, _line_of(starts, at), text[at:i]))
 
     return out
 

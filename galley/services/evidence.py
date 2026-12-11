@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -18,7 +19,7 @@ from pydantic import BaseModel, Field, StringConstraints, ValidationError, model
 
 from .files import edit_lock, editable_path, line_span, normalize_lines
 from .project import BibEntry, bib_entries, citation_spans_in
-from .revision import input_paths
+from .revision import contained_path, input_paths
 
 SourceOrigin = Literal["author", "ai"]
 Registry = Literal["crossref", "arxiv", "dblp", "manual"]
@@ -107,8 +108,12 @@ class CitationGateResponse(BaseModel):
     unresolved_submission_keys: list[str]
 
 
+class _StoredEvidence(CitationEvidence):
+    bib_fingerprint: str | None = None
+
+
 class _StoredLedger(BaseModel):
-    entries: list[CitationEvidence] = Field(default_factory=lambda: [])
+    entries: list[_StoredEvidence] = Field(default_factory=lambda: [])
 
 
 class EvidenceConflict(ValueError):
@@ -120,6 +125,7 @@ class RegistryError(RuntimeError):
 
 
 RegistryFetcher = Callable[[str], str]
+LEDGER_PATH = Path(".galley/evidence.json")
 
 
 def fetch_registry(url: str) -> str:
@@ -299,6 +305,16 @@ def _ai_keys(bib: dict[str, list[BibEntry]]) -> set[str]:
     }
 
 
+def _bib_fingerprint(records: list[BibEntry]) -> str:
+    # Use the expanded fields as well as the entry text so a change to a
+    # referenced BibTeX string invalidates verification too.
+    normalized = sorted(json.dumps(
+        [" ".join(record.raw.split()), {name: " ".join(value.split()) for name, value in record.fields.items()}],
+        sort_keys=True,
+    ) for record in records)
+    return hashlib.sha256(json.dumps(normalized).encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class CitedSpan:
     id: str
@@ -403,20 +419,29 @@ def _reopen(link: ClaimLink) -> None:
     link.author_confirmed = False
 
 
+def _invalidate(entry: CitationEvidence) -> None:
+    entry.record_verified = False
+    for link in entry.claims:
+        _reopen(link)
+
+
 class EvidenceLedger:
     def __init__(self, repo: Path, fetcher: RegistryFetcher | None = None) -> None:
         self.repo = repo
-        self.path = repo / ".galley" / "evidence.json"
+        self.path = repo / LEDGER_PATH
         self.fetcher = fetcher or fetch_registry
 
-    def _read(self) -> dict[str, CitationEvidence]:
+    def _read(self) -> dict[str, _StoredEvidence]:
+        path = contained_path(self.repo.resolve(), self.path)
+        if path is None:
+            raise EvidenceConflict("The citation ledger is outside the paper checkout")
         try:
-            data = _StoredLedger.model_validate_json(self.path.read_bytes())
+            data = _StoredLedger.model_validate_json(path.read_bytes())
         except FileNotFoundError:
             return {}
         return {entry.bib_key: entry for entry in data.entries}
 
-    def _save(self, entries: dict[str, CitationEvidence]) -> None:
+    def _save(self, entries: dict[str, _StoredEvidence]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         data = _StoredLedger(entries=[entries[key] for key in sorted(entries)])
         with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as handle:
@@ -429,27 +454,47 @@ class EvidenceLedger:
             finally:
                 temporary.unlink(missing_ok=True)
 
-    def _entries(
-        self, bib: dict[str, list[BibEntry]], stored: dict[str, CitationEvidence] | None = None
-    ) -> dict[str, CitationEvidence]:
-        entries = self._read() if stored is None else stored
-        for key in _ai_keys(bib):
-            entries.setdefault(key, CitationEvidence(bib_key=key)).source_origin = "ai"
+    @staticmethod
+    def _refresh_records(
+        entries: dict[str, _StoredEvidence], bib: dict[str, list[BibEntry]], ai_keys: set[str]
+    ) -> bool:
+        changed = False
         for key, entry in entries.items():
-            if entry.source_origin == "ai" and (
-                entry.registry == "manual" or not _matches_record(entry, bib.get(key, []))
+            if key in ai_keys and entry.source_origin != "ai":
+                entry.source_origin = "ai"
+                changed = True
+            records = bib.get(key, [])
+            if entry.record_verified and (
+                entry.bib_fingerprint != _bib_fingerprint(records)
+                or (entry.source_origin == "ai" and (
+                    entry.registry == "manual" or not _matches_record(entry, records)
+                ))
             ):
-                entry.record_verified = False
+                _invalidate(entry)
+                changed = True
+        return changed
+
+    def _entries(
+        self, bib: dict[str, list[BibEntry]], *, refresh_claims: bool = False,
+    ) -> dict[str, _StoredEvidence]:
+        entries = self._read()
+        ai_keys = _ai_keys(bib)
+        records_changed = self._refresh_records(entries, bib, ai_keys)
+        claims_changed = refresh_claims and self._refresh_claims(entries)
+        if records_changed or claims_changed:
+            self._save(entries)
+        for key in ai_keys:
+            entries.setdefault(key, _StoredEvidence(bib_key=key, source_origin="ai"))
         return entries
 
     @staticmethod
-    def _unverified_ai(entries: dict[str, CitationEvidence]) -> list[str]:
+    def _unverified_ai(entries: dict[str, _StoredEvidence]) -> list[str]:
         return sorted(
             entry.bib_key for entry in entries.values()
             if entry.source_origin == "ai" and not entry.record_verified
         )
 
-    def _refresh_claims(self, stored: dict[str, CitationEvidence]) -> None:
+    def _refresh_claims(self, stored: dict[str, _StoredEvidence]) -> bool:
         changed = False
         for entry in stored.values():
             for link in entry.claims:
@@ -460,33 +505,45 @@ class EvidenceLedger:
                     _reopen(link)
                     link.claim_text, link.claim_hash = current, _claim_hash(current)
                     changed = True
-        if changed:
-            self._save(stored)
+        return changed
 
     def listing(self) -> EvidenceLedgerResponse:
         with edit_lock(self.repo):
-            entries = self._read()
-            self._refresh_claims(entries)
             bib = _bibliography(self.repo)
-            entries = self._entries(bib, entries)
+            entries = self._entries(bib, refresh_claims=True)
             for key, spans in _paper_citations(self.repo, bib).items():
-                entry = entries.setdefault(key, CitationEvidence(bib_key=key))
-                if not entry.claims:
-                    entry.claims = [
-                        ClaimLink(
-                            claim_span_id=span.id, claim_text=span.text, claim_hash=_claim_hash(span.text),
-                            passage_located=False, passage_quote="", page_or_section="",
-                            version_label=entry.version_label or "",
-                        )
-                        for span in spans.values()
-                    ]
+                entry = entries.setdefault(key, _StoredEvidence(bib_key=key))
+                known = {link.claim_span_id for link in entry.claims}
+                entry.claims.extend(
+                    ClaimLink(
+                        claim_span_id=span.id, claim_text=span.text, claim_hash=_claim_hash(span.text),
+                        passage_located=False, passage_quote="", page_or_section="",
+                        version_label=entry.version_label or "",
+                    )
+                    for span in spans.values() if span.id not in known
+                )
             return EvidenceLedgerResponse(
                 entries=[entries[key] for key in sorted(entries)],
                 unverified_ai_keys=self._unverified_ai(entries),
             )
 
-    def draft_blockers(self, tree: Path) -> list[str]:
-        return self._unverified_ai(self._entries(_bibliography(tree)))
+    def draft_blockers(self, tree: Path, *, ledger_tree: Path | None = None) -> list[str]:
+        ledger_tree = ledger_tree or tree
+        if tree == ledger_tree == self.repo:
+            with edit_lock(self.repo):
+                return self._unverified_ai(self._entries(_bibliography(tree)))
+
+        bib = _bibliography(tree)
+        accepted = self._read()
+        inherited = {
+            key: entry for key, entry in accepted.items() if entry.source_origin == "ai"
+        }
+        entries = inherited | EvidenceLedger(ledger_tree)._read() if ledger_tree != self.repo else accepted
+        ai_keys = _ai_keys(bib) | inherited.keys()
+        self._refresh_records(entries, bib, ai_keys)
+        for key in ai_keys:
+            entries.setdefault(key, _StoredEvidence(bib_key=key, source_origin="ai"))
+        return self._unverified_ai(entries)
 
     def _claim_text(
         self, span_id: str, supplied: str | None, previous: str | None = None
@@ -504,28 +561,31 @@ class EvidenceLedger:
 
     def verify(self, request: VerifyCitationRequest) -> CitationEvidence:
         key = request.bib_key
-        bib = _bibliography(self.repo)
-        is_ai = request.source_origin == "ai" or key in _ai_keys(bib)
-        if is_ai:
-            with edit_lock(self.repo):
-                entries = self._read()
-                entry = entries.setdefault(key, CitationEvidence(bib_key=key))
-                if entry.source_origin != "ai":
-                    entry.source_origin = "ai"
-                    if entry.registry == "manual":
-                        entry.record_verified = False
-                        for link in entry.claims:
-                            _reopen(link)
-                    self._save(entries)
         registry = request.registry
         identifier = request.resolved_id
-        if registry is None:
-            inferred = _infer_registry(bib.get(key, []))
-            if inferred is None:
-                if is_ai and request.source_origin == "ai":
-                    return self._read()[key]
-                raise EvidenceConflict("Provide the registry and identifier for this bibliography entry")
-            registry, identifier = inferred
+        with edit_lock(self.repo):
+            bib = _bibliography(self.repo)
+            entries = self._entries(bib)
+            entry = entries.setdefault(key, _StoredEvidence(bib_key=key))
+            if request.source_origin == "ai" or key in _ai_keys(bib):
+                entry.source_origin = "ai"
+                if entry.registry == "manual":
+                    _invalidate(entry)
+                # Keep the AI registration even if the registry lookup fails.
+                self._save(entries)
+            if entry.source_origin == "ai" and registry == "manual":
+                raise EvidenceConflict("AI-introduced entries require external registry verification")
+            records = bib.get(key, [])
+            fingerprint = _bib_fingerprint(records)
+            if registry is None:
+                inferred = _infer_registry(records)
+                if inferred is None or (entry.registry is not None and entry.bib_fingerprint != fingerprint):
+                    if request.source_origin == "ai":
+                        _invalidate(entry)
+                        self._save(entries)
+                        return entry
+                    raise EvidenceConflict("Provide the registry and identifier for this bibliography entry")
+                registry, identifier = inferred
         if identifier is None:
             raise EvidenceConflict("Verification requires a registry identifier")
         if registry == "manual":
@@ -539,19 +599,22 @@ class EvidenceLedger:
         with edit_lock(self.repo):
             current_bib = _bibliography(self.repo)
             entries = self._entries(current_bib)
-            entry = entries.setdefault(key, CitationEvidence(bib_key=key))
+            entry = entries.setdefault(key, _StoredEvidence(bib_key=key))
+            current_records = current_bib.get(key, [])
+            if _bib_fingerprint(current_records) != fingerprint:
+                raise EvidenceConflict("The bibliography entry changed during verification. Reload and verify again.")
             if entry.source_origin == "ai" and registry == "manual":
                 raise EvidenceConflict("AI-introduced entries require external registry verification")
-            identity_changed = entry.record_verified and (entry.registry, entry.resolved_id) != (registry, identifier)
+            identity_changed = entry.registry is not None and (entry.registry, entry.resolved_id) != (registry, identifier)
             for link in entry.claims:
                 if identity_changed or link.version_label != version:
                     link.passage_located = False
                     _reopen(link)
             verified = entry.model_copy(update={
                 "registry": registry, "resolved_id": identifier, "version_label": version,
-                "canonical_bib": canonical, "record_verified": True,
+                "canonical_bib": canonical, "record_verified": True, "bib_fingerprint": fingerprint,
             })
-            if entry.source_origin == "ai" and not _matches_record(verified, current_bib.get(key, [])):
+            if entry.source_origin == "ai" and not _matches_record(verified, current_records):
                 raise EvidenceConflict("The registry record does not match the AI-introduced bibliography entry")
             entries[key] = verified
             self._save(entries)
@@ -560,7 +623,7 @@ class EvidenceLedger:
     def locate(self, request: LocatePassageRequest) -> CitationEvidence:
         with edit_lock(self.repo):
             entries = self._entries(_bibliography(self.repo))
-            entry = entries.setdefault(request.bib_key, CitationEvidence(bib_key=request.bib_key))
+            entry = entries.setdefault(request.bib_key, _StoredEvidence(bib_key=request.bib_key))
             link = next(
                 (link for link in entry.claims if link.claim_span_id == request.claim_span_id),
                 None,
@@ -627,26 +690,30 @@ class EvidenceLedger:
 
     def gate(self, request: CitationGateRequest) -> CitationGateResponse:
         with edit_lock(self.repo):
-            stored = self._read()
-            self._refresh_claims(stored)
             bib = _bibliography(self.repo)
-            entries = self._entries(bib, stored)
+            entries = self._entries(bib, refresh_claims=True)
             blocking = self._unverified_ai(entries)
-            cited = set(_paper_citations(self.repo, bib)).union(request.cited_keys)
-            unresolved = sorted(key for key in cited if not _submission_ready(entries.get(key)))
+            cited = _paper_citations(self.repo, bib)
+            unresolved = sorted(
+                key for key in cited.keys() | set(request.cited_keys)
+                if not _submission_ready(entries.get(key), cited.get(key, {}))
+            )
             return CitationGateResponse(
                 draft_ok=not blocking, submission_ok=not blocking and not unresolved,
                 blocking_draft_keys=blocking, unresolved_submission_keys=unresolved,
             )
 
 
-def _submission_ready(entry: CitationEvidence | None) -> bool:
-    return bool(
-        entry is not None and entry.record_verified and entry.claims
-        and all(
-            link.passage_located and link.author_confirmed and not link.reopened
-            and link.confirmed_version == link.version_label == entry.version_label
-            and link.claim_hash == _claim_hash(link.claim_text)
-            for link in entry.claims
-        )
-    )
+def _submission_ready(entry: CitationEvidence | None, live: dict[str, CitedSpan]) -> bool:
+    if entry is None or not entry.record_verified:
+        return False
+    confirmed = {
+        link.claim_span_id for link in entry.claims
+        if link.passage_located and link.author_confirmed and not link.reopened
+        and link.confirmed_version == link.version_label == entry.version_label
+        and link.claim_hash == _claim_hash(link.claim_text)
+    }
+    required = live.keys() | {
+        link.claim_span_id for link in entry.claims if not live or _SPAN.fullmatch(link.claim_span_id) is None
+    }
+    return bool(required) and required <= confirmed

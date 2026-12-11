@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -119,6 +120,61 @@ def test_draft_gate_scans_a_branch_without_a_checkout(client, paper_repo, git_he
     assert result["problems"][0]["key"] == "branch-key"
 
 
+@pytest.mark.parametrize("live", [False, True])
+def test_draft_gate_reads_the_target_branch_ledger(client, paper_repo, tmp_path, git_helper, monkeypatch, live):
+    branch = tmp_path / "draft"
+    git_helper(paper_repo, "worktree", "add", "-qb", "draft", str(branch))
+    (branch / ".galley").mkdir()
+    (branch / ".galley" / "evidence.json").write_text(json.dumps({
+        "entries": [{"bib_key": "ledger-only", "source_origin": "ai"}],
+    }))
+    (branch / "refs.bib").write_text("@misc{ledger-only,title={An unverified item}}")
+    if not live:
+        git_helper(branch, "add", "-f", ".galley/evidence.json", "refs.bib")
+        git_helper(branch, "commit", "-qm", "Register the branch citation")
+        git_helper(paper_repo, "worktree", "remove", str(branch))
+
+    monkeypatch.setattr(latex, "compile_pdf", lambda *a: pytest.fail("the branch ledger must be checked"))
+    status = _compile(client, {"branch": "draft"})
+    assert not status["ok"]
+    assert [(p["kind"], p["key"]) for p in status["problems"]] == [("unverified_ai_bib", "ledger-only")]
+
+
+@pytest.mark.parametrize("checkout", ["accepted", "detached", "live"])
+def test_compile_snapshot_strips_external_bibliography_links(
+    client, paper_repo, tmp_path, git_helper, monkeypatch, checkout,
+):
+    external = tmp_path / "bibliography"
+    external.mkdir()
+    bib = external / "refs.bib"
+    bib.write_text("@misc{external,title={Unverified},source_origin={ai}}")
+    root = paper_repo
+    branch = None
+    if checkout != "accepted":
+        branch = "draft"
+        root = tmp_path / branch
+        git_helper(paper_repo, "worktree", "add", "-qb", branch, str(root))
+    (root / "external.bib").symlink_to(bib)
+    (root / "external-dir").symlink_to("../bibliography", target_is_directory=True)
+    (root / "local.bib").write_text("@misc{local,title={An author source}}")
+    (root / "internal.bib").symlink_to(root / "local.bib" if checkout != "detached" else "local.bib")
+    if checkout == "detached":
+        git_helper(root, "add", "-A")
+        git_helper(root, "commit", "-qm", "Add the bibliography links")
+        git_helper(paper_repo, "worktree", "remove", str(root))
+
+    def compile_snapshot(tree, main_tex, outdir):
+        for name in ("external.bib", "external-dir"):
+            assert not (tree / name).exists() and not (tree / name).is_symlink()
+        assert (tree / "internal.bib").resolve() == tree / "local.bib"
+        return _good_build(tree, main_tex, outdir)
+
+    monkeypatch.setattr(latex, "compile_pdf", compile_snapshot)
+    status = _compile(client, {"branch": branch} if branch else None)
+    assert status["ok"], status["problems"]
+    assert bib.is_file()
+
+
 def _patch(client, path="main.tex", **overrides):
     opened = client.get("/api/file", params={"path": path}).json()
     return {
@@ -163,6 +219,76 @@ def test_patch_preserves_crlf_and_serializes_competing_requests(client, paper_re
     assert sorted(reply.status_code for reply in replies) == [200, 409]
     assert path.read_bytes() == b"first\r\nsecond\r\nkeep\r\n"
     assert path.stat().st_mode & 0o777 == 0o640
+
+
+def _before_final_write_check(monkeypatch, redirect):
+    replace_at = files._replace_at
+
+    def replace_with_edit(directory, name, data, mode, *, check=None, exclusive=False):
+        assert check is not None
+
+        def check_after_edit():
+            redirect()
+            check()
+
+        replace_at(directory, name, data, mode, check=check_after_edit, exclusive=exclusive)
+
+    monkeypatch.setattr(files, "_replace_at", replace_with_edit)
+
+
+@pytest.mark.parametrize("save", ["replace", "in_place", "same_contents"])
+def test_patch_conflicts_with_an_external_save_after_its_temporary_file_is_written(
+    client, paper_repo, monkeypatch, save,
+):
+    path = paper_repo / "notes.tex"
+    path.write_text("original\n")
+    request = _patch(client, "notes.tex")
+    external_text = "original\n" if save == "same_contents" else "external\n"
+
+    def editor_save():
+        info = path.stat()
+        replacement = path if save == "in_place" else path.with_suffix(".swap")
+        replacement.write_text(external_text)
+        os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+        if replacement != path:
+            replacement.replace(path)
+
+    _before_final_write_check(monkeypatch, editor_save)
+    response = client.post("/api/files/patch", json=request)
+    assert response.status_code == 409, response.text
+    assert response.json()["current_fingerprint"] == files.digest(external_text)
+    assert path.read_text() == external_text
+    assert not list(paper_repo.glob(".galley-upload-*"))
+
+
+@pytest.mark.parametrize("operation", ["patch", "save"])
+def test_content_writes_refuse_a_parent_directory_replaced_by_a_link(
+    client, paper_repo, tmp_path, monkeypatch, operation,
+):
+    parent = paper_repo / "sections"
+    parent.mkdir()
+    (parent / "notes.tex").write_text("original\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "notes.tex").write_text("outside\n")
+    rel = "sections/notes.tex"
+    request = _patch(client, rel)
+    moved = paper_repo / "previous-sections"
+
+    def redirect():
+        parent.rename(moved)
+        parent.symlink_to(outside, target_is_directory=True)
+
+    _before_final_write_check(monkeypatch, redirect)
+    if operation == "patch":
+        response = client.post("/api/files/patch", json=request)
+        assert "current_fingerprint" in response.json()
+    else:
+        response = client.put(f"/api/files/{rel}", json={"content": "new", "if_match": request["base_fingerprint"]})
+    assert response.status_code == 409, response.text
+    assert (outside / "notes.tex").read_text() == "outside\n"
+    assert (moved / "notes.tex").read_text() == "original\n"
+    assert not list(moved.glob(".galley-upload-*"))
 
 
 @pytest.mark.parametrize(("method", "path"), [
@@ -272,3 +398,39 @@ def test_a_real_build_serves_synctex_from_its_snapshot(client):
     mapped = client.get("/api/synctex/view", params={"path": "main.tex", "line": 4})
     assert mapped.status_code == 200, mapped.text
     assert mapped.json()["areas"]
+
+
+def test_editing_a_build_dependency_makes_the_pdf_stale(client, paper_repo, monkeypatch):
+    monkeypatch.setattr(latex, "compile_pdf", _good_build)
+    good = _compile(client)
+    assert good["ok"] and not good["stale"]
+    for extension in ("sty", "cls", "bst", "bbx", "cbx", "def", "cfg"):
+        dependency = paper_repo / f"local.{extension}"
+        dependency.write_text("% local dependency\n")
+        added = client.get("/api/build/status").json()
+        assert added["source_rev"] != good["source_rev"] and added["stale"], extension
+        dependency.write_text("% edited dependency\n")
+        edited = client.get("/api/build/status").json()
+        assert edited["source_rev"] != added["source_rev"] and edited["stale"], extension
+        assert edited["pdf_rev"] == good["pdf_rev"]
+        dependency.unlink()
+
+
+def test_accepted_generation_cleanup_cannot_remove_a_branch_named_build(
+    client, config, paper_repo, git_helper, monkeypatch,
+):
+    git_helper(paper_repo, "branch", "build")
+    monkeypatch.setattr(latex, "compile_pdf", _good_build)
+    branch = _compile(client, {"branch": "build"})
+    assert branch["ok"]
+    branch_pdf = Path(branch["pdf"])
+    accepted_dir = config.paths.state_dir / "build" / "generations"
+    assert not branch_pdf.is_relative_to(accepted_dir)
+
+    for _ in range(3):
+        assert _compile(client)["ok"]
+    assert len(list(accepted_dir.glob("build-????????"))) == 2
+    assert branch_pdf.is_file()
+    result = client.get("/api/pdf", params={"branch": "build"})
+    assert result.content == b"%PDF known good"
+    assert result.headers["X-Galley-Pdf-Rev"] == branch["pdf_rev"]

@@ -46,10 +46,12 @@ class Deps:
         """
         if review and src is not None:
             return self.pdf_path(src, review).parent / "tree"
+        snapshot = self.pdf_path(src, review).parent / ".galley" / "source"
+        if snapshot.is_dir():
+            return snapshot
         if src is not None:
             return source.built_in(self.cfg, src)
-        snapshot = self.pdf_path(src, review).parent / ".galley" / "source"
-        return snapshot if snapshot.is_dir() else self.cfg.paths.paper_repo
+        return self.cfg.paths.paper_repo
 
     def pdf_path(self, src: Source | None, review: bool) -> Path:
         store = self.build_store(src, review)
@@ -59,14 +61,7 @@ class Deps:
         return latex.BuildStore(self._legacy_pdf(src, review))
 
     def _legacy_pdf(self, src: Source | None, review: bool) -> Path:
-        """Where a build of this source lands.
-
-        Keyed by the branch rather than by a session, so a branch's PDF outlives
-        the conversation that made it. Old `build/<session id>/` directories are
-        orphaned by that change and can stay orphaned: `state_dir/build` is
-        throwaway output, never cached and never read back, so there is nothing
-        to migrate and nobody should write a migration.
-        """
+        """Where a build of this source lands."""
         stem = Path(self.cfg.paper.main_tex).stem
         if review and src is not None:
             return self.cfg.paths.state_dir / "review" / src.slug / "latexdiff.pdf"

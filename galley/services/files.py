@@ -9,24 +9,25 @@ Build artifacts, `.worktrees/`, and ignored files never appear.
 The same rule decides what may be written. A path `.gitignore` covers is
 refused rather than created, because a file that cannot reach Overleaf cannot
 be part of the paper, and a silent success there looks exactly like a bug.
-`resolve()` is the one containment check in Galley; every function below that
-touches the disk goes through it.
+Reads resolve paths inside the project. Content writes also pin their parent
+directories before creating files.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
-import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 import fcntl
 import stat
-from typing import Literal, Self
+from typing import BinaryIO, Literal, Self
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -44,7 +45,7 @@ def digest(text: str) -> str:
     """
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
-def fingerprints(path: Path) -> set[str]:
+def _fingerprints(data: bytes) -> set[str]:
     """Every fingerprint a reader of this file could have been handed.
 
     Two, because the file reaches the browser two ways: the editor gets its
@@ -53,10 +54,8 @@ def fingerprints(path: Path) -> set[str]:
     would otherwise refuse every guarded write from one side or the other.
     A file that is not there matches only a reader who saw it empty.
     """
-    if not path.is_file():
-        return {digest("")}
-    raw = path.read_bytes().decode("utf-8", errors="replace")
-    return {digest(raw), digest(raw.replace("\r\n", "\n").replace("\r", "\n"))}
+    raw = data.decode("utf-8", errors="replace")
+    return {digest(raw), digest(normalize_lines(raw))}
 
 
 IMAGE_SUFFIXES = frozenset(".png .jpg .jpeg .gif .svg .webp".split())
@@ -110,6 +109,14 @@ class Refused(ValueError):
     an invalid name by retyping it, and one of these by doing something else
     first.
     """
+
+
+class _UnsafeWritePath(Refused):
+    """A directory or file changed into an unsafe write target."""
+
+
+class _ConcurrentEdit(RuntimeError):
+    """The open file no longer matches its pathname or original contents."""
 
 
 def kind_of(rel: str) -> str:
@@ -430,7 +437,7 @@ def create(repo: Path, parent: str, name: str, *, folder: bool = False) -> str:
     as the rail is concerned, and Galley never adds a path you did not tick.
     """
     check_name(name)
-    _folder(repo, parent)
+    directory = _folder(repo, parent)
     rel = _joined(parent, name)
     target = _entry(repo, rel)
     if _is_there(target):
@@ -440,10 +447,14 @@ def create(repo: Path, parent: str, name: str, *, folder: bool = False) -> str:
             f".gitignore covers {rel}, so it would never reach Overleaf. "
             "Pick another name, or take the pattern out of .gitignore."
         )
-    if folder:
-        target.mkdir()
-    else:
-        target.touch()
+    try:
+        with _parent_fd(directory / name) as parent_fd:
+            if folder:
+                os.mkdir(name, dir_fd=parent_fd)
+            else:
+                os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666, dir_fd=parent_fd))
+    except FileExistsError as exc:
+        raise Refused(f"{rel} is already there") from exc
     return rel
 
 
@@ -517,7 +528,7 @@ def upload(
     that took an afternoon to make.
     """
     check_name(name)
-    _folder(repo, parent)
+    directory = _folder(repo, parent)
     rel = _joined(parent, name)
     if len(data) > MAX_UPLOAD_BYTES:
         raise Refused(
@@ -534,27 +545,73 @@ def upload(
             f".gitignore covers {rel}, so it would never reach Overleaf. "
             "Rename it, or take the pattern out of .gitignore."
         )
-    atomic_write(target, data)
+    try:
+        with _parent_fd(directory / name) as parent_fd:
+            _replace_at(parent_fd, name, data, 0o644, exclusive=not replace)
+    except FileExistsError as exc:
+        raise Refused(f"{rel} is already there") from exc
     return rel
 
 
-def atomic_write(target: Path, data: bytes, *, mode: int = 0o644) -> None:
-    """A figure arrives complete or not at all.
-
-    An upload can fail halfway — the browser goes away, the disk fills — and
-    writing straight into the project would leave a truncated PDF where a plot
-    used to be. The rename at the end is the only moment the project changes.
-    """
-    handle, temporary = tempfile.mkstemp(dir=target.parent, prefix=".galley-upload-")
+@contextmanager
+def _parent_fd(target: Path, *, create: bool = False) -> Generator[int, None, None]:
+    """Pin each directory component without following a replaced symlink."""
+    parts = target.absolute().parts
+    if len(parts) < 2 or ".." in parts:
+        raise _UnsafeWritePath("invalid write path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(parts[0], flags)
     try:
-        with open(handle, "wb") as fh:
-            fh.write(data)
-        # mkstemp is 0600; a file in the paper should read like the rest of it.
-        os.chmod(temporary, mode)
-        os.replace(temporary, target)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
+        for name in parts[1:-1]:
+            try:
+                child = os.open(name, flags, dir_fd=descriptor)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(name, dir_fd=descriptor)
+                except FileExistsError:
+                    pass
+                child = os.open(name, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        yield descriptor
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise _UnsafeWritePath("a component of the write path is no longer a directory") from exc
         raise
+    finally:
+        os.close(descriptor)
+
+
+def _replace_at(
+    directory: int, name: str, data: bytes, mode: int, *,
+    check: Callable[[], None] | None = None, exclusive: bool = False,
+) -> None:
+    temporary = f".galley-upload-{uuid.uuid4().hex}"
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+        if check is not None:
+            check()
+        if exclusive:
+            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        else:
+            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+
+
+def atomic_write(target: Path, data: bytes, *, mode: int = 0o644) -> None:
+    """Publish a complete file with one rename inside its pinned directory."""
+    with _parent_fd(target) as directory:
+        _replace_at(directory, target.name, data, mode)
 
 
 class LineRange(BaseModel):
@@ -616,6 +673,101 @@ def editable_path(repo: Path, rel: str) -> Path:
     return target
 
 
+def _write_path(repo: Path, rel: str) -> Path:
+    target = editable_path(repo, rel)
+    if not target.is_relative_to(repo.absolute()):
+        raise _UnsafeWritePath("the paper checkout moved")
+    return target
+
+
+def _file_signature(info: os.stat_result | None) -> tuple[int, ...] | None:
+    if info is None:
+        return None
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, info.st_ctime_ns)
+
+
+def _read_open_file(handle: BinaryIO | None, limit: int | None) -> tuple[os.stat_result | None, bytes]:
+    if handle is None:
+        return None, b""
+    info = os.fstat(handle.fileno())
+    if not stat.S_ISREG(info.st_mode):
+        raise Refused("this path is not a regular file")
+    if limit is not None and info.st_size > limit:
+        raise Refused("this file is too large to edit")
+    handle.seek(0)
+    data = handle.read() if limit is None else handle.read(limit + 1)
+    if len(data) != info.st_size or _file_signature(os.fstat(handle.fileno())) != _file_signature(info):
+        raise _ConcurrentEdit
+    return info, data
+
+
+@dataclass
+class _EditTarget:
+    path: Path
+    parent: int
+    handle: BinaryIO | None
+    info: os.stat_result | None
+    original: bytes
+    limit: int | None
+
+    def replace(self, data: bytes, resolve_again: Callable[[], Path]) -> None:
+        def check() -> None:
+            try:
+                if resolve_again() != self.path:
+                    raise _ConcurrentEdit
+                info, current = _read_open_file(self.handle, self.limit)
+                if _file_signature(info) != _file_signature(self.info) or current != self.original:
+                    raise _ConcurrentEdit
+                with _parent_fd(self.path) as fresh:
+                    if not os.path.samestat(os.fstat(fresh), os.fstat(self.parent)):
+                        raise _ConcurrentEdit
+                    try:
+                        named = os.stat(self.path.name, dir_fd=fresh, follow_symlinks=False)
+                    except FileNotFoundError:
+                        named = None
+                    if _file_signature(named) != _file_signature(self.info):
+                        raise _ConcurrentEdit
+            except (ValueError, FileNotFoundError) as exc:
+                raise _ConcurrentEdit from exc
+
+        mode = stat.S_IMODE(self.info.st_mode) if self.info is not None else 0o644
+        _replace_at(self.parent, self.path.name, data, mode, check=check, exclusive=self.info is None)
+
+
+@contextmanager
+def _edit_target(
+    target: Path, *, create: bool = False, limit: int | None = None,
+) -> Generator[_EditTarget, None, None]:
+    with _parent_fd(target, create=create) as parent:
+        try:
+            fd = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except FileNotFoundError:
+            yield _EditTarget(target, parent, None, None, b"", limit)
+            return
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise Refused("this path is not a regular file")
+        with os.fdopen(fd, "rb", buffering=0) as handle:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSYS, errno.ENOTSUP):
+                    raise
+            info, original = _read_open_file(handle, limit)
+            yield _EditTarget(target, parent, handle, info, original, limit)
+
+
+def write_file(repo: Path, rel: str, data: bytes, *, if_match: str | None) -> None:
+    target = _write_path(repo, rel)
+    try:
+        with _edit_target(target, create=if_match in (None, digest(""))) as edit:
+            if if_match is not None and if_match not in _fingerprints(edit.original):
+                raise _ConcurrentEdit
+            edit.replace(data, lambda: _write_path(repo, rel))
+    except (_ConcurrentEdit, _UnsafeWritePath, FileExistsError, FileNotFoundError) as exc:
+        raise Refused(f"{rel} changed on disk. Reload before saving.") from exc
+
+
 def line_span(text: str, start: int, end: int) -> tuple[str, str, str]:
     """Split around inclusive one-based lines, leaving their final EOL outside."""
     lines = re.findall(r"[^\r\n]+(?:\r\n|\r|\n|$)|\r\n|\r|\n", text)
@@ -635,7 +787,10 @@ def normalize_lines(text: str) -> str:
 def patch_buffer(target: Path) -> str:
     if target.stat().st_size > MAX_TEXT_BYTES:
         raise Refused("this file is too large to edit")
-    raw = target.read_bytes()
+    return _decode_patch(target.read_bytes())
+
+
+def _decode_patch(raw: bytes) -> str:
     if b"\0" in raw:
         raise Refused("this file is binary")
     try:
@@ -646,29 +801,29 @@ def patch_buffer(target: Path) -> str:
 
 def apply_patch(repo: Path, request: PatchApplyRequest) -> PatchApplyResponse:
     with edit_lock(repo):
-        target = editable_path(repo, request.path)
-        current_rev = revision.stamp(repo)
+        target = _write_path(repo, request.path)
         try:
-            raw = patch_buffer(target)
-        except FileNotFoundError as exc:
-            raise StalePatch(current_rev, digest("")) from exc
-        fingerprint = digest(raw)
-        if request.base_rev != current_rev or request.base_fingerprint != fingerprint:
-            raise StalePatch(current_rev, fingerprint)
-        try:
-            before, original, after = line_span(raw, request.line_start, request.line_end)
-        except IndexError as exc:
-            raise StalePatch(current_rev, fingerprint) from exc
-        if normalize_lines(original) != normalize_lines(request.expected_original):
-            raise StalePatch(current_rev, fingerprint)
-        if "\0" in request.replacement:
-            raise Refused("replacement contains a NUL byte")
-        ending = re.search(r"\r\n|\r|\n", original + after + before)
-        replacement = normalize_lines(request.replacement).replace(
-            "\n", ending[0] if ending else "\n"
-        )
-        result = before + replacement + after
-        if target.read_bytes() != raw.encode():
-            raise StalePatch(revision.stamp(repo), digest(patch_buffer(target)))
-        atomic_write(target, result.encode(), mode=stat.S_IMODE(target.stat().st_mode))
+            with _edit_target(target, limit=MAX_TEXT_BYTES) as edit:
+                if edit.info is None:
+                    raise _ConcurrentEdit
+                raw = _decode_patch(edit.original)
+                if request.base_rev != revision.stamp(repo) or request.base_fingerprint != digest(raw):
+                    raise _ConcurrentEdit
+                before, original, after = line_span(raw, request.line_start, request.line_end)
+                if normalize_lines(original) != normalize_lines(request.expected_original):
+                    raise _ConcurrentEdit
+                if "\0" in request.replacement:
+                    raise Refused("replacement contains a NUL byte")
+                ending = re.search(r"\r\n|\r|\n", original + after + before)
+                replacement = normalize_lines(request.replacement).replace("\n", ending[0] if ending else "\n")
+                result = before + replacement + after
+                edit.replace(result.encode(), lambda: _write_path(repo, request.path))
+        except (_ConcurrentEdit, _UnsafeWritePath, FileNotFoundError, IndexError) as exc:
+            current = ""
+            try:
+                with _edit_target(_write_path(repo, request.path), limit=MAX_TEXT_BYTES) as latest:
+                    current = _decode_patch(latest.original)
+            except (_ConcurrentEdit, ValueError, FileNotFoundError):
+                pass
+            raise StalePatch(revision.stamp(repo), digest(current)) from exc
         return PatchApplyResponse(new_rev=revision.stamp(repo), new_fingerprint=digest(result))

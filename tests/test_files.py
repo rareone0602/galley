@@ -102,6 +102,29 @@ def test_reading_a_file_returns_it_verbatim(client, paper_repo: Path) -> None:
     assert body["type"] == "tex"
 
 
+@pytest.mark.parametrize("suffix", ["html", "xhtml", "svg", "js", "mjs", "xml", "unknown"])
+def test_project_blobs_with_active_or_unknown_formats_are_downloads(client, paper_repo: Path, suffix) -> None:
+    name = f"asset.{suffix}"
+    (paper_repo / name).write_bytes(b"example file")
+    response = client.get("/api/blob", params={"path": name})
+    assert response.status_code == 200 and response.content == b"example file"
+    assert response.headers["Content-Disposition"].startswith("attachment;")
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["Content-Security-Policy"] == "sandbox"
+    assert response.headers["Content-Type"] == "application/octet-stream"
+
+
+@pytest.mark.parametrize(("suffix", "mime"), [("png", "image/png"), ("pdf", "application/pdf"), ("txt", "text/plain")])
+def test_passive_project_blobs_keep_inline_previews(client, paper_repo: Path, suffix, mime) -> None:
+    name = f"asset.{suffix}"
+    (paper_repo / name).write_bytes(b"example file")
+    response = client.get("/api/blob", params={"path": name})
+    assert response.status_code == 200 and response.content == b"example file"
+    assert "Content-Disposition" not in response.headers
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["Content-Type"].split(";")[0] == mime
+
+
 def test_a_figure_is_reported_but_not_decoded(client, paper_repo: Path) -> None:
     blob = b"%PDF-1.5\n\x00\x01binary"
     (paper_repo / "plot.pdf").write_bytes(blob)
