@@ -83,8 +83,8 @@ export default function PdfPane({
   const repo = useRepo()
   /** The build last asked for, as the build routes report it. */
   const [work, setWork] = useState<BuildStatus | null>(null)
-  /** A build request that got no answer at all (as against a failed build). */
-  const [unreached, setUnreached] = useState<string | null>(null)
+  /** A build request or status poll that got no answer at all (as against a failed build). */
+  const [unreached, setUnreached] = useState<{ phase: 'start' | 'poll'; message: string } | null>(null)
   /** A build has been asked for and its first answer is not back yet. */
   const [kicking, setKicking] = useState(false)
   const [mode, setMode] = useState<Mode>('accepted')
@@ -172,10 +172,11 @@ export default function PdfPane({
       }
     }
 
-    const lost = (e: unknown) => {
+    const lost = (phase: 'start' | 'poll', e: unknown) => {
       if (mine !== generation.current) return
       record('error.shown', { where: 'pdf', reason: 'build' })
-      setUnreached(e instanceof Error ? e.message : String(e))
+      setWork((prev) => (prev?.state === 'running' ? null : prev))
+      setUnreached({ phase, message: e instanceof Error ? e.message : String(e) })
     }
 
     try {
@@ -196,13 +197,13 @@ export default function PdfPane({
           }
         } catch (e) {
           window.clearInterval(id)
-          lost(e)
+          lost('poll', e)
         }
       }, 2000)
       poll.current = id
     } catch (e) {
       if (mine === generation.current) setKicking(false)
-      lost(e)
+      lost('start', e)
     }
   }
 
@@ -446,8 +447,12 @@ export default function PdfPane({
 
         {unreached && (
           <div className="notice bad">
-            <strong>the build could not be asked for.</strong>
-            <pre style={{ marginTop: 6 }}>{unreached}</pre>
+            <strong>
+              {unreached.phase === 'start'
+                ? 'the build could not be asked for.'
+                : 'lost contact with the build while it was running.'}
+            </strong>
+            <pre style={{ marginTop: 6 }}>{unreached.message}</pre>
           </div>
         )}
         {failedOutright && (

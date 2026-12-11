@@ -297,7 +297,9 @@ function RecordFact({
     ? 'provide the registry and identifier to verify.'
     : manual && !canonical.trim()
       ? 'paste one complete BibTeX entry for a source verified by hand.'
-      : null
+      : manual && !version.trim()
+        ? 'enter the edition or version for a source verified by hand.'
+        : null
 
   /** Let the backend read the registry off the entry. */
   async function infer() {
@@ -389,7 +391,7 @@ function RecordFact({
                 onChange={(e) => setIdentifier(e.target.value)}
                 placeholder={REGISTRIES.find((r) => r.id === (manual ? 'manual' : registry))?.placeholder}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') void submit()
+                  if (e.key === 'Enter' && busy === null) void submit()
                 }}
               />
             </label>
