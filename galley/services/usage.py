@@ -95,6 +95,11 @@ KINDS: tuple[Kind, ...] = (
     # -- waiting, and walls
     Kind("compile.run", "how long a build takes, and how often it fails"),
     Kind("compile.ask_fix", "whether a failed build is ever handed to Claude"),
+    Kind("quick.action", "which selection actions are used, and how often"),
+    Kind("patch.apply", "whether tightened proposals are accepted or hit stale conflicts"),
+    Kind("evidence.verify", "how often citations are verified against registries"),
+    Kind("evidence.passage", "how often supporting passages are located"),
+    Kind("evidence.confirm", "how often claim applicability is confirmed"),
     Kind("git.commit", "committing"),
     Kind("git.sync", "publishing, and what stopped it"),
     # `reason` on these two is a short slug, not the message: slugs group into

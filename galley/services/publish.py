@@ -244,7 +244,15 @@ def continue_rebase(cfg: Config) -> SyncResult:
             conflicts=remaining,
         )
     try:
-        git.run(repo, "-c", "core.editor=true", "rebase", "--continue", timeout=120)
+        git.run(
+            repo,
+            "-c",
+            "core.editor=true",
+            "rebase",
+            "--continue",
+            timeout=120,
+            env_extra={"GIT_EDITOR": "true"},
+        )
     except git.GitError as exc:
         return SyncResult(False, "rebase", str(exc), conflicts=git.conflicted(repo))
     return SyncResult(True, "rebase", "rebase continued; sync again to push")

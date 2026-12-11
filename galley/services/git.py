@@ -63,14 +63,23 @@ class FileStatus:
         return self.index == "?"
 
 
-def run(repo: Path, *args: str, check: bool = True, timeout: float = 120) -> str:
+def run(
+    repo: Path,
+    *args: str,
+    check: bool = True,
+    timeout: float = 120,
+    env_extra: dict[str, str] | None = None,
+) -> str:
+    env = child_env()
+    if env_extra:
+        env.update(env_extra)
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo), *args],
             capture_output=True,
             text=True,
             timeout=timeout,
-            env=child_env(),
+            env=env,
         )
     except subprocess.TimeoutExpired as exc:
         # A remote that accepts the connection and then says nothing hangs here
