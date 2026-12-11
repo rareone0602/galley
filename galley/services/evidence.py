@@ -1,0 +1,652 @@
+"""A paper's bibliographic record, located passage and author confirmation."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, Literal, Self
+from urllib.parse import quote, urlencode
+from xml.etree import ElementTree
+
+import httpx
+from pydantic import BaseModel, Field, StringConstraints, ValidationError, model_validator
+
+from .files import edit_lock, editable_path, line_span, normalize_lines
+from .project import BibEntry, bib_entries, citation_spans_in
+from .revision import input_paths
+
+SourceOrigin = Literal["author", "ai"]
+Registry = Literal["crossref", "arxiv", "dblp", "manual"]
+NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class ClaimLink(BaseModel):
+    claim_span_id: str
+    claim_text: str
+    claim_hash: str
+    passage_located: bool
+    passage_quote: str
+    page_or_section: str
+    version_label: str
+    author_confirmed: bool = False
+    confirmed_version: str | None = None
+    reopened: bool = False
+
+
+class CitationEvidence(BaseModel):
+    bib_key: str
+    source_origin: SourceOrigin = "author"
+    record_verified: bool = False
+    registry: Registry | None = None
+    resolved_id: str | None = None
+    canonical_bib: str | None = None
+    version_label: str | None = None
+    claims: list[ClaimLink] = Field(default_factory=lambda: [])
+
+
+class EvidenceLedgerResponse(BaseModel):
+    entries: list[CitationEvidence]
+    unverified_ai_keys: list[str]
+
+
+class VerifyCitationRequest(BaseModel):
+    bib_key: NonEmpty
+    source_origin: SourceOrigin = "author"
+    registry: Registry | None = None
+    resolved_id: NonEmpty | None = None
+    version_label: NonEmpty | None = None
+    canonical_bib: NonEmpty | None = None
+
+    @model_validator(mode="after")
+    def check_source(self) -> Self:
+        if self.registry is None:
+            if any(
+                (self.resolved_id, self.version_label, self.canonical_bib)
+            ):
+                raise ValueError("Use a registry when specifying record metadata")
+        elif not self.resolved_id:
+            raise ValueError("A registry needs a resolved_id")
+        elif self.registry == "manual":
+            if self.source_origin != "author" or not self.canonical_bib or not self.version_label:
+                raise ValueError("Manual verification requires an author source, BibTeX and a version")
+        elif self.canonical_bib is not None:
+            raise ValueError("Only a manual source accepts client-supplied BibTeX")
+        return self
+
+
+class LocatePassageRequest(BaseModel):
+    bib_key: NonEmpty
+    claim_span_id: NonEmpty
+    claim_text: str | None = Field(default=None, min_length=1)
+    passage_quote: NonEmpty
+    page_or_section: NonEmpty
+    version_label: NonEmpty
+
+
+class ConfirmApplicabilityRequest(BaseModel):
+    bib_key: NonEmpty
+    claim_span_id: NonEmpty
+    claim_text: str | None = Field(default=None, min_length=1)
+    version_label: NonEmpty | None = None
+    confirmed: bool = True
+
+
+class CitationGateRequest(BaseModel):
+    cited_keys: list[NonEmpty] = Field(default_factory=lambda: [])
+
+
+class CitationGateResponse(BaseModel):
+    draft_ok: bool
+    submission_ok: bool
+    blocking_draft_keys: list[str]
+    unresolved_submission_keys: list[str]
+
+
+class _StoredLedger(BaseModel):
+    entries: list[CitationEvidence] = Field(default_factory=lambda: [])
+
+
+class EvidenceConflict(ValueError):
+    pass
+
+
+class RegistryError(RuntimeError):
+    pass
+
+
+RegistryFetcher = Callable[[str], str]
+
+
+def fetch_registry(url: str) -> str:
+    response = httpx.get(url, timeout=10, headers={
+        "Accept": "application/sparql-results+json" if url.startswith("https://sparql.dblp.org/") else "*/*",
+    })
+    response.raise_for_status()
+    return response.text
+
+
+_DOI = re.compile(r"10\.\d{4,9}/\S+", re.IGNORECASE)
+_ARXIV = re.compile(r"(?:\d{4}\.\d{4,5}|[A-Za-z][\w.-]*/\d{7})(?:v[1-9]\d*)?")
+_DBLP = re.compile(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)+")
+_ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+def _doi(text: str) -> str:
+    return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", text, flags=re.I).lower()
+
+
+def _arxiv_id(text: str) -> str:
+    return re.sub(r"^(?:https?://arxiv\.org/abs/|arxiv:\s*)", "", text, flags=re.I)
+
+
+def _bib_value(text: str) -> str:
+    escaped = {c: "\\" + c for c in "&%#_${}"}
+    escaped["\\"] = r"\textbackslash{}"
+    return "".join(escaped.get(c, c) for c in " ".join(text.split()))
+
+
+def _arxiv_record(identifier: str, body: str) -> tuple[str, str]:
+    feed = ElementTree.fromstring(body)
+    entry = feed.find(f"{_ATOM}entry")
+    if entry is None:
+        raise RegistryError("arXiv returned no matching record")
+    actual = _arxiv_id(entry.findtext(f"{_ATOM}id", ""))
+    title = entry.findtext(f"{_ATOM}title", "").strip()
+    authors = " and ".join(
+        author.findtext(f"{_ATOM}name", "")
+        for author in entry.findall(f"{_ATOM}author")
+    )
+    year = entry.findtext(f"{_ATOM}published", "")[:4]
+    unversioned = re.sub(r"v\d+$", "", actual)
+    if (
+        not _ARXIV.fullmatch(actual) or identifier not in (actual, unversioned)
+        or not title or not authors or not year.isdecimal()
+    ):
+        raise RegistryError("arXiv returned incomplete or different metadata")
+    canonical = (
+        f"@misc{{arxiv:{actual},\n"
+        f"  title = {{{_bib_value(title)}}},\n"
+        f"  author = {{{_bib_value(authors)}}},\n"
+        f"  year = {{{year}}},\n"
+        f"  eprint = {{{actual}}},\n"
+        "  archivePrefix = {arXiv},\n"
+        f"  url = {{https://arxiv.org/abs/{actual}}}\n"
+        "}"
+    )
+    return actual, canonical
+
+
+class _SparqlValue(BaseModel):
+    value: str
+
+
+class _SparqlResults(BaseModel):
+    bindings: list[dict[str, _SparqlValue]]
+
+
+class _SparqlResponse(BaseModel):
+    results: _SparqlResults
+
+
+def _dblp_query(identifier: str) -> str:
+    uri = f"https://dblp.org/rec/{quote(identifier)}"
+    query = f"""
+        PREFIX dblp: <https://dblp.org/rdf/schema#>
+        SELECT ?title ?year ?bibtype ?journal ?booktitle ?volume ?number ?pages ?doi
+               ?person ?ordinal ?role WHERE {{
+          <{uri}> dblp:title ?title ;
+                  dblp:yearOfPublication ?year ;
+                  dblp:bibtexType ?bibtype .
+          OPTIONAL {{ <{uri}> dblp:publishedInJournal ?journal }}
+          OPTIONAL {{ <{uri}> dblp:publishedInBook ?booktitle }}
+          OPTIONAL {{ <{uri}> dblp:publishedInJournalVolume ?volume }}
+          OPTIONAL {{ <{uri}> dblp:publishedInJournalVolumeIssue ?number }}
+          OPTIONAL {{ <{uri}> dblp:pagination ?pages }}
+          OPTIONAL {{ <{uri}> dblp:doi ?doi }}
+          OPTIONAL {{
+            <{uri}> dblp:hasSignature ?signature .
+            ?signature dblp:signatureDblpName ?person ; dblp:signatureOrdinal ?ordinal .
+            VALUES ?role {{ dblp:AuthorSignature dblp:EditorSignature }}
+            ?signature a ?role .
+          }}
+        }}
+        ORDER BY ?ordinal ?person ?doi
+    """
+    return "https://sparql.dblp.org/sparql?" + urlencode({"query": " ".join(query.split())})
+
+
+def _dblp_record(identifier: str, body: str) -> str:
+    rows = _SparqlResponse.model_validate_json(body).results.bindings
+    if not rows:
+        raise RegistryError("DBLP returned no matching record")
+    first = rows[0]
+    entry_type = first["bibtype"].value.rsplit("#", 1)[-1].lower()
+    title, year = first["title"].value, first["year"].value
+    if not re.fullmatch(r"[a-z]+", entry_type) or not title.strip() or not year.isdecimal():
+        raise RegistryError("DBLP returned incomplete metadata")
+    fields = {"title": title, "year": year}
+    for name in ("journal", "booktitle", "volume", "number", "pages", "doi"):
+        item = first.get(name)
+        if item:
+            fields[name] = _doi(item.value) if name == "doi" else item.value
+    for role in ("author", "editor"):
+        names = [
+            row["person"].value for row in rows if "person" in row and "role" in row
+            and row["role"].value.endswith(f"#{role.capitalize()}Signature")
+        ]
+        if names:
+            fields[role] = " and ".join(dict.fromkeys(names))
+    fields["url"] = f"https://dblp.org/rec/{identifier}"
+    formatted = ",\n".join(f"  {name} = {{{_bib_value(value)}}}" for name, value in fields.items())
+    return f"@{entry_type}{{DBLP:{identifier},\n{formatted}\n}}"
+
+
+def _registry_record(
+    registry: Registry, identifier: str, fetcher: RegistryFetcher
+) -> tuple[str, str]:
+    if registry == "crossref":
+        identifier = _doi(identifier)
+        if not _DOI.fullmatch(identifier) or any(part in (".", "..") for part in identifier.split("/")):
+            raise EvidenceConflict("Provide a Crossref DOI")
+        url = f"https://api.crossref.org/works/{quote(identifier, safe='')}/transform/application/x-bibtex"
+    elif registry == "arxiv":
+        identifier = _arxiv_id(identifier)
+        if not _ARXIV.fullmatch(identifier):
+            raise EvidenceConflict("Provide an arXiv identifier")
+        url = "https://export.arxiv.org/api/query?" + urlencode({"id_list": identifier})
+    else:
+        identifier = re.sub(r"^(?:https?://dblp\.org/rec/|DBLP:)", "", identifier, flags=re.I)
+        identifier = identifier.removesuffix(".bib").removesuffix(".html")
+        if not _DBLP.fullmatch(identifier) or any(part in (".", "..") for part in identifier.split("/")):
+            raise EvidenceConflict("Provide a DBLP publication key")
+        url = _dblp_query(identifier)
+    try:
+        body = fetcher(url).strip()
+        if registry == "arxiv":
+            return _arxiv_record(identifier, body)
+        if registry == "dblp":
+            return identifier, _dblp_record(identifier, body)
+        entries = bib_entries(body)
+        if len(entries) == 1 and entries[0].fields.get("title", "").strip():
+            if registry == "crossref" and _doi(entries[0].fields.get("doi", "")) == identifier:
+                return identifier, body
+    except (httpx.HTTPError, OSError, ElementTree.ParseError, ValidationError, KeyError) as exc:
+        raise RegistryError(f"{registry} metadata lookup failed") from exc
+    raise RegistryError(f"{registry} returned incomplete or different metadata")
+
+
+def _bibliography(repo: Path) -> dict[str, list[BibEntry]]:
+    bib: dict[str, list[BibEntry]] = {}
+    for path in input_paths(repo):
+        if path.suffix.lower() == ".bib":
+            for entry in bib_entries(path.read_text(encoding="utf-8", errors="replace")):
+                bib.setdefault(entry.key, []).append(entry)
+    return bib
+
+
+def _ai_keys(bib: dict[str, list[BibEntry]]) -> set[str]:
+    return {
+        key for key, records in bib.items()
+        if any(
+            record.fields.get("source_origin", record.fields.get("source-origin", "")).strip().lower()
+            == "ai" for record in records
+        )
+    }
+
+
+@dataclass(frozen=True)
+class CitedSpan:
+    id: str
+    text: str
+
+
+def _paper_citations(repo: Path, bib: dict[str, list[BibEntry]]) -> dict[str, dict[str, CitedSpan]]:
+    citations: dict[str, dict[str, CitedSpan]] = {}
+    for path in input_paths(repo):
+        if path.suffix.lower() != ".tex":
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        rel = path.relative_to(repo.resolve()).as_posix()
+        for key, start, end in citation_spans_in(text):
+            span_id = f"{rel}#L{start}" + (f"-L{end}" if end != start else "")
+            _, span_text, _ = line_span(text, start, end)
+            for item in bib if key == "*" else (key,):
+                citations.setdefault(item, {})[span_id] = CitedSpan(span_id, span_text)
+    return citations
+
+
+def _infer_registry(records: list[BibEntry]) -> tuple[Registry, str] | None:
+    choices: set[tuple[Registry, str]] = set()
+    for record in records:
+        fields = record.fields
+        doi = _doi(fields.get("doi", ""))
+        arxiv = _arxiv_id(fields.get("eprint", ""))
+        url = fields.get("url", "")
+        if _DOI.fullmatch(doi):
+            choices.add(("crossref", doi))
+        elif _ARXIV.fullmatch(arxiv):
+            choices.add(("arxiv", arxiv))
+        elif url.startswith("https://arxiv.org/abs/"):
+            choices.add(("arxiv", url))
+        elif record.key.startswith("DBLP:"):
+            choices.add(("dblp", record.key))
+        elif url.startswith("https://dblp.org/rec/"):
+            choices.add(("dblp", url))
+    return next(iter(choices)) if len(choices) == 1 else None
+
+
+def _same_identifier(registry: Registry, bib_id: str, verified_id: str) -> bool:
+    if registry == "crossref":
+        return _doi(bib_id) == verified_id
+    if registry == "arxiv":
+        expected = _arxiv_id(bib_id)
+        return expected == verified_id or expected == re.sub(r"v\d+$", "", verified_id)
+    if registry == "dblp":
+        expected = re.sub(r"^(?:https?://dblp\.org/rec/|DBLP:)", "", bib_id, flags=re.I)
+        return expected.removesuffix(".bib").removesuffix(".html") == verified_id
+    return False
+
+
+def _title_key(value: str) -> str:
+    # BibTeX uses braces to preserve capitalization. Ignore punctuation and
+    # spacing when comparing the human-readable titles.
+    return "".join(char for char in value.casefold() if char.isalnum())
+
+
+def _matches_record(
+    entry: CitationEvidence, records: list[BibEntry]
+) -> bool:
+    if entry.registry is None or entry.resolved_id is None or entry.canonical_bib is None:
+        return False
+    canonical = bib_entries(entry.canonical_bib)
+    if len(canonical) != 1:
+        return False
+    title = _title_key(canonical[0].fields.get("title", ""))
+    for record in records:
+        inferred = _infer_registry([record])
+        if inferred is not None and inferred[0] == entry.registry:
+            if not _same_identifier(entry.registry, inferred[1], entry.resolved_id):
+                return False
+        elif not title or _title_key(record.fields.get("title", "")) != title:
+            return False
+    return True
+
+
+_SPAN = re.compile(r"(?P<path>.+)#L(?P<start>[1-9]\d*)(?:-L(?P<end>[1-9]\d*))?")
+
+
+def _source_claim(repo: Path, span_id: str) -> str | None:
+    match = _SPAN.fullmatch(span_id)
+    if match is None:
+        return None
+    try:
+        path = editable_path(repo, match["path"])
+        start, end = int(match["start"]), int(match["end"] or match["start"])
+        if end < start:
+            return None
+        return line_span(path.read_text(encoding="utf-8"), start, end)[1]
+    except (FileNotFoundError, ValueError, IndexError, IsADirectoryError):
+        return None
+
+
+def _claim_hash(claim_text: str) -> str:
+    return hashlib.sha256(claim_text.encode()).hexdigest()
+
+
+def _reopen(link: ClaimLink) -> None:
+    link.reopened = True
+    link.author_confirmed = False
+
+
+class EvidenceLedger:
+    def __init__(self, repo: Path, fetcher: RegistryFetcher | None = None) -> None:
+        self.repo = repo
+        self.path = repo / ".galley" / "evidence.json"
+        self.fetcher = fetcher or fetch_registry
+
+    def _read(self) -> dict[str, CitationEvidence]:
+        try:
+            data = _StoredLedger.model_validate_json(self.path.read_bytes())
+        except FileNotFoundError:
+            return {}
+        return {entry.bib_key: entry for entry in data.entries}
+
+    def _save(self, entries: dict[str, CitationEvidence]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        data = _StoredLedger(entries=[entries[key] for key in sorted(entries)])
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            try:
+                handle.write((data.model_dump_json(indent=2) + "\n").encode())
+                handle.flush()
+                os.fsync(handle.fileno())
+                os.replace(temporary, self.path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def _entries(
+        self, bib: dict[str, list[BibEntry]], stored: dict[str, CitationEvidence] | None = None
+    ) -> dict[str, CitationEvidence]:
+        entries = self._read() if stored is None else stored
+        for key in _ai_keys(bib):
+            entries.setdefault(key, CitationEvidence(bib_key=key)).source_origin = "ai"
+        for key, entry in entries.items():
+            if entry.source_origin == "ai" and (
+                entry.registry == "manual" or not _matches_record(entry, bib.get(key, []))
+            ):
+                entry.record_verified = False
+        return entries
+
+    @staticmethod
+    def _unverified_ai(entries: dict[str, CitationEvidence]) -> list[str]:
+        return sorted(
+            entry.bib_key for entry in entries.values()
+            if entry.source_origin == "ai" and not entry.record_verified
+        )
+
+    def _refresh_claims(self, stored: dict[str, CitationEvidence]) -> None:
+        changed = False
+        for entry in stored.values():
+            for link in entry.claims:
+                if _SPAN.fullmatch(link.claim_span_id) is None:
+                    continue
+                current = _source_claim(self.repo, link.claim_span_id) or ""
+                if link.claim_hash != _claim_hash(current):
+                    _reopen(link)
+                    link.claim_text, link.claim_hash = current, _claim_hash(current)
+                    changed = True
+        if changed:
+            self._save(stored)
+
+    def listing(self) -> EvidenceLedgerResponse:
+        with edit_lock(self.repo):
+            entries = self._read()
+            self._refresh_claims(entries)
+            bib = _bibliography(self.repo)
+            entries = self._entries(bib, entries)
+            for key, spans in _paper_citations(self.repo, bib).items():
+                entry = entries.setdefault(key, CitationEvidence(bib_key=key))
+                if not entry.claims:
+                    entry.claims = [
+                        ClaimLink(
+                            claim_span_id=span.id, claim_text=span.text, claim_hash=_claim_hash(span.text),
+                            passage_located=False, passage_quote="", page_or_section="",
+                            version_label=entry.version_label or "",
+                        )
+                        for span in spans.values()
+                    ]
+            return EvidenceLedgerResponse(
+                entries=[entries[key] for key in sorted(entries)],
+                unverified_ai_keys=self._unverified_ai(entries),
+            )
+
+    def draft_blockers(self, tree: Path) -> list[str]:
+        return self._unverified_ai(self._entries(_bibliography(tree)))
+
+    def _claim_text(
+        self, span_id: str, supplied: str | None, previous: str | None = None
+    ) -> str:
+        if _SPAN.fullmatch(span_id):
+            actual = _source_claim(self.repo, span_id)
+            if actual is None or not actual.strip():
+                raise EvidenceConflict("This claim span could not be read from the paper")
+            if supplied is not None and normalize_lines(supplied) != actual:
+                raise EvidenceConflict("The claim changed in the paper. Reload the claim span.")
+            return actual
+        if supplied is None and previous is None:
+            raise EvidenceConflict("Provide claim_text for a span ID without source lines")
+        return supplied if supplied is not None else previous or ""
+
+    def verify(self, request: VerifyCitationRequest) -> CitationEvidence:
+        key = request.bib_key
+        bib = _bibliography(self.repo)
+        is_ai = request.source_origin == "ai" or key in _ai_keys(bib)
+        if is_ai:
+            with edit_lock(self.repo):
+                entries = self._read()
+                entry = entries.setdefault(key, CitationEvidence(bib_key=key))
+                if entry.source_origin != "ai":
+                    entry.source_origin = "ai"
+                    if entry.registry == "manual":
+                        entry.record_verified = False
+                        for link in entry.claims:
+                            _reopen(link)
+                    self._save(entries)
+        registry = request.registry
+        identifier = request.resolved_id
+        if registry is None:
+            inferred = _infer_registry(bib.get(key, []))
+            if inferred is None:
+                if is_ai and request.source_origin == "ai":
+                    return self._read()[key]
+                raise EvidenceConflict("Provide the registry and identifier for this bibliography entry")
+            registry, identifier = inferred
+        if identifier is None:
+            raise EvidenceConflict("Verification requires a registry identifier")
+        if registry == "manual":
+            canonical = request.canonical_bib or ""
+            records = bib_entries(canonical)
+            if len(records) != 1 or not records[0].fields.get("title", "").strip():
+                raise EvidenceConflict("Provide one complete BibTeX entry for the manual source")
+        else:
+            identifier, canonical = _registry_record(registry, identifier, self.fetcher)
+        version = request.version_label or identifier
+        with edit_lock(self.repo):
+            current_bib = _bibliography(self.repo)
+            entries = self._entries(current_bib)
+            entry = entries.setdefault(key, CitationEvidence(bib_key=key))
+            if entry.source_origin == "ai" and registry == "manual":
+                raise EvidenceConflict("AI-introduced entries require external registry verification")
+            identity_changed = entry.record_verified and (entry.registry, entry.resolved_id) != (registry, identifier)
+            for link in entry.claims:
+                if identity_changed or link.version_label != version:
+                    link.passage_located = False
+                    _reopen(link)
+            verified = entry.model_copy(update={
+                "registry": registry, "resolved_id": identifier, "version_label": version,
+                "canonical_bib": canonical, "record_verified": True,
+            })
+            if entry.source_origin == "ai" and not _matches_record(verified, current_bib.get(key, [])):
+                raise EvidenceConflict("The registry record does not match the AI-introduced bibliography entry")
+            entries[key] = verified
+            self._save(entries)
+            return verified
+
+    def locate(self, request: LocatePassageRequest) -> CitationEvidence:
+        with edit_lock(self.repo):
+            entries = self._entries(_bibliography(self.repo))
+            entry = entries.setdefault(request.bib_key, CitationEvidence(bib_key=request.bib_key))
+            link = next(
+                (link for link in entry.claims if link.claim_span_id == request.claim_span_id),
+                None,
+            )
+            claim_text = self._claim_text(
+                request.claim_span_id, request.claim_text, link.claim_text if link else None
+            )
+            claim_hash = _claim_hash(claim_text)
+            if link is None:
+                link = ClaimLink(
+                    claim_span_id=request.claim_span_id, claim_text=claim_text,
+                    claim_hash=claim_hash, passage_located=True, passage_quote=request.passage_quote,
+                    page_or_section=request.page_or_section, version_label=request.version_label,
+                )
+                entry.claims.append(link)
+            else:
+                if (
+                    link.claim_hash != claim_hash or link.version_label != request.version_label
+                    or link.passage_quote != request.passage_quote
+                    or link.page_or_section != request.page_or_section
+                ):
+                    _reopen(link)
+                link.claim_text = claim_text
+                link.claim_hash = claim_hash
+                link.passage_quote = request.passage_quote
+                link.page_or_section = request.page_or_section
+                link.version_label = request.version_label
+                link.passage_located = True
+            self._save(entries)
+            return entry
+
+    def confirm(self, request: ConfirmApplicabilityRequest) -> CitationEvidence:
+        with edit_lock(self.repo):
+            entries = self._entries(_bibliography(self.repo))
+            entry = entries.get(request.bib_key)
+            if entry is None:
+                raise EvidenceConflict("Locate a passage before confirming applicability")
+            link = next(
+                (link for link in entry.claims if link.claim_span_id == request.claim_span_id),
+                None,
+            )
+            if link is None:
+                raise EvidenceConflict("Locate a passage before confirming applicability")
+            claim_text = self._claim_text(request.claim_span_id, request.claim_text, link.claim_text)
+            claim_hash = _claim_hash(claim_text)
+            version = request.version_label or link.version_label
+            if link.claim_hash != claim_hash or link.version_label != version:
+                _reopen(link)
+                if link.version_label != version:
+                    link.passage_located = False
+                link.claim_text, link.claim_hash = claim_text, claim_hash
+                link.version_label = version
+            elif not request.confirmed:
+                link.author_confirmed = False
+                link.confirmed_version = None
+            else:
+                if not entry.record_verified or not link.passage_located or entry.version_label != version:
+                    raise EvidenceConflict("Verify the record and locate a passage in that version before confirming")
+                link.author_confirmed = True
+                link.confirmed_version = version
+                link.reopened = False
+            self._save(entries)
+            return entry
+
+    def gate(self, request: CitationGateRequest) -> CitationGateResponse:
+        with edit_lock(self.repo):
+            stored = self._read()
+            self._refresh_claims(stored)
+            bib = _bibliography(self.repo)
+            entries = self._entries(bib, stored)
+            blocking = self._unverified_ai(entries)
+            cited = set(_paper_citations(self.repo, bib)).union(request.cited_keys)
+            unresolved = sorted(key for key in cited if not _submission_ready(entries.get(key)))
+            return CitationGateResponse(
+                draft_ok=not blocking, submission_ok=not blocking and not unresolved,
+                blocking_draft_keys=blocking, unresolved_submission_keys=unresolved,
+            )
+
+
+def _submission_ready(entry: CitationEvidence | None) -> bool:
+    return bool(
+        entry is not None and entry.record_verified and entry.claims
+        and all(
+            link.passage_located and link.author_confirmed and not link.reopened
+            and link.confirmed_version == link.version_label == entry.version_label
+            and link.claim_hash == _claim_hash(link.claim_text)
+            for link in entry.claims
+        )
+    )

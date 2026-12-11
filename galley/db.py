@@ -1,54 +1,15 @@
-"""SQLite state: sessions, an append-only event log, and a usage log.
-
-Every agent message is written here before it is published, so the log survives
-a backend restart and a reconnecting tab replays the whole conversation rather
-than resuming mid-sentence.
-
-`events` and `usage` are deliberately two tables and not one. `events` is the
-agent's transcript — what Claude said, kept so you can read it back. `usage` is
-what *you* did with the workbench, kept so the workbench can be made better. The
-first holds prose and the second holds none; keeping them apart is what makes
-that promise checkable rather than a claim.
-"""
+"""SQLite usage state and read-only metadata for earlier Galley branches."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
 import threading
-import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, TypedDict
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS sessions (
-    id                TEXT PRIMARY KEY,
-    claude_session_id TEXT,
-    slug              TEXT NOT NULL,
-    branch            TEXT NOT NULL,
-    worktree_path     TEXT NOT NULL,
-    prompt            TEXT NOT NULL,
-    status            TEXT NOT NULL,
-    base_sha          TEXT,
-    error             TEXT,
-    created_at        REAL NOT NULL,
-    ended_at          REAL,
-    sel_path          TEXT,
-    sel_start         INTEGER,
-    sel_end           INTEGER,
-    sel_text          TEXT
-);
-
-CREATE TABLE IF NOT EXISTS events (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id   TEXT,
-    kind         TEXT NOT NULL,
-    payload_json TEXT NOT NULL,
-    ts           REAL NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS events_by_session ON events(session_id, id);
-
 CREATE TABLE IF NOT EXISTS usage (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     at          REAL NOT NULL,
@@ -60,27 +21,23 @@ CREATE INDEX IF NOT EXISTS usage_by_time ON usage(at);
 CREATE INDEX IF NOT EXISTS usage_by_kind ON usage(kind, at);
 """
 
-# Columns added after the first release. SQLite has no "ADD COLUMN IF NOT
-# EXISTS", so the additions are listed here and applied to whatever the file on
-# disk already has: an existing .galley/galley.db keeps its sessions.
-ADDED_COLUMNS = {
-    "sessions": {
-        "sel_path": "TEXT",
-        "sel_start": "INTEGER",
-        "sel_end": "INTEGER",
-        "sel_text": "TEXT",
-        # "light" for a chat started as a small one; nothing for the rest.
-        "depth": "TEXT",
-        # What the session has cost so far, and how big its context was on
-        # the last call — the two numbers that say whether to compact it.
-        "context_tokens": "INTEGER",
-        "cost_usd": "REAL",
-        # Which agent the session runs: "claude" or "codex". A session made
-        # before there was a choice is Claude's. `claude_session_id` keeps its
-        # name and holds whichever agent's conversation id this is.
-        "provider": "TEXT NOT NULL DEFAULT 'claude'",
-    }
-}
+@dataclass(frozen=True)
+class LegacyBranch:
+    label: str
+    base: str | None
+
+
+class UsageRow(TypedDict):
+    id: int
+    at: float
+    kind: str
+    detail: dict[str, str | int | float | bool | None]
+
+
+class UsageSpan(TypedDict):
+    first: float | None
+    last: float | None
+    n: int
 
 
 class Database:
@@ -96,15 +53,7 @@ class Database:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
-        self._migrate()
         self._conn.commit()
-
-    def _migrate(self) -> None:
-        for table, columns in ADDED_COLUMNS.items():
-            have = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
-            for name, decl in columns.items():
-                if name not in have:
-                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     def close(self) -> None:
         self._conn.close()
@@ -117,61 +66,20 @@ class Database:
             self._conn.commit()
             return cur
 
-    def query(self, sql: str, args: Iterable[Any] = ()) -> list[dict]:
+    def query(self, sql: str, args: Iterable[Any] = ()) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(r) for r in self._conn.execute(sql, tuple(args)).fetchall()]
 
-    def one(self, sql: str, args: Iterable[Any] = ()) -> dict | None:
+    def one(self, sql: str, args: Iterable[Any] = ()) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(sql, tuple(args)).fetchone()
         return dict(row) if row else None
 
-    # -- sessions ---------------------------------------------------------
-
-    def create_session(self, **fields: Any) -> None:
-        fields.setdefault("created_at", time.time())
-        cols = ", ".join(fields)
-        marks = ", ".join("?" * len(fields))
-        self.execute(f"INSERT INTO sessions ({cols}) VALUES ({marks})", fields.values())
-
-    def update_session(self, session_id: str, **fields: Any) -> None:
-        if not fields:
-            return
-        sets = ", ".join(f"{k} = ?" for k in fields)
-        self.execute(
-            f"UPDATE sessions SET {sets} WHERE id = ?", [*fields.values(), session_id]
-        )
-
-    def get_session(self, session_id: str) -> dict | None:
-        return self.one("SELECT * FROM sessions WHERE id = ?", (session_id,))
-
-    def list_sessions(self) -> list[dict]:
-        return self.query("SELECT * FROM sessions ORDER BY created_at DESC")
-
-    def active_session_count(self) -> int:
-        row = self.one("SELECT COUNT(*) AS n FROM sessions WHERE status = 'running'")
-        return int(row["n"]) if row else 0
-
-    # -- events -----------------------------------------------------------
-
-    def append_event(
-        self,
-        kind: str,
-        payload: Any,
-        session_id: str | None = None,
-    ) -> dict:
-        ts = time.time()
-        cur = self.execute(
-            "INSERT INTO events (session_id, kind, payload_json, ts) VALUES (?, ?, ?, ?)",
-            (session_id, kind, json.dumps(payload, default=str), ts),
-        )
-        return {
-            "id": cur.lastrowid,
-            "session_id": session_id,
-            "kind": kind,
-            "payload": payload,
-            "ts": ts,
-        }
+    def legacy_branches(self) -> dict[str, LegacyBranch]:
+        if self.one("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'") is None:
+            return {}
+        rows = self.query("SELECT branch, prompt, base_sha FROM sessions ORDER BY created_at")
+        return {row["branch"]: LegacyBranch(row["prompt"], row["base_sha"]) for row in rows}
 
     # -- usage ------------------------------------------------------------
 
@@ -191,15 +99,15 @@ class Database:
             self._conn.commit()
         return len(rows)
 
-    def usage_since(self, since: float) -> list[dict]:
-        rows = self.query("SELECT * FROM usage WHERE at >= ? ORDER BY at", (since,))
-        for r in rows:
-            r["detail"] = json.loads(r.pop("detail_json"))
-        return rows
+    def usage_since(self, since: float) -> list[UsageRow]:
+        return [
+            UsageRow(id=row["id"], at=row["at"], kind=row["kind"], detail=json.loads(row["detail_json"]))
+            for row in self.query("SELECT * FROM usage WHERE at >= ? ORDER BY at", (since,))
+        ]
 
-    def usage_span(self) -> dict | None:
-        """The first and last thing recorded, and how many there are."""
-        return self.one("SELECT MIN(at) AS first, MAX(at) AS last, COUNT(*) AS n FROM usage")
+    def usage_span(self) -> UsageSpan:
+        row = self.one("SELECT MIN(at) AS first, MAX(at) AS last, COUNT(*) AS n FROM usage")
+        return UsageSpan(first=row["first"], last=row["last"], n=row["n"]) if row else UsageSpan(first=None, last=None, n=0)
 
     def forget_usage(self, before: float | None = None) -> int:
         """Delete usage rows, all of them or everything older than `before`."""
@@ -209,12 +117,3 @@ class Database:
             cur = self.execute("DELETE FROM usage WHERE at < ?", (before,))
         self.execute("VACUUM")
         return cur.rowcount
-
-    def session_events(self, session_id: str, after: int = 0) -> list[dict]:
-        rows = self.query(
-            "SELECT * FROM events WHERE session_id = ? AND id > ? ORDER BY id",
-            (session_id, after),
-        )
-        for r in rows:
-            r["payload"] = json.loads(r.pop("payload_json"))
-        return rows

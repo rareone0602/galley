@@ -12,6 +12,7 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing_extensions import NotRequired, TypedDict
 
 from . import git
 
@@ -52,23 +53,16 @@ class Worktree:
     base_sha: str
 
 
-EXCLUDE_MARKER = "# galley: session worktrees live here"
-
-
 def ensure_ignored(repo: Path) -> None:
-    """Keep `.worktrees/` out of the paper's status, without touching .gitignore.
-
-    `.git/info/exclude` is local to this clone: it never enters a commit and so
-    never reaches Overleaf, which is exactly the right place for a directory
-    that only exists because Galley is running.
-    """
-    exclude = repo / ".git" / "info" / "exclude"
-    exclude.parent.mkdir(parents=True, exist_ok=True)
+    """Keep Galley state out of git status without editing the paper's .gitignore."""
+    exclude = Path(git.run(repo, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude").strip())
     current = exclude.read_text() if exclude.exists() else ""
-    if EXCLUDE_MARKER in current:
-        return
-    suffix = "" if current.endswith("\n") or not current else "\n"
-    exclude.write_text(current + suffix + f"{EXCLUDE_MARKER}\n.worktrees/\n")
+    patterns = (".worktrees/", ".galley/")
+    missing = [pattern for pattern in patterns if pattern not in current.splitlines()]
+    if missing:
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        suffix = "\n" if current and not current.endswith("\n") else ""
+        exclude.write_text(current + suffix + "# Galley local state\n" + "\n".join(missing) + "\n")
 
 
 def create(
@@ -114,17 +108,27 @@ def mirror(repo: Path, tree: Path) -> int:
     starts this way, and so does a build of a branch whose own checkout Galley
     is not allowed to write into.
     """
+    changed = git.run(repo, "diff", "--name-only", "--no-renames", "-z", "HEAD").split("\0")
+    untracked = git.run(repo, "ls-files", "--others", "--exclude-standard", "-z").split("\0")
     carried = 0
-    for entry in git.status(repo):
-        rel = entry.path
+    for rel in sorted(set(changed + untracked) - {""}):
         if rel.split("/")[0] in (".worktrees", ".galley"):
             continue
         source, target = repo / rel, tree / rel
-        if source.is_file():
+        if not target.parent.resolve().is_relative_to(tree.resolve()):
+            raise ValueError(f"{rel} is outside the build checkout")
+        if source.is_symlink():
             target.parent.mkdir(parents=True, exist_ok=True)
+            target.unlink(missing_ok=True)
+            target.symlink_to(source.readlink())
+            carried += 1
+        elif source.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_symlink():
+                target.unlink()
             shutil.copyfile(source, target)
             carried += 1
-        elif target.exists():
+        elif target.exists() or target.is_symlink():
             target.unlink()
             carried += 1
     return carried
@@ -152,7 +156,16 @@ def seed_working_copy(repo: Path, tree: Path) -> str | None:
     return git.head_sha(tree)
 
 
-def trees(repo: Path) -> list[dict]:
+class Checkout(TypedDict):
+    path: str
+    branch: NotRequired[str]
+    HEAD: NotRequired[str]
+    detached: NotRequired[str | bool]
+    bare: NotRequired[str | bool]
+    locked: NotRequired[str | bool]
+
+
+def trees(repo: Path) -> list[Checkout]:
     """Every checkout of this repository, whoever made it.
 
     A checkout on a detached HEAD has no `branch` key at all — `git worktree
@@ -161,27 +174,34 @@ def trees(repo: Path) -> list[dict]:
     checkouts are detached scratch trees from pushes to Overleaf.
     """
     out = git.run(repo, "worktree", "list", "--porcelain")
-    found: list[dict] = []
-    current: dict = {}
+    found: list[Checkout] = []
+    current: Checkout | None = None
     for line in out.splitlines():
         if not line:
             if current:
                 found.append(current)
-                current = {}
+                current = None
             continue
         key, _, value = line.partition(" ")
         if key == "worktree":
             current = {"path": value}
-        elif key == "branch":
+        elif current is not None and key == "branch":
             current["branch"] = value.removeprefix("refs/heads/")
-        elif key in ("HEAD", "detached", "bare", "locked"):
-            current[key] = value or True
+        elif current is not None:
+            if key == "HEAD":
+                current["HEAD"] = value
+            elif key == "detached":
+                current["detached"] = value or True
+            elif key == "bare":
+                current["bare"] = value or True
+            elif key == "locked":
+                current["locked"] = value or True
     if current:
         found.append(current)
     return found
 
 
-def listing(repo: Path) -> list[dict]:
+def listing(repo: Path) -> list[Checkout]:
     """The checkouts Galley made for its own sessions.
 
     Identified by where they live rather than by branch name, which is the same

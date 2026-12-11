@@ -28,7 +28,9 @@ import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-from ..loopback import LOOPBACK, local_origin  # noqa: F401 - where the routes look for them
+from pydantic import BaseModel
+
+from ..loopback import LOOPBACK as LOOPBACK, local_origin as local_origin  # noqa: F401 - where the routes look for them
 
 #: How much is read from the shell at once.
 CHUNK = 65536
@@ -251,18 +253,23 @@ class Shell:
             await self._reaper
 
 
+class TerminalInfo(BaseModel):
+    id: str
+    cwd: str
+    started_at: float
+
+
 class Terminals:
     """The shells of one project, by the name the page gave each."""
 
     def __init__(self) -> None:
         self._shells: dict[str, Shell] = {}
-        self._where: dict[str, str] = {}
 
     def get(self, name: str) -> Shell | None:
         return self._shells.get(name)
 
     def open(
-        self, name: str, cwd: Path, env: dict[str, str], cols: int, rows: int, session_id: str = ""
+        self, name: str, cwd: Path, env: dict[str, str], cols: int, rows: int
     ) -> Shell:
         if not NAME.fullmatch(name):
             raise ValueError("a terminal's name is letters, digits, - and _")
@@ -270,24 +277,21 @@ class Terminals:
             raise TooManyShells(f"{MOST_SHELLS} terminals are open here already; close one first")
         shell = Shell(cwd, env, cols, rows)
         self._shells[name] = shell
-        self._where[name] = session_id
 
         def forget() -> None:
             if self._shells.get(name) is shell:
                 del self._shells[name]
-                self._where.pop(name, None)
 
         shell.on_end = forget
         return shell
 
-    def listing(self) -> list[dict]:
+    def listing(self) -> list[TerminalInfo]:
         """Oldest first, which is the order their tabs were opened in."""
         rows = [
-            {"id": name, "cwd": str(shell.cwd), "session_id": self._where.get(name) or None,
-             "started_at": shell.started_at}
+            TerminalInfo(id=name, cwd=str(shell.cwd), started_at=shell.started_at)
             for name, shell in self._shells.items()
         ]
-        return sorted(rows, key=lambda row: row["started_at"])
+        return sorted(rows, key=lambda row: row.started_at)
 
     async def end(self, name: str) -> None:
         shell = self._shells.get(name)

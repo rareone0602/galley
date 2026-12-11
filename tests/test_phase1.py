@@ -1,0 +1,274 @@
+"""Build and patch invariants at the FastAPI boundary."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from galley import hub
+from galley.app import create_app
+from galley.services import files, latex, revision
+
+
+def _compile(client, payload=None):
+    started = client.post("/api/compile", json=payload or {})
+    assert started.status_code == 200, started.text
+    assert started.json()["source_rev"]
+    deadline = time.monotonic() + 10
+    query = {"branch": payload["branch"]} if payload and "branch" in payload else {}
+    while time.monotonic() < deadline:
+        status = client.get("/api/compile", params=query).json()
+        if status["state"] != "running":
+            return status
+        time.sleep(0.02)
+    pytest.fail("build did not finish")
+
+
+def _good_build(repo, main_tex, outdir):
+    pdf = outdir / Path(main_tex).with_suffix(".pdf").name
+    pdf.write_bytes(b"%PDF known good")
+    return latex.CompileResult(True, pdf, [], "")
+
+
+def test_revision_tracks_contents_not_mtime_or_unrelated_inputs(paper_repo, git_helper):
+    initial = revision.stamp(paper_repo)
+    (paper_repo / "notes.md").write_text("note")
+    assert revision.stamp(paper_repo) == initial
+    path = paper_repo / "main.tex"
+    path.touch()
+    assert revision.stamp(paper_repo) == initial
+    bib = paper_repo / "references.bib"
+    bib.write_text("@book{one,title={First}}")
+    has_bib = revision.stamp(paper_repo)
+    assert has_bib != initial
+    bib.unlink()
+    assert revision.stamp(paper_repo) == initial
+    git_helper(paper_repo, "commit", "--allow-empty", "-qm", "next revision")
+    assert revision.stamp(paper_repo).split("+")[0] != initial.split("+")[0]
+
+
+def test_failed_build_keeps_last_good_pdf_and_revision_after_restart(
+    client, config, paper_repo, monkeypatch,
+):
+    monkeypatch.setattr(latex, "compile_pdf", _good_build)
+    good = _compile(client)
+    assert good["ok"] and not good["stale"] and good["source_rev"] == good["pdf_rev"]
+    pdf = client.get("/api/pdf")
+    assert pdf.content == b"%PDF known good"
+    assert pdf.headers["X-Galley-Pdf-Rev"] == good["pdf_rev"]
+    assert pdf.headers["X-Galley-Pdf-Stale"] == "false"
+
+    tex = paper_repo / "main.tex"
+    original = tex.read_bytes()
+    tex.write_bytes(original + b"\nBroken\n")
+    assert client.get("/api/compile").json()["stale"] is True
+
+    def failed(repo, main_tex, outdir):
+        result = _good_build(repo, main_tex, outdir)
+        result.pdf.write_bytes(b"%PDF incomplete")
+        return latex.CompileResult(False, result.pdf, [latex.Problem("error", "Broken TeX")], "log")
+
+    monkeypatch.setattr(latex, "compile_pdf", failed)
+    status = _compile(client)
+    assert status["ok"] is False and status["stale"] is True
+    assert status["source_rev"] != status["pdf_rev"] == good["pdf_rev"]
+    assert status["problems"][0]["message"] == "Broken TeX"
+    assert client.get("/api/pdf").content == pdf.content
+
+    tex.write_bytes(original)
+    with TestClient(create_app(config), base_url="http://127.0.0.1") as restarted:
+        response = restarted.get("/api/pdf")
+        assert response.content == pdf.content
+        assert response.headers["X-Galley-Pdf-Stale"] == "true"
+        assert response.headers["X-Galley-Pdf-Rev"] == good["pdf_rev"]
+
+
+def test_draft_gate_blocks_before_compiler_even_for_unused_ignored_bib(client, paper_repo, monkeypatch):
+    monkeypatch.setattr(latex, "compile_pdf", _good_build)
+    good = _compile(client)
+    (paper_repo / ".gitignore").write_text("local.bib\n")
+    (paper_repo / "local.bib").write_text('@article{ai-key, title={Something}, source_origin="AI"}')
+
+    def should_not_compile(*args):
+        pytest.fail("the draft gate must stop before invoking TeX")
+
+    monkeypatch.setattr(latex, "compile_pdf", should_not_compile)
+    blocked = _compile(client)
+    assert blocked["ok"] is False and blocked["stale"] is True
+    assert blocked["pdf_rev"] == good["pdf_rev"]
+    assert [(p["kind"], p["key"]) for p in blocked["problems"]] == [("unverified_ai_bib", "ai-key")]
+    assert client.get("/api/pdf").content == b"%PDF known good"
+
+
+def test_draft_gate_scans_a_branch_without_a_checkout(client, paper_repo, git_helper, monkeypatch):
+    git_helper(paper_repo, "checkout", "-qb", "draft")
+    (paper_repo / "refs.bib").write_text("@misc{branch-key,title={Unverified},source_origin={ai}}")
+    git_helper(paper_repo, "add", "refs.bib")
+    git_helper(paper_repo, "commit", "-qm", "branch bibliography")
+    git_helper(paper_repo, "checkout", "-q", "main")
+    monkeypatch.setattr(latex, "compile_pdf", lambda *a: pytest.fail("the branch bibliography must be checked"))
+    result = _compile(client, {"branch": "draft"})
+    assert result["stale"] and result["pdf_rev"] is None
+    assert result["problems"][0]["key"] == "branch-key"
+
+
+def _patch(client, path="main.tex", **overrides):
+    opened = client.get("/api/file", params={"path": path}).json()
+    return {
+        "path": path, "base_rev": opened["source_rev"], "base_fingerprint": opened["fingerprint"],
+        "line_start": 1, "line_end": 1, "expected_original": opened["content"].splitlines()[0],
+        "replacement": "replacement", **overrides,
+    }
+
+
+@pytest.mark.parametrize("conflict", ["file", "line", "revision", "deleted"])
+def test_stale_patch_returns_typed_conflict(client, paper_repo, conflict):
+    path = paper_repo / "notes.tex"
+    path.write_bytes(b"original\r\nkeep\r\n")
+    request = _patch(client, "notes.tex")
+    if conflict == "line":
+        request["expected_original"] = "something else"
+    elif conflict == "file":
+        path.write_bytes(b"concurrent edit\r\nkeep\r\n")
+        request["base_rev"] = revision.stamp(paper_repo)
+    elif conflict == "revision":
+        (paper_repo / "new.bib").write_text("@book{one,title={First}}")
+    else:
+        path.unlink()
+    before = path.read_bytes() if path.exists() else None
+    response = client.post("/api/files/patch", json=request)
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "The revision, file, or selected lines changed. Reload before applying.",
+        "current_rev": revision.stamp(paper_repo),
+        "current_fingerprint": files.digest(before.decode() if before else ""),
+    }
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
+def test_patch_preserves_crlf_and_serializes_competing_requests(client, paper_repo):
+    path = paper_repo / "notes.tex"
+    path.write_bytes(b"original\r\nkeep\r\n")
+    path.chmod(0o640)
+    request = _patch(client, "notes.tex", replacement="first\nsecond")
+    with ThreadPoolExecutor(2) as pool:
+        replies = list(pool.map(lambda _: client.post("/api/files/patch", json=request), range(2)))
+    assert sorted(reply.status_code for reply in replies) == [200, 409]
+    assert path.read_bytes() == b"first\r\nsecond\r\nkeep\r\n"
+    assert path.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.parametrize(("method", "path"), [
+    ("GET", "/api/sessions"), ("POST", "/api/sessions"),
+    ("POST", "/api/sessions/old/message"), ("GET", "/api/sessions/old/events"),
+    ("POST", "/api/quick"), ("POST", "/api/quick/warm"),
+])
+def test_chat_routes_are_gone(client, method, path):
+    assert client.request(method, path).status_code == 404
+
+
+def test_remote_hub_proxy_and_registry_are_gone(tmp_path):
+    with TestClient(hub.create_app(hub.Hub([], data=tmp_path)), base_url="http://127.0.0.1") as client:
+        for path in ("/m/old", "/m/old/hub/repos", "/hub/reach"):
+            assert client.get(path).status_code == 404
+        for path in ("/hub/machines", "/hub/forget"):
+            assert client.post(path, json={}).status_code == 404
+        assert "machines" not in client.get("/hub/repos").json()
+        assert "/m/" not in client.get("/").text
+
+
+def test_openapi_export_is_deterministic_and_does_not_prepare_state(config):
+    script = Path(__file__).resolve().parents[1] / "scripts" / "export_openapi.py"
+    # Point at a state directory that is absent even though loading the fixture
+    # configuration itself created its original state directory.
+    absent = config.source.parent / "absent-state"
+    config.source.write_text(config.source.read_text().replace(str(config.paths.state_dir), str(absent)))
+    args = [sys.executable, str(script), "--config", str(config.source)]
+    one = subprocess.check_output(args)
+    two = subprocess.check_output(args)
+    assert one == two and not absent.exists()
+    document = json.loads(one)
+    assert document["openapi"].startswith("3.1.")
+    paths = document["paths"]
+    assert "/api/sessions" not in paths
+    assert paths["/api/files/patch"]["post"]["responses"]["409"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/StalePatchError",
+    }
+    assert paths["/api/pdf"]["get"]["responses"]["200"]["content"]["application/pdf"]["schema"]["format"] == "binary"
+    for endpoint in ("quick/action", "files/patch", "evidence/verify", "evidence/passage", "evidence/confirm", "evidence/gate"):
+        operation = paths[f"/api/{endpoint}"]["post"]
+        assert "$ref" in operation["requestBody"]["content"]["application/json"]["schema"]
+        assert "$ref" in operation["responses"]["200"]["content"]["application/json"]["schema"]
+
+
+def test_edit_during_compile_cannot_publish_a_new_pdf(client, paper_repo, monkeypatch):
+    monkeypatch.setattr(latex, "compile_pdf", _good_build)
+    original = _compile(client)["pdf_rev"]
+
+    def compile_during_edit(repo, main_tex, outdir):
+        assert (repo / main_tex).read_bytes() == (paper_repo / main_tex).read_bytes()
+        tex = paper_repo / main_tex
+        tex.write_text(tex.read_text() + "source changed while compiling")
+        assert (repo / main_tex).read_bytes() != tex.read_bytes()
+        pdf = outdir / Path(main_tex).with_suffix(".pdf").name
+        pdf.write_bytes(b"%PDF superseded")
+        return latex.CompileResult(True, pdf, [], "")
+
+    monkeypatch.setattr(latex, "compile_pdf", compile_during_edit)
+    assert _compile(client)["problems"][0]["kind"] == "source_changed"
+    status = client.get("/api/build/status").json()
+    assert status["stale"] and status["pdf_rev"] == original
+    assert client.get("/api/pdf").content == b"%PDF known good"
+
+
+def test_pruned_api_posts_stay_404_with_a_built_ui(config, tmp_path, monkeypatch):
+    import galley.app as composer
+
+    dist = tmp_path / "ui-dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("Galley")
+    monkeypatch.setattr(composer, "UI_DIST", dist)
+    with TestClient(composer.create_app(config), base_url="http://127.0.0.1") as client:
+        assert client.get("/").text == "Galley"
+        assert client.post("/api/sessions", json={}).status_code == 404
+        assert client.post("/api/quick/warm").status_code == 404
+
+
+def test_live_checkout_rename_is_built_as_seen_on_disk(
+    client, tmp_path, paper_repo, git_helper, monkeypatch,
+):
+    (paper_repo / "before.tex").write_text("old file")
+    git_helper(paper_repo, "add", "before.tex")
+    git_helper(paper_repo, "commit", "-qm", "before the rename")
+    other = tmp_path / "external-tree"
+    git_helper(paper_repo, "worktree", "add", "-qb", "draft", str(other))
+    git_helper(other, "mv", "before.tex", "after.tex")
+
+    def verify_checkout(repo, main_tex, outdir):
+        assert not (repo / "before.tex").exists()
+        assert (repo / "after.tex").read_text() == "old file"
+        return _good_build(repo, main_tex, outdir)
+
+    monkeypatch.setattr(latex, "compile_pdf", verify_checkout)
+    status = _compile(client, {"branch": "draft"})
+    assert status["ok"] and not status["stale"]
+
+
+def test_a_real_build_serves_synctex_from_its_snapshot(client):
+    import shutil
+
+    if shutil.which("latexmk") is None:
+        pytest.skip("latexmk is not installed")
+    status = _compile(client)
+    assert status["ok"], status["problems"]
+    assert client.get("/api/pdf").content.startswith(b"%PDF")
+    mapped = client.get("/api/synctex/view", params={"path": "main.tex", "line": 4})
+    assert mapped.status_code == 200, mapped.text
+    assert mapped.json()["areas"]

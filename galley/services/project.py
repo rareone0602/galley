@@ -63,7 +63,7 @@ class Label:
     kind: str | None
     context: str | None
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, object]:
         return {
             "key": self.key,
             "file": self.file,
@@ -85,7 +85,7 @@ class Citation:
     file: str
     line: int
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, object]:
         return {
             "key": self.key,
             "entry_type": self.entry_type,
@@ -112,7 +112,7 @@ class Macro:
     file: str
     line: int
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, object]:
         return {
             "name": self.name,
             "kind": self.kind,
@@ -131,7 +131,7 @@ class ProjectIndex:
     files: int
     built_ms: float
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, object]:
         return {
             "labels": [x.as_dict() for x in self.labels],
             "citations": [x.as_dict() for x in self.citations],
@@ -146,7 +146,7 @@ class ProjectIndex:
 # Keyed by resolved repository path, because a session checkout is a different
 # project with the same file names. The stamp is what makes it safe to hand the
 # same object back: if any source file's size or mtime has moved, it is rebuilt.
-_CACHE: dict[Path, tuple[tuple, ProjectIndex]] = {}
+_CACHE: dict[Path, tuple[tuple[tuple[str, int, int], ...], ProjectIndex]] = {}
 
 
 def index(repo: Path) -> ProjectIndex:
@@ -167,9 +167,9 @@ def _sources(repo: Path) -> list[str]:
     return [p for p in files.listing(repo) if Path(p).suffix.lower() in wanted]
 
 
-def _stamp(repo: Path, sources: list[str]) -> tuple:
+def _stamp(repo: Path, sources: list[str]) -> tuple[tuple[str, int, int], ...]:
     """The cheap fingerprint: which files there are, and how they last looked."""
-    out = []
+    out: list[tuple[str, int, int]] = []
     for rel in sources:
         try:
             info = (repo / rel).stat()
@@ -583,7 +583,27 @@ _ENTRY = re.compile(r"@\s*(?P<type>[A-Za-z]+)\s*(?P<open>[{(])")
 _FIELD_NAME = re.compile(r"[A-Za-z0-9_+:-]+")
 
 
+@dataclass(frozen=True)
+class BibEntry:
+    key: str
+    entry_type: str
+    fields: dict[str, str]
+    line: int
+
+
 def citations_in(text: str, rel: str) -> list[Citation]:
+    return [
+        Citation(
+            key=entry.key, entry_type=entry.entry_type, file=rel, line=entry.line,
+            title=_bib_text(entry.fields.get("title")),
+            author=_bib_text(entry.fields.get("author") or entry.fields.get("editor")),
+            year=_bib_text(entry.fields.get("year")),
+        )
+        for entry in bib_entries(text)
+    ]
+
+
+def bib_entries(text: str) -> list[BibEntry]:
     """Every entry key in one `.bib` file, with what you cite it by.
 
     BibTeX is not a regular language, so this walks it: braces nest, a value
@@ -593,7 +613,7 @@ def citations_in(text: str, rel: str) -> list[Citation]:
     """
     starts = _line_starts(text)
     strings: dict[str, str] = {}
-    out: list[Citation] = []
+    out: list[BibEntry] = []
 
     i = 0
     while True:
@@ -621,17 +641,7 @@ def citations_in(text: str, rel: str) -> list[Citation]:
         key, pos = _entry_key(text, pos, closing)
         fields, i = _fields(text, pos, closing, strings)
         if key:
-            out.append(
-                Citation(
-                    key=key,
-                    entry_type=entry_type,
-                    title=_bib_text(fields.get("title")),
-                    author=_bib_text(fields.get("author") or fields.get("editor")),
-                    year=_bib_text(fields.get("year")),
-                    file=rel,
-                    line=_line_of(starts, at),
-                )
-            )
+            out.append(BibEntry(key, entry_type, fields, _line_of(starts, at)))
 
     return out
 
@@ -770,7 +780,8 @@ def _bib_text(value: str | None) -> str | None:
     text = _LETTER.sub(lambda m: _LETTERS[m.group(1)], value)
     text = _ACCENT.sub(_accented, text)
     arguments = _argument_braces(text)
-    out, i = [], 0
+    out: list[str] = []
+    i = 0
     while i < len(text):
         if text[i] == "\\" and i + 1 < len(text):
             out.append(text[i : i + 2])
@@ -804,3 +815,37 @@ def _accented(match: re.Match[str]) -> str:
     base = (match.group(2) if match.group(2) is not None else match.group(3)) or ""
     base = _LETTER.sub(lambda m: _LETTERS[m.group(1)], base)
     return base.replace("ı", "i").replace("ȷ", "j") + _ACCENTS[match.group(1)]
+
+
+_CITE = re.compile(
+    r"(?<!\\)\\(?P<cmd>(?:[A-Za-z]*cite[A-Za-z]*|[Cc]iteauthor|[Cc]iteyear))"
+    r"\*?(?![A-Za-z])"
+)
+
+
+def citation_spans_in(text: str) -> list[tuple[str, int, int]]:
+    """Read common BibTeX, natbib and biblatex citation commands."""
+    doc = _mask_comments(text)
+    starts = _line_starts(doc)
+    citations: list[tuple[str, int, int]] = []
+    for match in _CITE.finditer(doc):
+        command = match["cmd"].lower()
+        if command.endswith(("style", "alias", "punct", "format")) or command.startswith(
+            ("def", "set", "new", "declare", "renew", "provide")
+        ):
+            continue
+        pos = _skip_space(doc, match.end())
+        while pos < len(doc) and doc[pos] in "[{":
+            option = _optional(doc, pos)
+            if option:
+                pos = _skip_space(doc, option[1])
+                continue
+            group = _group(doc, pos)
+            if group is None:
+                break
+            start, end = _line_of(starts, match.start()), _line_of(starts, group[1] - 1)
+            citations.extend((key.strip(), start, end) for key in group[0].split(",") if key.strip())
+            if not command.endswith("cites"):
+                break
+            pos = _skip_space(doc, group[1])
+    return citations

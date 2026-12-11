@@ -18,6 +18,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from urllib.parse import urlsplit
 
+from starlette.types import ASGIApp, Receive, Scope, Send
+
 #: The names a browser on this machine, or at the near end of an SSH tunnel,
 #: calls Galley by.
 LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -42,11 +44,11 @@ def local_origin(headers: Mapping[str, str]) -> bool:
 class LoopbackOnly:
     """Refuse a request that was sent to any name but this machine's own."""
 
-    def __init__(self, app, also: frozenset[str] = frozenset()) -> None:
+    def __init__(self, app: ASGIApp, also: frozenset[str] = frozenset()) -> None:
         self.app = app
         self.names = LOOPBACK | also
 
-    async def __call__(self, scope, receive, send) -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] in ("http", "websocket"):
             sent_to = next((v for k, v in scope["headers"] if k == b"host"), b"").decode("latin-1")
             if _name(sent_to) not in self.names:

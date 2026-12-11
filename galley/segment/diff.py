@@ -31,7 +31,7 @@ class WordSpan:
     op: WordOp
     text: str
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, object]:
         return {"op": self.op, "text": self.text}
 
 
@@ -43,11 +43,11 @@ class DiffOp:
     type: OpType
     old: str
     new: str
-    old_words: list[WordSpan] = field(default_factory=list)
-    new_words: list[WordSpan] = field(default_factory=list)
-    kinds: list[str] = field(default_factory=list)
+    old_words: list[WordSpan] = field(default_factory=lambda: [])
+    new_words: list[WordSpan] = field(default_factory=lambda: [])
+    kinds: list[str] = field(default_factory=lambda: [])
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, object]:
         return {
             "id": self.id,
             "type": self.type,

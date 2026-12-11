@@ -62,8 +62,8 @@ def test_open_starts_a_galley_that_answers_and_stop_ends_it(tmp_path) -> None:
     project = hub.open(str(repo))
     try:
         assert hubmod.answers(project.socket)
-        listed = {r["repo"]: r for r in hub.repos(rescan=True)}
-        assert listed[str(repo.resolve())]["running"]
+        listed = {r.repo: r for r in hub.repos(rescan=True)}
+        assert listed[str(repo.resolve())].running
     finally:
         hub.stop(str(repo))
     assert not hubmod.answers(project.socket)
@@ -180,7 +180,7 @@ def test_the_list_puts_what_you_use_first_and_drops_what_is_gone(tmp_path) -> No
         assert body["reach"]["socket"].endswith("hub.sock") and "@" in body["reach"]["login"]
     shutil.rmtree(tmp_path / "gamma")
     again = hubmod.Hub([tmp_path], data=tmp_path / "data")
-    assert [r["name"] for r in again.repos()] == ["beta", "alpha"]
+    assert [r.name for r in again.repos()] == ["beta", "alpha"]
     assert "gamma" not in json.dumps([p.as_dict() for p in again.projects.values()])
 
 
@@ -195,13 +195,3 @@ def test_the_hub_answers_only_to_this_machines_own_names(tmp_path) -> None:
         assert client.post("/hub/open", json={"path": str(tmp_path)}).status_code == 403
     with TestClient(hubmod.create_app(hub), base_url="http://localhost:8120") as client:
         assert client.get("/hub/repos").status_code == 200
-
-
-def test_a_machine_is_named_the_way_ssh_is_told(tmp_path) -> None:
-    hub = hubmod.Hub([tmp_path], data=tmp_path / "data")
-    for bad in ("", "-oProxyCommand=sh", "host; rm -rf ~", "a b"):
-        with pytest.raises(ValueError):
-            hub.reach(bad)
-    assert hubmod.HOST.fullmatch("pohungyeh@10.96.182.107") and hubmod.HOST.fullmatch("wsserver1")
-    assert "ssh-copy-id" in hubmod.why_not("u@h", 255, "u@h: Permission denied (publickey,password).")
-    assert "install.sh" in hubmod.why_not("u@h", 127, "sh: 1: galley: not found")

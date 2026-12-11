@@ -27,7 +27,9 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 
-from ..db import Database
+from ..db import Database, UsageRow
+from typing import cast
+from typing_extensions import TypedDict
 
 #: Keys that would carry the manuscript itself. A call site that passes one of
 #: these gets its length recorded instead of its value — the count is the part
@@ -109,7 +111,7 @@ class UnknownKind(ValueError):
     """A kind not in the vocabulary. Add it to KINDS or do not record it."""
 
 
-def scrub(detail: object) -> dict:
+def scrub(detail: object) -> dict[str, str | int | float | bool | None]:
     """A detail dict reduced to what is safe and useful to keep.
 
     Numbers and booleans pass. Labels pass — a path, a tab name, a mode, a
@@ -120,8 +122,8 @@ def scrub(detail: object) -> dict:
     """
     if not isinstance(detail, dict):
         return {}
-    out: dict = {}
-    for key, value in detail.items():
+    out: dict[str, str | int | float | bool | None] = {}
+    for key, value in cast("dict[object, object]", detail).items():
         name = str(key)[:40]
         if isinstance(value, bool) or isinstance(value, (int, float)):
             out[name] = value
@@ -146,32 +148,31 @@ def record(db: Database, kind: str, detail: object = None, at: float | None = No
     db.append_usage([(at or time.time(), kind, json.dumps(scrub(detail)))])
 
 
-def record_batch(db: Database, entries: list[dict]) -> tuple[int, list[str]]:
+def record_batch(db: Database, entries: list[object]) -> tuple[int, list[str]]:
     """A batch from the browser. Unknown kinds are reported, not written."""
     rows: list[tuple[float, str, str]] = []
     unknown: list[str] = []
     now = time.time()
-    for entry in entries if isinstance(entries, list) else []:
+    for entry in entries:
         if not isinstance(entry, dict):
             continue
-        kind = str(entry.get("kind", ""))
+        values = cast("dict[object, object]", entry)
+        kind = str(values.get("kind", ""))
         if kind not in KNOWN:
             unknown.append(kind)
             continue
-        at = entry.get("at")
+        at = values.get("at")
         # The browser's clock is its own; anything not a plausible recent
         # timestamp is replaced rather than trusted.
         stamp = float(at) if isinstance(at, (int, float)) and 0 < at <= now + 300 else now
-        rows.append((stamp, kind, json.dumps(scrub(entry.get("detail")))))
+        rows.append((stamp, kind, json.dumps(scrub(values.get("detail")))))
     return db.append_usage(rows), unknown
 
 
 # -- reading it back ----------------------------------------------------------
 
 
-def _median(values: list[float]) -> float | None:
-    if not values:
-        return None
+def _median(values: list[float]) -> float:
     ordered = sorted(values)
     middle = len(ordered) // 2
     if len(ordered) % 2:
@@ -179,26 +180,78 @@ def _median(values: list[float]) -> float | None:
     return (ordered[middle - 1] + ordered[middle]) / 2
 
 
-def _tally(rows: list[dict], kind: str, key: str) -> Counter:
+def _tally(rows: list[UsageRow], kind: str, key: str) -> Counter[str]:
     return Counter(
         str(r["detail"].get(key)) for r in rows if r["kind"] == kind and key in r["detail"]
     )
 
 
-def _numbers(rows: list[dict], kind: str, key: str) -> list[float]:
-    return [
-        float(r["detail"][key])
-        for r in rows
-        if r["kind"] == kind and isinstance(r["detail"].get(key), (int, float))
-    ]
+def _numbers(rows: list[UsageRow], kind: str, key: str) -> list[float]:
+    values = (r["detail"].get(key) for r in rows if r["kind"] == kind)
+    return [float(value) for value in values if isinstance(value, (int, float))]
 
 
-def report(db: Database, days: float = 30) -> dict:
+class UsageAttention(TypedDict):
+    opened: int
+    tabs: dict[str, int]
+    files_opened: int
+    distinct_files: int
+    busiest_files: list[tuple[str, int]]
+    saves: int
+
+
+class UsageLoop(TypedDict):
+    sessions: dict[str, int]
+    sessions_total: int
+    continued: int
+    stopped_early: int
+    reviews_opened: int
+    saves: int
+    changes_offered: int
+    changes_taken: int
+    changes_rewritten: int
+    decisions: dict[str, int]
+    undos: int
+
+
+class UsageWaiting(TypedDict):
+    compiles: int
+    compile_seconds: float
+    compile_median_seconds: float | None
+    compiles_failed: int
+    agent_turns: int
+    agent_seconds: float
+    agent_cost_usd: float
+
+
+class UsageFriction(TypedDict):
+    errors: int
+    where: dict[str, int]
+    refusals: dict[str, int]
+    reloaded_under_you: int
+    buffers_restored: int
+
+
+class UsageReport(TypedDict):
+    days: float
+    since: float
+    events: int
+    kept_since: float | None
+    kept_total: int
+    counts: dict[str, int]
+    never_used: list[str]
+    attention: UsageAttention
+    loop: UsageLoop
+    waiting: UsageWaiting
+    friction: UsageFriction
+
+
+def report(db: Database, days: float = 30) -> UsageReport:
     """The log turned into the questions it was kept to answer."""
     since = time.time() - days * 86400
     rows = db.usage_since(since)
     counts = Counter(r["kind"] for r in rows)
-    span = db.usage_span() or {"first": None, "last": None, "n": 0}
+    span = db.usage_span()
 
     created = _tally(rows, "session.create", "from")
     decided = _tally(rows, "review.decide", "answer")
@@ -264,7 +317,7 @@ def _stamp(at: float | None) -> str:
     return time.strftime("%Y-%m-%d", time.localtime(at)) if at else "never"
 
 
-def render(data: dict) -> str:
+def render(data: UsageReport) -> str:
     """The report as something you read, not something you parse.
 
     One owner for the wording, so a panel added later says the same thing the

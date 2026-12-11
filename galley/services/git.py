@@ -10,6 +10,34 @@ from __future__ import annotations
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
+
+from ..config import child_env
+
+
+class FileChange(TypedDict):
+    path: str
+    added: int | None
+    removed: int | None
+    binary: bool
+
+
+class ChangeCounts(TypedDict):
+    added: int | None
+    removed: int | None
+    binary: bool
+
+
+class BranchTip(TypedDict):
+    name: str
+    ts: int
+
+
+class CommitEntry(TypedDict):
+    sha: str
+    author: str
+    ts: int
+    subject: str
 
 
 class GitError(RuntimeError):
@@ -42,6 +70,7 @@ def run(repo: Path, *args: str, check: bool = True, timeout: float = 120) -> str
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=child_env(),
         )
     except subprocess.TimeoutExpired as exc:
         # A remote that accepts the connection and then says nothing hangs here
@@ -109,12 +138,12 @@ def conflicted(repo: Path) -> list[str]:
     return [line for line in out.splitlines() if line]
 
 
-def changed_files(repo: Path, base: str, head: str) -> list[dict]:
+def changed_files(repo: Path, base: str, head: str) -> list[FileChange]:
     """Files that differ between two revisions, with insert/delete counts."""
     return _numstat(run(repo, "diff", "--numstat", "-z", f"{base}...{head}"))
 
 
-def changed_against(tree: Path, base: str) -> list[dict]:
+def changed_against(tree: Path, base: str) -> list[FileChange]:
     """What a checkout holds that `base` does not — committed or not.
 
     One question with three kinds of answer folded together: commits on the
@@ -142,7 +171,7 @@ def changed_against(tree: Path, base: str) -> list[dict]:
     return sorted(files, key=lambda entry: entry["path"])
 
 
-def _new_file(path: Path) -> dict:
+def _new_file(path: Path) -> ChangeCounts:
     """A wholly new file, counted the way numstat would have counted it."""
     try:
         text = path.read_text(encoding="utf-8")
@@ -152,7 +181,7 @@ def _new_file(path: Path) -> dict:
     return {"added": len(text.splitlines()), "removed": 0, "binary": False}
 
 
-def local_branches(repo: Path) -> list[dict]:
+def local_branches(repo: Path) -> list[BranchTip]:
     """Every branch in this clone, with when its tip was committed.
 
     Separated by a space, which is safe because git refuses a branch name with
@@ -160,7 +189,7 @@ def local_branches(repo: Path) -> list[dict]:
     those four characters rather than as a byte.
     """
     out = run(repo, "for-each-ref", "--format=%(refname:short) %(committerdate:unix)", "refs/heads/")
-    entries = []
+    entries: list[BranchTip] = []
     for line in out.splitlines():
         name, _, when = line.rpartition(" ")
         if name:
@@ -168,8 +197,8 @@ def local_branches(repo: Path) -> list[dict]:
     return entries
 
 
-def _numstat(out: str) -> list[dict]:
-    files: list[dict] = []
+def _numstat(out: str) -> list[FileChange]:
+    files: list[FileChange] = []
     fields = [f for f in out.split("\0") if f]
     i = 0
     while i < len(fields):
@@ -211,6 +240,7 @@ def branch_exists(repo: Path, name: str) -> bool:
         ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"refs/heads/{name}"],
         capture_output=True,
         text=True,
+        env=child_env(),
     )
     return proc.returncode == 0
 
@@ -224,11 +254,11 @@ def commit(repo: Path, message: str, paths: list[str]) -> str:
     return head_sha(repo)
 
 
-def log(repo: Path, limit: int = 20, rev: str = "HEAD") -> list[dict]:
+def log(repo: Path, limit: int = 20, rev: str = "HEAD") -> list[CommitEntry]:
     out = run(
         repo, "log", f"-{limit}", "--format=%H%x1f%an%x1f%at%x1f%s", rev, check=False
     )
-    entries = []
+    entries: list[CommitEntry] = []
     for line in out.splitlines():
         parts = line.split("\x1f")
         if len(parts) == 4:

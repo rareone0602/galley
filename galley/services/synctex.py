@@ -24,6 +24,7 @@ import gzip
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Iterable, Iterator
 
 SP_PER_POINT = 65536
 BIG_POINTS_PER_POINT = 72 / 72.27
@@ -40,7 +41,7 @@ class Node:
     width: int | None = None
     height: int = 0
     depth: int = 0
-    children: list["Node"] = field(default_factory=list)
+    children: list["Node"] = field(default_factory=lambda: [])
 
     @property
     def is_box(self) -> bool:
@@ -82,7 +83,7 @@ class Area:
     width: float
     height: float
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, object]:
         return {
             "page": self.page,
             "x": round(self.x, 2),
@@ -128,7 +129,7 @@ class View:
     def fell_forward(self) -> bool:
         return self.line != self.asked_line
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, object]:
         return {
             "path": self.path,
             "asked_line": self.asked_line,
@@ -165,7 +166,7 @@ class SyncTeX:
             return cls.parse(handle)
 
     @classmethod
-    def parse(cls, lines) -> "SyncTeX":
+    def parse(cls, lines: Iterable[str]) -> "SyncTeX":
         self = cls()
         stack: list[Node] = []
         page: Node | None = None
@@ -283,7 +284,7 @@ class SyncTeX:
             return None
 
         marked: list[Area] = []
-        seen: set[tuple] = set()
+        seen: set[tuple[int, float, float, float]] = set()
         for page, node, box in by_line[found]:
             area = self._area(page, node if node.is_box else (box or node))
             key = (area.page, round(area.x, 2), round(area.y, 2), round(area.width, 2))
@@ -362,7 +363,7 @@ class SyncTeX:
             (node for node, _ in self._walk(root)), key=lambda n: n.distance(x, y), default=None
         )
 
-    def _walk(self, node: Node, box: Node | None = None):
+    def _walk(self, node: Node, box: Node | None = None) -> Iterator[tuple[Node, Node | None]]:
         """Every record under `node`, each with the innermost box holding it.
 
         Forward search needs the holder: a word record is a point, and a point
@@ -407,7 +408,7 @@ def project_path(recorded: str, repo: Path, tree: Path | None = None) -> str | N
     return None
 
 
-def resolve(location: Location, repo: Path, tree: Path | None = None) -> dict:
+def resolve(location: Location, repo: Path, tree: Path | None = None) -> dict[str, object]:
     """A recorded location as something the editor can open."""
     inside = project_path(location.path, repo, tree)
     return {

@@ -1,42 +1,17 @@
-"""What you can review: a branch, and where to read it from.
-
-A Claude session is a branch with a conversation attached. That is the whole
-idea here. Everything that asks *which checkout* — the diff, a build, the PDF,
-the marked-up review, SyncTeX — is keyed by branch; only the things that ask
-*which conversation* — the chat, a message, stop, compact, remove — stay keyed by
-session. They had been sharing one key, and they are two different questions.
-
-Reading a branch has two honest answers, and one rule picks between them:
-
-    **Galley reads from disk any checkout it did not make.**
-
-- A checkout Galley made is a session's, and Galley commits it at the end of
-  every turn. The commit is the finished thought; the working tree mid-turn is a
-  file the agent is halfway through rewriting, and putting that in the merge pane
-  would offer you half a sentence. So a session's branch is read at its tip.
-- A checkout anyone else made is read exactly as it stands. Galley did not write
-  it and cannot know when it is finished. Another agent may leave work
-  uncommitted for hours — `codex/pat-2026-09-18` sat as nine dirty files for most
-  of an afternoon — and a review that could not see that would be a review of
-  nothing at all.
-
-Galley never writes to a checkout it did not make. Not the files, and not the
-index either: that is why `git.changed_against` asks about untracked files
-separately instead of running `git add -N`, which is the tidier command and
-would quietly stage another agent's work. It is also why a build of someone
-else's branch happens in `build_tree` — a copy of Galley's own — rather than
-where latexmk would otherwise scatter its droppings.
-"""
+"""Read branches from their commits or from an external checkout."""
 
 from __future__ import annotations
 
 import hashlib
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 from ..config import Config
-from . import git, worktree
+from ..db import LegacyBranch
+from . import git, revision, worktree
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -56,21 +31,34 @@ def slug(branch: str) -> str:
     return f"{safe}-{hashlib.sha1(branch.encode()).hexdigest()[:8]}"
 
 
+class SourceChange(git.FileChange):
+    gone: bool
+    editable: bool
+
+
+class SourceInfo(TypedDict):
+    branch: str
+    kind: str
+    label: str
+    base: str
+    made_here: bool
+    uncommitted: int
+    updated_at: int
+    state: str
+
+
 @dataclass(frozen=True)
 class Source:
     """One thing you can review."""
 
     repo: Path
     branch: str
-    #: 'session' while a conversation for it is still on the rail, else 'branch'.
-    kind: str
     label: str
     #: The commit it forked from. Every change is measured from here.
     base: str
     #: A checkout Galley did not make, read as it stands — work in flight and
     #: all. None when the branch has no checkout, or has one Galley made.
     live: Path | None
-    session_id: str | None
     #: Galley made this branch for a chat, whether or not the chat is still
     #: here. Only these are Galley's to delete; anyone else's are yours.
     made_here: bool
@@ -83,7 +71,7 @@ class Source:
     def slug(self) -> str:
         return slug(self.branch)
 
-    def changed(self) -> list[dict]:
+    def changed(self) -> list[SourceChange]:
         """What this source holds that its base does not, file by file.
 
         Two fields beyond the counts, and both exist to stop the merge pane
@@ -102,7 +90,7 @@ class Source:
             if self.live is not None
             else git.changed_files(self.repo, self.base, self.branch)
         )
-        out = []
+        out: list[SourceChange] = []
         for entry in entries:
             gone = not self.has(entry["path"])
             out.append({**entry, "gone": gone, "editable": not entry["binary"] and not gone})
@@ -149,13 +137,12 @@ class Source:
                 parts.append(f"{entry['path']}:{stat.st_mtime_ns if stat else 0}")
         return hashlib.sha1("\n".join(parts).encode()).hexdigest()[:16]
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> SourceInfo:
         return {
             "branch": self.branch,
-            "kind": self.kind,
+            "kind": "branch",
             "label": self.label,
             "base": self.base,
-            "session_id": self.session_id,
             "made_here": self.made_here,
             "uncommitted": self.uncommitted,
             "updated_at": self.updated_at,
@@ -163,7 +150,7 @@ class Source:
         }
 
 
-def listing(cfg: Config, sessions: list[dict]) -> list[Source]:
+def listing(cfg: Config, history: dict[str, LegacyBranch]) -> list[Source]:
     """Every branch you could review, newest first.
 
     Not the branch you are on: reviewing your working copy against itself is a
@@ -175,22 +162,20 @@ def listing(cfg: Config, sessions: list[dict]) -> list[Source]:
     """
     repo = cfg.paths.paper_repo
     here = {cfg.paper.main_branch, git.current_branch(repo)}
-    rows = {row["branch"]: row for row in sessions}
     found = [
-        _build(cfg, repo, entry["name"], rows.get(entry["name"]), entry["ts"])
+        _build(cfg, repo, entry["name"], history.get(entry["name"]), entry["ts"])
         for entry in git.local_branches(repo)
         if entry["name"] not in here
     ]
     return sorted(found, key=lambda source: source.updated_at, reverse=True)
 
 
-def find(cfg: Config, sessions: list[dict], branch: str) -> Source:
+def find(cfg: Config, history: dict[str, LegacyBranch], branch: str) -> Source:
     """One source by branch name."""
     repo = cfg.paths.paper_repo
     if not git.branch_exists(repo, branch):
         raise UnknownBranch(f"no branch {branch} to review")
-    rows = {row["branch"]: row for row in sessions}
-    return _build(cfg, repo, branch, rows.get(branch), _committed_at(repo, branch))
+    return _build(cfg, repo, branch, history.get(branch), _committed_at(repo, branch))
 
 
 def built_in(cfg: Config, source: Source) -> Path:
@@ -199,27 +184,12 @@ def built_in(cfg: Config, source: Source) -> Path:
     Clicking a line in a PDF has to know which tree TeX ran in, and it must not
     perform a checkout to find out.
     """
-    own = _checkout(source.repo, source.branch, ours=True)
-    return own if own is not None else cfg.paths.state_dir / "checkouts" / source.slug
+    return cfg.paths.state_dir / "checkouts" / source.slug
 
 
-def build_tree(cfg: Config, source: Source) -> Path:
-    """A directory holding this source's files, for a tool that needs one.
-
-    latexmk and latexdiff take a tree, not a revision. A session's own worktree
-    is Galley's to build in. Anything else gets a detached checkout of Galley's
-    own under the state directory, brought to the tip and then topped up with
-    whatever the real checkout has not committed — so what is built is what you
-    are reviewing, and the other agent's directory is never written to.
-
-    Galley's checkouts are disposable and always at the tip. Someone else's is
-    read where it is and never touched.
-    """
-    own = _checkout(source.repo, source.branch, ours=True)
-    if own is not None:
-        return own
-
-    path = cfg.paths.state_dir / "checkouts" / source.slug
+def build_tree(cfg: Config, source: Source, *, review: bool = False) -> Path:
+    """Materialize the branch in a disposable checkout for TeX."""
+    path = cfg.paths.state_dir / ("review-checkouts" if review else "checkouts") / source.slug
     if not (path / ".git").exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         # A checkout removed from underneath us leaves a registration behind,
@@ -228,8 +198,15 @@ def build_tree(cfg: Config, source: Source) -> Path:
         git.run(source.repo, "worktree", "add", "--detach", str(path), source.branch)
     else:
         git.run(path, "checkout", "--detach", "--force", source.branch)
+        git.run(path, "clean", "-fdx")
     if source.live is not None:
         worktree.mirror(source.live, path)
+        for item in revision.input_paths(source.live):
+            rel = item.relative_to(source.live.resolve())
+            if git.run(source.live, "check-ignore", "--", str(rel), check=False):
+                target = path / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(item, target)
     return path
 
 
@@ -248,29 +225,21 @@ def delete(source: Source) -> None:
     git.run(source.repo, "branch", "-D", source.branch)
 
 
-def _build(cfg: Config, repo: Path, branch: str, row: dict | None, ts: int) -> Source:
-    # A removed session leaves its branch behind on purpose — "nothing Claude
-    # wrote is lost" is what the Remove button promises, and until now that was
-    # a promise with nowhere to go. It comes back here as an ordinary branch,
-    # still labelled with the prompt that made it, so you can tell which one it
-    # was, and with no session id, because there is no conversation left to open.
-    alive = row is not None and row["status"] != "removed"
+def _build(cfg: Config, repo: Path, branch: str, row: LegacyBranch | None, ts: int) -> Source:
     live = _checkout(repo, branch, ours=False)
     return Source(
         repo=repo,
         branch=branch,
-        kind="session" if alive else "branch",
-        label=(row["prompt"] if row else branch),
+        label=(row.label if row else branch),
         base=_base_of(cfg, repo, branch, row),
         live=live,
-        session_id=row["id"] if alive and row else None,
-        made_here=row is not None,
+        made_here=row is not None or _checkout(repo, branch, ours=True) is not None,
         uncommitted=len(git.status(live)) if live is not None else 0,
         updated_at=ts,
     )
 
 
-def _base_of(cfg: Config, repo: Path, branch: str, row: dict | None) -> str:
+def _base_of(cfg: Config, repo: Path, branch: str, row: LegacyBranch | None) -> str:
     """The commit a source forked from.
 
     A session's base is the seed commit that carried your uncommitted work into
@@ -282,8 +251,8 @@ def _base_of(cfg: Config, repo: Path, branch: str, row: dict | None) -> str:
     A branch written somewhere else has no such commit, so its honest fork point
     is where it and your main branch last agreed.
     """
-    if row and row["base_sha"]:
-        return str(row["base_sha"])
+    if row and row.base:
+        return row.base
     try:
         return git.merge_base(repo, cfg.paper.main_branch, branch)
     except git.GitError:

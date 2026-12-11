@@ -63,39 +63,6 @@ def test_the_branch_you_are_standing_on_is_not_something_to_review(client):
     assert "main" not in listed, "your working copy against itself asks no question"
 
 
-def test_a_session_is_one_source_and_carries_its_prompt(client):
-    row = client.post("/api/sessions", json={"prompt": "polish the opening", "start": False}).json()
-    listed = [b for b in client.get("/api/branches").json() if b["branch"] == row["branch"]]
-
-    assert len(listed) == 1, "a session is a branch with a conversation, not a second thing"
-    assert listed[0]["kind"] == "session"
-    assert listed[0]["label"] == "polish the opening"
-    assert listed[0]["session_id"] == row["id"]
-
-
-def test_a_removed_sessions_branch_is_still_reviewable_and_still_named(client):
-    row = client.post("/api/sessions", json={"prompt": "polish the opening", "start": False}).json()
-    client.delete(f"/api/sessions/{row['id']}")
-
-    listed = {b["branch"]: b for b in client.get("/api/branches").json()}
-    kept = listed[row["branch"]]
-    assert kept["kind"] == "branch", "the conversation is gone, the work is not"
-    assert kept["label"] == "polish the opening", "still say which one it was"
-    assert kept["session_id"] is None
-
-
-def test_a_session_whose_branch_was_deleted_keeps_its_conversation(client, paper_repo: Path):
-    row = client.post("/api/sessions", json={"prompt": "quiet", "start": False}).json()
-    client.delete(f"/api/sessions/{row['id']}", params={"keep_branch": False})
-
-    listed = [b["branch"] for b in client.get("/api/branches").json()]
-    assert row["branch"] not in listed
-    # There is nothing left to review, and what was said is still true.
-    detail = client.get(f"/api/sessions/{row['id']}")
-    assert detail.status_code == 200
-    assert detail.json()["files"] == []
-
-
 # -- reading it ---------------------------------------------------------
 
 

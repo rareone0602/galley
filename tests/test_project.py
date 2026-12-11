@@ -326,12 +326,3 @@ def test_the_route_serves_the_index(client, project_repo: Path) -> None:
     assert {x["key"] for x in body["citations"]} >= {"azerbayev2024llemma"}
     assert {x["name"] for x in body["macros"]} >= {"qlambda", "KL", "shadowbox"}
     assert body["files"] == 5
-
-
-def test_the_route_indexes_a_session_checkout(client, project_repo: Path) -> None:
-    """A session edits its own worktree, so it must be indexed from there."""
-    row = client.post("/api/sessions", json={"prompt": "index me", "start": False}).json()
-    body = client.get(
-        "/api/project/index", params={"session_id": row["id"]}
-    ).json()
-    assert {x["key"] for x in body["labels"]} >= {"sec:method", "tab:sweep"}

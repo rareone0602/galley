@@ -11,6 +11,12 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import fcntl
+from collections.abc import Callable
+from typing import Literal
+
+from pydantic import BaseModel, Field, computed_field
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,7 +24,9 @@ from pathlib import Path
 # synctex file does, so the same rule turns them back into files of yours. One
 # owner for it, or the log and the PDF could disagree about which file a line
 # is in.
+from ..config import child_env
 from .synctex import project_path
+from .files import atomic_write
 
 
 @dataclass(frozen=True)
@@ -36,7 +44,7 @@ class Problem:
     path: str | None = None
     line: int | None = None
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, str | int | None]:
         return {
             "severity": self.severity,
             "message": self.message,
@@ -52,7 +60,7 @@ class CompileResult:
     problems: list[Problem]
     log_tail: str
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, object]:
         return {
             "ok": self.ok,
             "pdf": str(self.pdf) if self.pdf else None,
@@ -87,6 +95,7 @@ def compile_pdf(repo: Path, main_tex: str, outdir: Path, timeout: float = 600) -
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=child_env(),
     )
     stem = Path(main_tex).stem
     log_path = outdir / f"{stem}.log"
@@ -105,6 +114,33 @@ def compile_pdf(repo: Path, main_tex: str, outdir: Path, timeout: float = 600) -
     )
 
 
+def snapshot_source(repo: Path, directory: Path, state_dir: Path) -> Path:
+    """Copy the build inputs before TeX starts so a save cannot mix revisions."""
+    tree = directory / ".galley" / "source"
+    repo, state_dir = repo.resolve(), state_dir.resolve()
+
+    def ignored(directory: str, names: list[str]) -> set[str]:
+        root = Path(directory)
+        return {
+            name for name in names
+            if name in (".git", ".galley", ".worktrees")
+            or name == ".env" or name.startswith(".env.")
+            or (root / name).resolve() in (state_dir, tree.parent)
+            or ((root / name).is_dir() and (root / name / ".git").exists())
+        }
+
+    shutil.copytree(repo, tree, symlinks=True, ignore=ignored)
+    for root, dirs, names in os.walk(tree):
+        for name in (*dirs, *names):
+            link = Path(root) / name
+            if link.is_symlink():
+                target = Path(os.readlink(link))
+                if target.is_absolute() and target.is_relative_to(repo):
+                    link.unlink()
+                    link.symlink_to(tree / target.relative_to(repo))
+    return tree
+
+
 def place_beside(pdf: Path, repo: Path, main_tex: str) -> Path:
     """Put the built PDF where latexmk run by hand would have left it.
 
@@ -115,9 +151,7 @@ def place_beside(pdf: Path, repo: Path, main_tex: str) -> Path:
     viewer holding it open never reads half of one.
     """
     target = repo / Path(main_tex).with_suffix(".pdf")
-    partial = target.with_name(f".{target.name}.galley-partial")
-    shutil.copyfile(pdf, partial)
-    os.replace(partial, target)
+    atomic_write(target, pdf.read_bytes())
     return target
 
 
@@ -382,7 +416,7 @@ def _dif_preamble(workdir: Path, timeout: float = 60) -> str:
     b.write_text("\\documentclass{article}\n\\begin{document}\nnew\n\\end{document}\n")
     try:
         proc = subprocess.run(
-            ["latexdiff", str(a), str(b)], capture_output=True, text=True, timeout=timeout
+            ["latexdiff", str(a), str(b)], capture_output=True, text=True, timeout=timeout, env=child_env(),
         )
     finally:
         a.unlink(missing_ok=True)
@@ -437,13 +471,6 @@ def latexdiff_pdf(
     real figures, styles and bibliography without duplicating them; the diffed
     files are unlinked before being written, so the originals are never touched.
     """
-    if not latexdiff_available():
-        return CompileResult(
-            ok=False,
-            pdf=None,
-            problems=[Problem("error", "latexdiff is not installed; `tlmgr install latexdiff`")],
-            log_tail="",
-        )
     changed = [c for c in (changed or []) if c.endswith(".tex")]
     if not changed:
         return CompileResult(
@@ -458,15 +485,37 @@ def latexdiff_pdf(
             log_tail="",
         )
 
+    if not latexdiff_available():
+        return CompileResult(
+            ok=False,
+            pdf=None,
+            problems=[Problem("error", "latexdiff is not installed; `tlmgr install latexdiff`")],
+            log_tail="",
+        )
+
     outdir.mkdir(parents=True, exist_ok=True)
     tree = outdir / "tree"
     if tree.exists():
         shutil.rmtree(tree, ignore_errors=True)
     # Hard links: near-instant, and cheap on disk. Every write below unlinks
     # first, so the paper's own files can never be modified through them.
-    subprocess.run(["cp", "-al", str(accepted_repo), str(tree)], check=True)
-    shutil.rmtree(tree / ".git", ignore_errors=True)
-    shutil.rmtree(tree / ".worktrees", ignore_errors=True)
+    def ignored(directory: str, names: list[str]) -> set[str]:
+        current = Path(directory)
+        return {
+            name for name in names
+            if name in (".git", ".worktrees", ".galley")
+            or name == ".env" or name.startswith(".env.")
+            or (current / name).resolve() == outdir.resolve()
+        }
+
+    def link_or_copy(src: str, dst: str) -> str:
+        try:
+            os.link(src, dst)
+            return dst
+        except OSError:
+            return shutil.copy2(src, dst)
+
+    shutil.copytree(accepted_repo, tree, symlinks=True, ignore=ignored, copy_function=link_or_copy)
 
     marked = 0
     for rel in changed:
@@ -478,6 +527,7 @@ def latexdiff_pdf(
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=child_env(),
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             continue
@@ -520,9 +570,143 @@ def latexdiff_pdf(
 
     result = compile_pdf(tree, main_tex, outdir, timeout=timeout)
     # The UI fetches this under a fixed name.
-    if result.pdf and result.pdf.exists():
+    if result.ok and result.pdf and result.pdf.exists():
         target = outdir / "latexdiff.pdf"
         if result.pdf != target:
             shutil.copy2(result.pdf, target)
         return CompileResult(True, target, result.problems, result.log_tail)
     return result
+
+
+class BuildProblem(BaseModel):
+    kind: Literal["log", "unverified_ai_bib", "source_changed", "build_error"] = "log"
+    severity: Literal["error", "warning"] = "error"
+    key: str | None = None
+    message: str
+    path: str | None = None
+    line: int | None = None
+
+
+    @computed_field
+    @property
+    def file(self) -> str | None:
+        return self.path
+
+
+class BuildAttempt(BaseModel):
+    pdf: str | None = None
+    pdf_rev: str | None = None
+    ok: bool | None = None
+    problems: list[BuildProblem] = Field(default_factory=lambda: [])
+    log_tail: str | None = None
+    error: str | None = None
+
+
+class BuildStore:
+    """Publish a completed PDF and its revision together through one manifest."""
+
+    def __init__(self, legacy_pdf: Path) -> None:
+        self.legacy_pdf = legacy_pdf
+        self.directory = legacy_pdf.parent
+        self.manifest = self.directory / "last-build.json"
+
+    def read(self) -> BuildAttempt:
+        try:
+            attempt = BuildAttempt.model_validate_json(self.manifest.read_bytes())
+        except FileNotFoundError:
+            return BuildAttempt(pdf=self.legacy_pdf.name if self.legacy_pdf.is_file() else None)
+        if attempt.pdf is not None and not (self.directory / attempt.pdf).is_file():
+            attempt.pdf = None
+            attempt.pdf_rev = None
+        return attempt
+
+    def path(self, attempt: BuildAttempt) -> Path:
+        return self.directory / attempt.pdf if attempt.pdf else self.legacy_pdf
+
+    def run(
+        self,
+        source_rev: str,
+        compile_in: Callable[[Path], CompileResult],
+        current_rev: Callable[[], str],
+        blockers: Callable[[], list[str]],
+        *,
+        copy_beside: Callable[[Path], Path] | None = None,
+    ) -> BuildAttempt:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            return self._run(source_rev, compile_in, current_rev, blockers, copy_beside)
+        finally:
+            os.close(descriptor)
+
+    def _run(
+        self,
+        source_rev: str,
+        compile_in: Callable[[Path], CompileResult],
+        current_rev: Callable[[], str],
+        blockers: Callable[[], list[str]],
+        copy_beside: Callable[[Path], Path] | None,
+    ) -> BuildAttempt:
+        previous = self.read()
+        directory: Path | None = None
+        published = False
+        try:
+            problems = self._citation_problems(blockers())
+            attempt = BuildAttempt(pdf=previous.pdf, pdf_rev=previous.pdf_rev, ok=False)
+            if not problems:
+                directory = Path(tempfile.mkdtemp(prefix="build-", dir=self.directory))
+                built = compile_in(directory)
+                attempt.log_tail = built.log_tail
+                problems.extend(
+                    BuildProblem(
+                        severity="warning" if problem.severity == "warning" else "error",
+                        message=problem.message, path=problem.path, line=problem.line,
+                    )
+                    for problem in built.problems
+                )
+                if current_rev() != source_rev:
+                    problems.append(BuildProblem(
+                        kind="source_changed", message="Paper inputs changed during the build. Compile again.",
+                    ))
+                problems.extend(self._citation_problems(blockers()))
+                if built.ok and built.pdf and built.pdf.is_file() and not any(
+                    problem.severity == "error" for problem in problems
+                ):
+                    if copy_beside is not None:
+                        copy_beside(built.pdf)
+                    attempt.pdf = str(built.pdf.relative_to(self.directory))
+                    attempt.pdf_rev = source_rev
+                    attempt.ok = True
+                elif not any(problem.severity == "error" for problem in problems):
+                    problems.append(BuildProblem(kind="build_error", message="The build did not produce a usable PDF."))
+            attempt.problems = problems
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            attempt = BuildAttempt(
+                pdf=previous.pdf, pdf_rev=previous.pdf_rev, ok=False, error=str(exc),
+                problems=[BuildProblem(kind="build_error", message=str(exc))],
+            )
+        try:
+            atomic_write(self.manifest, attempt.model_dump_json().encode())
+            published = attempt.ok is True
+            if published and directory is not None:
+                # Leave the previous generation readable for requests that already
+                # resolved its path. Discard older generations from this slot.
+                keep = {directory.name, Path(previous.pdf or "").parts[0] if previous.pdf else ""}
+                for old in self.directory.glob("build-????????"):
+                    if old.is_dir() and old.name not in keep:
+                        shutil.rmtree(old, ignore_errors=True)
+            return attempt
+        finally:
+            if directory is not None and not published:
+                shutil.rmtree(directory, ignore_errors=True)
+
+    @staticmethod
+    def _citation_problems(keys: list[str]) -> list[BuildProblem]:
+        return [
+            BuildProblem(
+                kind="unverified_ai_bib", key=key,
+                message=f"AI-introduced citation {key} needs a verified registry record.",
+            )
+            for key in keys
+        ]

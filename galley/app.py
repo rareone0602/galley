@@ -1,31 +1,25 @@
-"""The Galley backend.
-
-One job: let Claude propose a patch on its own branch, and let you accept it a
-sentence at a time. Everything downstream of that — committing, pushing to
-Overleaf, compiling — is yours, and the routes for it are here because they are
-the things you do while reviewing, not because an agent touches them.
-
-This module is the composer. The routes themselves live in `galley/routes/`,
-one module per area of the screen; everything they share is on `Deps`.
-"""
+"""Compose the Galley paper workbench and serve its built UI."""
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.responses import Response
 
-from .bus import EventBus
 from .config import Config, load
 from .db import Database
 from .loopback import LOOPBACK, LoopbackOnly
 from .routes import Deps, register_all
 from .services import worktree
-from .services.agent import AgentService
+from .services.evidence import EvidenceLedger, RegistryFetcher
+from .services.quick import ActionRunner, Quick
 from .services.work import WorkTable
 
 UI_DIST = Path(__file__).resolve().parent.parent / "ui" / "dist"
@@ -45,7 +39,9 @@ class Assets(StaticFiles):
     no hash and is always asked about.
     """
 
-    async def get_response(self, path: str, scope):
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        if scope["path"].startswith("/api/"):
+            raise HTTPException(404, "Not Found")
         response = await super().get_response(path, scope)
         hashed = path.startswith("assets/") and response.status_code == 200
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if hashed else "no-cache"
@@ -56,43 +52,47 @@ class Compress:
     """gzip for what compresses: the UI's two megabytes of script, a diff, a
     file's text. Event streams are left alone by the middleware itself."""
 
-    def __init__(self, app) -> None:
+    def __init__(self, app: ASGIApp) -> None:
         self.app = app
         self.gzip = GZipMiddleware(app, minimum_size=1024, compresslevel=5)
 
-    async def __call__(self, scope, receive, send) -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and not scope["path"].startswith(ALREADY_COMPRESSED):
             await self.gzip(scope, receive, send)
         else:
             await self.app(scope, receive, send)
 
 
-def create_app(cfg: Config | None = None) -> FastAPI:
-    cfg = cfg or load()
-    db = Database(cfg.db_path)
-    bus = EventBus()
-    agents = AgentService(cfg, db, bus)
-    work = WorkTable()
+def create_app(
+    cfg: Config | None = None,
+    *,
+    action_runner: ActionRunner | None = None,
+    registry_fetcher: RegistryFetcher | None = None,
+) -> FastAPI:
+    cfg = cfg or load(create_state=False)
+    deps = Deps(
+        cfg=cfg,
+        work=WorkTable(),
+        quick=Quick(cfg, action_runner),
+        evidence=EvidenceLedger(cfg.paths.paper_repo, registry_fetcher),
+    )
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI):
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         worktree.ensure_ignored(cfg.paths.paper_repo)
-        _retire_vanished_sessions(db)
+        db = Database(cfg.db_path)
+        deps.db = db
+        app.state.db = db
         try:
             yield
         finally:
-            await work.shutdown()
-            await agents.shutdown()
-            await deps.quick.shutdown()
+            await deps.work.shutdown()
             await deps.terminals.shutdown()
             db.close()
+            deps.db = None
 
     app = FastAPI(title="Galley", version="0.1.0", lifespan=lifespan)
-    app.state.cfg, app.state.db, app.state.bus = cfg, db, bus
-    app.state.agents, app.state.work = agents, work
-
-    deps = Deps(cfg=cfg, db=db, bus=bus, agents=agents, work=work)
-    app.state.deps = deps
+    app.state.cfg, app.state.work, app.state.deps = cfg, deps.work, deps
     register_all(app, deps)
     app.add_middleware(Compress)
     # Bound to every address, Galley was opened to the network on purpose and
@@ -107,7 +107,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         app.mount("/", Assets(directory=UI_DIST, html=True), name="ui")
     else:
 
-        @app.get("/", response_class=HTMLResponse)
+        @app.get("/", response_class=HTMLResponse, response_model=None)
         def no_ui() -> str:
             return (
                 "<h1>Galley backend is up</h1>"
@@ -117,24 +117,3 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             )
 
     return app
-
-
-def _retire_vanished_sessions(db: Database) -> None:
-    """A session whose checkout is gone cannot be used; stop listing it.
-
-    Worktrees outlive the process, but not always: one removed by hand, or by a
-    crash between creating it and starting the agent, leaves a row pointing at
-    nothing. Clicking it would only produce an error.
-    """
-    for row in db.list_sessions():
-        if row["status"] != "removed" and not Path(row["worktree_path"]).is_dir():
-            db.update_session(
-                row["id"], status="removed", error="worktree no longer exists"
-            )
-        elif row["status"] == "running":
-            # Nothing is running in a process that has just started. A row
-            # still saying so was left by a quit that skipped the shutdown —
-            # the second Ctrl-C, a crash — and it counted against
-            # max_concurrent_sessions forever, so enough of them refused every
-            # new session with a cap nobody was using.
-            db.update_session(row["id"], status="stopped")

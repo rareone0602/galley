@@ -90,7 +90,7 @@ class Segment:
         """
         return " ".join(self.text.split())
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, object]:
         d = asdict(self)
         d["key"] = self.key
         return d
@@ -110,8 +110,8 @@ class _Scanner:
     def __init__(self, src: str) -> None:
         self.src = src
         self.n = len(src)
-        self.i = 0
-        self.seg_start = 0
+        self.i: int = 0
+        self.seg_start: int = 0
 
     # -- emit helpers -----------------------------------------------------
 

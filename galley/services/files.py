@@ -22,7 +22,15 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import git
+from collections.abc import Generator
+from contextlib import contextmanager
+import fcntl
+import stat
+from typing import Literal, Self
+
+from pydantic import BaseModel, Field, model_validator
+
+from . import git, revision
 
 
 def digest(text: str) -> str:
@@ -171,16 +179,16 @@ class Node:
     name: str
     path: str
     type: str  # "dir" or the file kind
-    children: list["Node"] = field(default_factory=list)
+    children: list["Node"] = field(default_factory=lambda: [])
 
-    def as_dict(self) -> dict:
-        out: dict = {"name": self.name, "path": self.path, "type": self.type}
+    def as_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {"name": self.name, "path": self.path, "type": self.type}
         if self.type == "dir":
             out["children"] = [c.as_dict() for c in self.children]
         return out
 
 
-def tree(repo: Path) -> list[dict]:
+def tree(repo: Path) -> list[dict[str, object]]:
     """Nest the flat listing into folders, directories first then files.
 
     Sorting happens once here rather than in the client, so the rail's order is
@@ -230,7 +238,7 @@ def resolve(repo: Path, rel: str) -> Path:
     return target
 
 
-def read(repo: Path, rel: str) -> dict:
+def read(repo: Path, rel: str) -> dict[str, object]:
     """A file as the editor gets it, and whether it may be written back.
 
     Four answers, and the file's own bytes decide between them rather than its
@@ -277,7 +285,7 @@ def read(repo: Path, rel: str) -> dict:
     }
 
 
-def _unreadable(rel: str, kind: str, size: int) -> dict:
+def _unreadable(rel: str, kind: str, size: int) -> dict[str, object]:
     """A file with no text in it. The editor shows it, or says it cannot."""
     return {
         "path": rel,
@@ -356,7 +364,7 @@ def is_ignored(repo: Path, rel: str) -> bool:
     return bool(git.run(repo, "check-ignore", "--", rel, check=False).strip())
 
 
-def _refuse_plumbing(rel: str) -> None:
+def refuse_plumbing(rel: str) -> None:
     """`.git`, `.worktrees` and `.galley` are not part of the paper.
 
     The rail never shows them, so nothing in the UI can ask for this — but the
@@ -379,7 +387,7 @@ def _folder(repo: Path, parent: str) -> Path:
     """The folder something is about to go into. `""` is the project root."""
     if not parent:
         return repo.resolve()
-    _refuse_plumbing(parent)
+    refuse_plumbing(parent)
     target = resolve(repo, parent)
     if not target.is_dir():
         raise Refused(f"there is no folder {parent} — create it first")
@@ -447,7 +455,7 @@ def rename(repo: Path, rel: str, new_rel: str, *, main_tex: str) -> str:
     and updates the index, or it does neither, so a git failure cannot leave
     the working tree half-renamed.
     """
-    _refuse_plumbing(rel)
+    refuse_plumbing(rel)
     source = _entry(repo, rel)
     if not _is_there(source):
         raise FileNotFoundError(rel)
@@ -483,7 +491,7 @@ def delete(repo: Path, rel: str, *, main_tex: str) -> None:
     should not be able to take a whole section of the paper with it, and the
     rail can always delete the contents first.
     """
-    _refuse_plumbing(rel)
+    refuse_plumbing(rel)
     target = _entry(repo, rel)
     if not _is_there(target):
         raise FileNotFoundError(rel)
@@ -526,11 +534,11 @@ def upload(
             f".gitignore covers {rel}, so it would never reach Overleaf. "
             "Rename it, or take the pattern out of .gitignore."
         )
-    _write_whole(target, data)
+    atomic_write(target, data)
     return rel
 
 
-def _write_whole(target: Path, data: bytes) -> None:
+def atomic_write(target: Path, data: bytes, *, mode: int = 0o644) -> None:
     """A figure arrives complete or not at all.
 
     An upload can fail halfway — the browser goes away, the disk fills — and
@@ -539,11 +547,128 @@ def _write_whole(target: Path, data: bytes) -> None:
     """
     handle, temporary = tempfile.mkstemp(dir=target.parent, prefix=".galley-upload-")
     try:
-        with os.fdopen(handle, "wb") as fh:
+        with open(handle, "wb") as fh:
             fh.write(data)
         # mkstemp is 0600; a file in the paper should read like the rest of it.
-        os.chmod(temporary, 0o644)
+        os.chmod(temporary, mode)
         os.replace(temporary, target)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
+
+
+class LineRange(BaseModel):
+    line_start: int = Field(ge=1)
+    line_end: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def ordered(self) -> Self:
+        if self.line_end < self.line_start:
+            raise ValueError("line_end must be at least line_start")
+        return self
+
+
+class PatchApplyRequest(LineRange):
+    path: str = Field(min_length=1)
+    base_rev: str = Field(min_length=1)
+    base_fingerprint: str = Field(min_length=1)
+    expected_original: str
+    replacement: str
+
+
+class PatchApplyResponse(BaseModel):
+    ok: Literal[True] = True
+    new_rev: str
+    new_fingerprint: str
+
+
+class StalePatchError(BaseModel):
+    detail: str
+    current_rev: str
+    current_fingerprint: str
+
+
+class StalePatch(RuntimeError):
+    def __init__(self, current_rev: str, current_fingerprint: str) -> None:
+        self.response = StalePatchError(
+            detail="The revision, file, or selected lines changed. Reload before applying.",
+            current_rev=current_rev,
+            current_fingerprint=current_fingerprint,
+        )
+        super().__init__(self.response.detail)
+
+
+@contextmanager
+def edit_lock(repo: Path) -> Generator[None, None, None]:
+    """Serialize Galley edits across requests and processes for this checkout."""
+    descriptor = os.open(repo, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def editable_path(repo: Path, rel: str) -> Path:
+    refuse_plumbing(rel)
+    target = resolve(repo, rel)
+    refuse_plumbing(target.relative_to(repo.resolve()).as_posix())
+    return target
+
+
+def line_span(text: str, start: int, end: int) -> tuple[str, str, str]:
+    """Split around inclusive one-based lines, leaving their final EOL outside."""
+    lines = re.findall(r"[^\r\n]+(?:\r\n|\r|\n|$)|\r\n|\r|\n", text)
+    if not text or text.endswith(("\r", "\n")):
+        lines.append("")
+    if end > len(lines):
+        raise IndexError("selection extends beyond the file")
+    middle = "".join(lines[start - 1:end])
+    body = middle.removesuffix("\r\n") if middle.endswith("\r\n") else middle[:-1] if middle.endswith(("\r", "\n")) else middle
+    return "".join(lines[:start - 1]), body, middle[len(body):] + "".join(lines[end:])
+
+
+def normalize_lines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def patch_buffer(target: Path) -> str:
+    if target.stat().st_size > MAX_TEXT_BYTES:
+        raise Refused("this file is too large to edit")
+    raw = target.read_bytes()
+    if b"\0" in raw:
+        raise Refused("this file is binary")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise Refused("this file is not UTF-8") from exc
+
+
+def apply_patch(repo: Path, request: PatchApplyRequest) -> PatchApplyResponse:
+    with edit_lock(repo):
+        target = editable_path(repo, request.path)
+        current_rev = revision.stamp(repo)
+        try:
+            raw = patch_buffer(target)
+        except FileNotFoundError as exc:
+            raise StalePatch(current_rev, digest("")) from exc
+        fingerprint = digest(raw)
+        if request.base_rev != current_rev or request.base_fingerprint != fingerprint:
+            raise StalePatch(current_rev, fingerprint)
+        try:
+            before, original, after = line_span(raw, request.line_start, request.line_end)
+        except IndexError as exc:
+            raise StalePatch(current_rev, fingerprint) from exc
+        if normalize_lines(original) != normalize_lines(request.expected_original):
+            raise StalePatch(current_rev, fingerprint)
+        if "\0" in request.replacement:
+            raise Refused("replacement contains a NUL byte")
+        ending = re.search(r"\r\n|\r|\n", original + after + before)
+        replacement = normalize_lines(request.replacement).replace(
+            "\n", ending[0] if ending else "\n"
+        )
+        result = before + replacement + after
+        if target.read_bytes() != raw.encode():
+            raise StalePatch(revision.stamp(repo), digest(patch_buffer(target)))
+        atomic_write(target, result.encode(), mode=stat.S_IMODE(target.stat().st_mode))
+        return PatchApplyResponse(new_rev=revision.stamp(repo), new_fingerprint=digest(result))

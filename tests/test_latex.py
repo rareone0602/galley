@@ -127,7 +127,7 @@ def test_an_overfull_box_is_a_warning_on_the_line_that_overflowed(tmp_path) -> N
 @needs_latexmk
 def test_latexdiff_is_reported_missing_rather_than_crashing(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(latex.shutil, "which", lambda _: None)
-    result = latex.latexdiff_pdf(tmp_path, tmp_path, "main.tex", tmp_path / "out")
+    result = latex.latexdiff_pdf(tmp_path, tmp_path, "main.tex", tmp_path / "out", changed=["main.tex"])
     assert not result.ok
     assert "latexdiff is not installed" in result.problems[0].message
     assert result.problems[0].severity == "error"
@@ -168,6 +168,7 @@ def test_a_review_with_no_changed_tex_says_so(tmp_path) -> None:
 
 
 @needs_latexmk
+@pytest.mark.skipif(shutil.which("latexdiff") is None, reason="latexdiff is not installed")
 def test_the_marked_up_build_finds_the_driver_and_compiles(tmp_path) -> None:
     """End to end on a proxy layout: the markup must reach the PDF."""
     accepted, proposed = tmp_path / "accepted", tmp_path / "proposed"

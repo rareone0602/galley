@@ -1,4 +1,4 @@
-"""The terminals: your shells, in the repository or in a chat's checkout."""
+"""The terminals: your shells, in the paper repository."""
 
 from __future__ import annotations
 
@@ -7,26 +7,37 @@ import contextlib
 import json
 import uuid
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, ValidationError
 
 from ..config import child_env
-from ..services.terminal import TooManyShells, local_origin
+from ..loopback import local_origin
+from ..services.terminal import TerminalInfo, TooManyShells
 from .deps import Deps
 
 #: The close code for a handshake that is refused: a policy violation.
 REFUSED = 1008
 
 
+class TerminalsResponse(BaseModel):
+    terminals: list[TerminalInfo]
+
+
+class TerminalCommand(BaseModel):
+    end: bool = False
+    resize: tuple[int, int] | None = None
+
+
 def register(app: FastAPI, deps: Deps) -> None:
-    @app.get("/api/terminals")
-    def terminals() -> dict:
+    @app.get("/api/terminals", response_model=TerminalsResponse)
+    def terminals() -> TerminalsResponse:
         """The shells that are running, so a page that has just loaded can
         show the ones you left."""
-        return {"terminals": deps.terminals.listing()}
+        return TerminalsResponse(terminals=deps.terminals.listing())
 
     @app.websocket("/api/terminal")
     async def terminal(
-        ws: WebSocket, id: str = "", session_id: str = "", cols: int = 80, rows: int = 24
+        ws: WebSocket, id: str = "", cols: int = 80, rows: int = 24
     ) -> None:
         """Attach to the shell called `id`, starting it if there is none.
 
@@ -44,9 +55,9 @@ def register(app: FastAPI, deps: Deps) -> None:
         shell = deps.terminals.get(name)
         if shell is None:
             try:
-                cwd = deps.repo_for(session_id or None)
-                shell = deps.terminals.open(name, cwd, child_env(), cols, rows, session_id)
-            except (HTTPException, ValueError, TooManyShells):
+                cwd = deps.cfg.paths.paper_repo
+                shell = deps.terminals.open(name, cwd, child_env(), cols, rows)
+            except (ValueError, TooManyShells):
                 await ws.close(code=REFUSED)
                 return
         await ws.accept()
@@ -72,16 +83,16 @@ def register(app: FastAPI, deps: Deps) -> None:
                 message = await ws.receive()
                 if message["type"] == "websocket.disconnect":
                     break
-                if message.get("bytes") is not None:
-                    shell.write(message["bytes"])
-                elif message.get("text"):
-                    with contextlib.suppress(ValueError, TypeError, KeyError):
-                        said = json.loads(message["text"])
-                        if said.get("end"):
+                data, text = message.get("bytes"), message.get("text")
+                if isinstance(data, bytes):
+                    shell.write(data)
+                elif isinstance(text, str) and text:
+                    with contextlib.suppress(ValidationError):
+                        command = TerminalCommand.model_validate_json(text)
+                        if command.end:
                             await deps.terminals.end(name)
-                        elif "resize" in said:
-                            cols, rows = said["resize"]
-                            shell.resize(cols, rows)
+                        elif command.resize is not None:
+                            shell.resize(*command.resize)
         except (RuntimeError, WebSocketDisconnect):
             # A receive after the shell's exit closed the socket from this end.
             pass

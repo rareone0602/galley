@@ -1,20 +1,21 @@
-r"""The project index: what you can `\cite`, `\ref` and call, for the editor."""
-
-from __future__ import annotations
+"""Labels, bibliography and macros for editor completions."""
 
 from fastapi import FastAPI
+from pydantic import BaseModel
 
 from ..services import project
 from .deps import Deps
 
 
-def register(app: FastAPI, d: Deps) -> None:
-    @app.get("/api/project/index")
-    def read_project_index(session_id: str | None = None) -> dict:
-        """Every label, bibliography key and macro the project defines.
+class ProjectIndexResponse(BaseModel):
+    labels: list[project.Label]
+    citations: list[project.Citation]
+    macros: list[project.Macro]
+    files: int
+    built_ms: float
 
-        Meant to be asked again and again: the answer is cached until one of
-        the files it was read from changes, so the editor can keep itself
-        current without a cost per keystroke.
-        """
-        return project.index(d.repo_for(session_id)).as_dict()
+
+def register(app: FastAPI, d: Deps) -> None:
+    @app.get("/api/project/index", response_model=ProjectIndexResponse)
+    def read_project_index() -> ProjectIndexResponse:
+        return ProjectIndexResponse.model_validate(project.index(d.cfg.paths.paper_repo).as_dict())

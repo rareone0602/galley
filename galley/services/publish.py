@@ -29,10 +29,10 @@ class SyncResult:
     ok: bool
     step: str
     message: str
-    conflicts: list[str] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=lambda: [])
     pushed: bool = False
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, object]:
         return {
             "ok": self.ok,
             "step": self.step,
@@ -113,7 +113,7 @@ def _blocked(cfg: Config, branch: str, clean: bool) -> str | None:
     return None
 
 
-def status(cfg: Config) -> dict:
+def status(cfg: Config) -> dict[str, object]:
     """Where the publish remote stands, answered locally and immediately.
 
     Nothing here touches the network, so `state` is what this machine knows:
@@ -228,7 +228,7 @@ def continue_rebase(cfg: Config) -> SyncResult:
     holding a marker is left alone and named back.
     """
     repo = cfg.paths.paper_repo
-    remaining = []
+    remaining: list[str] = []
     for rel in git.conflicted(repo):
         if has_conflict_markers(repo / rel):
             remaining.append(rel)

@@ -1,30 +1,95 @@
-"""The project rail and the editor: what is in the paper, and its contents.
-
-Everything here that changes the project changes the main worktree, never a
-session's checkout. Moving a file about is your edit, not the agent's, and
-doing it on Claude's branch would only give you something else to merge back.
-"""
+"""Read and edit the paper checkout."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
+from typing import Literal
 
-from fastapi import Body, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
 
-from ..segment.tokenizer import segment
-from ..services import files
+from ..segment.tokenizer import SegmentKind, segment
+from ..services import files, revision
+from ..services.files import PatchApplyRequest, PatchApplyResponse, StalePatchError
 from .deps import Deps
 
 
-@contextmanager
-def _refusals() -> Iterator[None]:
-    """Turn what the service refuses into the status code that says why.
+class TreeNode(BaseModel):
+    name: str
+    path: str
+    type: str
+    children: list[TreeNode] | None = None
 
-    Both of the service's own errors are `ValueError`s, so they are caught
-    ahead of the bare one `resolve()` raises when a path leaves the project.
-    """
+
+class TreeResponse(BaseModel):
+    root: str
+    tree: list[TreeNode]
+
+
+class FileResponseModel(BaseModel):
+    path: str
+    type: str
+    content: str | None
+    bytes: int
+    truncated: bool
+    encoding: str | None
+    editable: bool
+    source_rev: str
+    fingerprint: str | None
+
+
+class SegmentResponse(BaseModel):
+    kind: SegmentKind
+    text: str
+    start: int
+    end: int
+    key: str
+
+
+class SegmentsResponse(BaseModel):
+    path: str
+    segments: list[SegmentResponse]
+
+
+class WriteFileRequest(BaseModel):
+    content: str
+    if_match: str | None = None
+
+
+class CreateEntryRequest(BaseModel):
+    parent: str = ""
+    name: str = ""
+    folder: bool = False
+
+
+class RenameEntryRequest(BaseModel):
+    path: str = ""
+    to: str = ""
+
+
+class EntryResponse(BaseModel):
+    ok: Literal[True] = True
+    path: str
+
+
+class WriteFileResponse(EntryResponse):
+    bytes: int
+    sha: str
+
+
+class RenameEntryResponse(EntryResponse):
+    was: str
+
+
+class UploadResponse(EntryResponse):
+    bytes: int
+
+
+@contextmanager
+def _refusals() -> Generator[None, None, None]:
     try:
         yield
     except files.InvalidName as exc:
@@ -37,130 +102,89 @@ def _refusals() -> Iterator[None]:
         raise HTTPException(400, "path escapes the project") from exc
 
 
-def _string(body: dict, key: str, default: str | None = None) -> str:
-    value = body.get(key, default)
-    if not isinstance(value, str):
-        raise HTTPException(400, f"{key} must be a string")
-    return value.strip()
-
-
 def register(app: FastAPI, d: Deps) -> None:
-    @app.get("/api/tree")
-    def read_tree(session_id: str | None = None) -> dict:
-        """Everything git considers part of the project, nested into folders."""
-        repo = d.repo_for(session_id)
-        return {"root": str(repo), "tree": files.tree(repo)}
+    repo = d.cfg.paths.paper_repo
 
-    @app.get("/api/file")
-    def read_file(path: str = Query(...), session_id: str | None = None) -> dict:
-        repo = d.repo_for(session_id)
-        with _refusals():
-            return files.read(repo, path)
+    @app.get("/api/tree", response_model=TreeResponse, response_model_exclude_none=True)
+    def read_tree() -> TreeResponse:
+        return TreeResponse(root=str(repo), tree=[TreeNode.model_validate(node) for node in files.tree(repo)])
 
-    @app.get("/api/blob")
-    def read_blob(path: str = Query(...), session_id: str | None = None):
-        """A figure, served as itself, so the editor can show it."""
-        repo = d.repo_for(session_id)
+    @app.get("/api/file", response_model=FileResponseModel)
+    def read_file(path: str = Query(...)) -> FileResponseModel:
+        with _refusals(), files.edit_lock(repo):
+            files.editable_path(repo, path)
+            body = files.read(repo, path)
+            content = body["content"]
+            return FileResponseModel.model_validate({
+                **body, "source_rev": revision.stamp(repo),
+                "fingerprint": files.digest(content) if body["editable"] and isinstance(content, str) else None,
+            })
+
+    @app.get(
+        "/api/blob", response_model=None, response_class=FileResponse,
+        responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}},
+    )
+    def read_blob(path: str = Query(...)) -> FileResponse:
         with _refusals():
-            target = files.resolve(repo, path)
+            target = files.editable_path(repo, path)
         if not target.is_file():
             raise HTTPException(404, f"no such file: {path}")
         return FileResponse(target)
 
-    @app.get("/api/segments")
-    def read_segments(path: str = Query(...)) -> dict:
+    @app.get("/api/segments", response_model=SegmentsResponse)
+    def read_segments(path: str = Query(...)) -> SegmentsResponse:
         text = d.read_working(path)
-        return {"path": path, "segments": [s.as_dict() for s in segment(text)]}
+        return SegmentsResponse(
+            path=path, segments=[SegmentResponse.model_validate(s.as_dict()) for s in segment(text)],
+        )
 
-    @app.put("/api/files/{path:path}")
-    def write_file(path: str, body: dict = Body(...)) -> dict:
-        """Write the merged buffer into the main worktree.
+    @app.post("/api/files/patch", response_model=PatchApplyResponse, responses={409: {"model": StalePatchError}})
+    def apply_patch(body: PatchApplyRequest) -> PatchApplyResponse | JSONResponse:
+        try:
+            return files.apply_patch(repo, body)
+        except (files.Refused, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except files.StalePatch as exc:
+            return JSONResponse(status_code=409, content=exc.response.model_dump())
 
-        The client sends the whole resulting file. Galley never applies a
-        partial patch, which removes the entire class of patch-offset and
-        context-mismatch bugs.
-        """
-        content = body.get("content")
-        if not isinstance(content, str):
-            raise HTTPException(400, "content must be the whole resulting file")
-        # A review is a long sitting, and it writes each file from the copy it
-        # read when it opened. Without this, a sentence you typed in the editor
-        # while the review was open is overwritten and nothing is said. The
-        # caller hands back the fingerprint it was given; a file that no longer
-        # matches is refused, and the pane can offer you a reload.
-        with _refusals():
-            # The same refusal the rail's own writes make: `.git/config` is
-            # inside the project as far as containment goes.
-            files._refuse_plumbing(path)
-            target = files.resolve(d.cfg.paths.paper_repo, path)
-        expected = body.get("if_match")
-        if isinstance(expected, str) and expected not in files.fingerprints(target):
-            raise HTTPException(
-                409,
-                f"{path} changed on disk after this was read, so writing it now "
-                "would throw that change away. Reload and look again.",
-            )
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # Bytes, not characters, and UTF-8 named rather than left to the
-        # process locale. A paper is full of non-ASCII: `len(content)` on a
-        # str would under-report every em dash and every accented name, and a
-        # server started from a different shell would write a different file.
-        written = content.encode("utf-8")
-        target.write_bytes(written)
-        d.db.append_event("file_written", {"path": path, "bytes": len(written)})
-        # The fingerprint of what is on disk now, so a writer that writes the
-        # same file twice in one sitting can guard its second write too.
-        return {"ok": True, "path": path, "bytes": len(written), "sha": files.digest(content)}
+    @app.put("/api/files/{path:path}", response_model=WriteFileResponse)
+    def write_file(path: str, body: WriteFileRequest) -> WriteFileResponse:
+        with _refusals(), files.edit_lock(repo):
+            target = files.editable_path(repo, path)
+            if body.if_match is not None and body.if_match not in files.fingerprints(target):
+                raise HTTPException(409, f"{path} changed on disk. Reload before saving.")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            written = body.content.encode("utf-8")
+            files.atomic_write(target, written, mode=target.stat().st_mode & 0o777 if target.exists() else 0o644)
+        return WriteFileResponse(path=path, bytes=len(written), sha=files.digest(body.content))
 
-    # -- the four things Overleaf's rail can do ---------------------------
+    @app.post("/api/files", response_model=EntryResponse)
+    def create_entry(body: CreateEntryRequest) -> EntryResponse:
+        with _refusals(), files.edit_lock(repo):
+            rel = files.create(repo, body.parent.strip(), body.name.strip(), folder=body.folder)
+        return EntryResponse(path=rel)
 
-    @app.post("/api/files")
-    def create_entry(body: dict = Body(...)) -> dict:
-        """A new empty file, or a new folder, inside `parent` ("" is the root)."""
-        parent = _string(body, "parent", "")
-        name = _string(body, "name", "")
-        folder = bool(body.get("folder"))
-        with _refusals():
-            rel = files.create(d.cfg.paths.paper_repo, parent, name, folder=folder)
-        d.db.append_event("file_created", {"path": rel, "folder": folder})
-        return {"ok": True, "path": rel}
+    @app.post("/api/files/rename", response_model=RenameEntryResponse)
+    def rename_entry(body: RenameEntryRequest) -> RenameEntryResponse:
+        path = body.path.strip()
+        with _refusals(), files.edit_lock(repo):
+            rel = files.rename(repo, path, body.to.strip(), main_tex=d.cfg.paper.main_tex)
+        return RenameEntryResponse(path=rel, was=path)
 
-    @app.post("/api/files/rename")
-    def rename_entry(body: dict = Body(...)) -> dict:
-        """Rename, which is also move: `to` is a whole path, not a name."""
-        path = _string(body, "path", "")
-        to = _string(body, "to", "")
-        with _refusals():
-            rel = files.rename(
-                d.cfg.paths.paper_repo, path, to, main_tex=d.cfg.paper.main_tex
-            )
-        d.db.append_event("file_renamed", {"from": path, "to": rel})
-        return {"ok": True, "path": rel, "was": path}
-
-    @app.post("/api/files/upload")
+    @app.post("/api/files/upload", response_model=UploadResponse)
     async def upload_file(
-        request: Request,
-        name: str = Query(...),
-        parent: str = Query(""),
-        replace: bool = Query(False),
-    ) -> dict:
-        """A file dropped onto the rail, sent as the raw request body.
+        name: str = Query(...), parent: str = Query(""), replace: bool = Query(False),
+        data: bytes = Body(media_type="application/octet-stream"),
+    ) -> UploadResponse:
+        def write() -> UploadResponse:
+            with _refusals(), files.edit_lock(repo):
+                rel = files.upload(repo, parent, name, data, replace=replace)
+            return UploadResponse(path=rel, bytes=len(data))
 
-        Not a multipart form: `python-multipart` is not one of Galley's
-        declared dependencies, and one file per request needs no envelope
-        around it.
-        """
-        data = await request.body()
-        with _refusals():
-            rel = files.upload(
-                d.cfg.paths.paper_repo, parent, name, data, replace=replace
-            )
-        d.db.append_event("file_uploaded", {"path": rel, "bytes": len(data)})
-        return {"ok": True, "path": rel, "bytes": len(data)}
+        return await run_in_threadpool(write)
 
-    @app.delete("/api/files/{path:path}")
-    def delete_entry(path: str) -> dict:
-        with _refusals():
-            files.delete(d.cfg.paths.paper_repo, path, main_tex=d.cfg.paper.main_tex)
-        d.db.append_event("file_deleted", {"path": path})
-        return {"ok": True, "path": path}
+    @app.delete("/api/files/{path:path}", response_model=EntryResponse)
+    def delete_entry(path: str) -> EntryResponse:
+        with _refusals(), files.edit_lock(repo):
+            files.delete(repo, path, main_tex=d.cfg.paper.main_tex)
+        return EntryResponse(path=path)

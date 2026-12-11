@@ -14,38 +14,20 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 CONFIG_NAME = "galley.local.toml"
 
 # If either of these is in the parent environment, the Agent SDK's child process
 # inherits it and bills per token instead of using the logged-in subscription.
-BILLING_ENV_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+BILLING_ENV_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY")
 
 #: The Codex counterpart. `codex exec` honors `CODEX_API_KEY` ahead of the
 #: ChatGPT login, which would bill the API instead of the subscription. It is
 #: stripped from Codex's environment, and `forced_login_method` makes the CLI
 #: refuse to run on anything but the ChatGPT login.
-CODEX_BILLING_ENV_VARS = ("CODEX_API_KEY",)
-
-#: The agents Galley can run. "claude" goes through the Claude Agent SDK and
-#: "codex" through the Codex CLI. Both work in a session's own worktree.
-PROVIDERS = ("claude", "codex")
-
-#: How much of a shell the agent gets.
-#:
-#: - "auto": Claude runs commands with your permissions, each one first judged
-#:   by Claude Code's auto-mode classifier; Codex, which has no classifier,
-#:   stays in its `workspace-write` sandbox.
-#: - "sandboxed": a shell whose writes are confined to the worktree and the
-#:   `[paths] writable` directories, by Claude Code's sandbox or Codex's
-#:   `workspace-write` policy.
-#: - "full": a shell with your own permissions, for work the sandbox blocks,
-#:   such as submitting cluster jobs or using the GPU.
-#: - "off": no shell. Claude keeps only its file tools; Codex cannot run.
-SHELL_MODES = ("auto", "sandboxed", "full", "off")
-
 #: Variables that describe *another* Claude Code session — the one you started
 #: Galley from, if you started it from inside one. The agent here is its own
 #: session and must not inherit someone else's identity, its message channel,
@@ -136,111 +118,6 @@ class Server:
 
 
 @dataclass(frozen=True)
-class Limits:
-    max_concurrent_sessions: int = 2
-
-
-@dataclass(frozen=True)
-class Agent:
-    """Which Claude answers, and the two ways a turn is allowed to end early.
-
-    `model` is an alias rather than a dated identifier on purpose: "opus" keeps
-    meaning the current Opus after the next release, and a workbench whose whole
-    job is one careful patch at a time wants the most capable model, not the
-    cheapest. Write a full id here instead when you need a specific one pinned.
-
-    The caps are off by default. They exist because a session runs on your
-    subscription window, and a turn that goes wrong goes wrong slowly.
-    """
-
-    model: str = "opus"
-    #: Used when `model` is unavailable — rate-limited, or retired. Unset means
-    #: the turn fails rather than quietly answering as something else.
-    fallback_model: str | None = None
-    #: Stop the turn after this many exchanges. None is the CLI's own default.
-    max_turns: int | None = None
-    #: Stop the turn when it has cost this much. None means no ceiling.
-    max_budget_usd: float | None = None
-    #: Show the agent's sentences as they are written rather than in bursts at
-    #: the end of a block. Costs nothing; it is the same tokens, sooner.
-    stream: bool = True
-    #: How hard to work before answering, from "low" to "max". Prose in a paper
-    #: is read by reviewers who are paid to disagree with it; this is not the
-    #: place to save a few seconds.
-    effort: str | None = "xhigh"
-    #: "adaptive" lets the model decide when to think and for how long, which
-    #: is what the current Opus wants. An integer is a fixed token budget for
-    #: older models; "off" turns it off.
-    thinking: str | int = "adaptive"
-    #: How deep the agent may fan out to helpers of its own. 0 keeps it alone;
-    #: 1 lets it delegate; 2 lets those helpers delegate once more. See
-    #: `services.agent` for why 2 is the ceiling.
-    fan_out_depth: int = 2
-    #: Whether the agent may read the web — `WebSearch` to find a page and
-    #: `WebFetch` to read one. Worth having: a paper cites work that is not on
-    #: this machine, and checking a reference beats writing around it. It is a
-    #: switch rather than a given because it is the one thing here that brings
-    #: text from outside onto a machine holding an unpublished manuscript, and
-    #: a project that never needs it should not carry the surface.
-    web: bool = True
-    #: Which skills the agent may use. "workbench" is the ones in your own
-    #: skills directory and nothing else — a paper workbench has no use for
-    #: Claude Code's own `security-review` or `keybindings-help`, and every
-    #: skill offered costs a line of the agent's attention. "all" is everything
-    #: the CLI can find, "none" is nothing, or name them yourself.
-    skills: str | tuple[str, ...] = "workbench"
-    #: Which agent a new session uses unless the request names one.
-    provider: str = "claude"
-    #: How much of a shell the agent gets. See `SHELL_MODES`.
-    shell: str = "auto"
-    #: The Codex model, or None for the Codex CLI's own default.
-    codex_model: str | None = None
-    #: The Codex reasoning effort, or None to follow `effort`.
-    codex_effort: str | None = None
-    #: What answers a small ask about a selection, in the editor, in about a
-    #: second: a rewording does not need the model that restructures a section.
-    quick_model: str = "sonnet"
-    #: What a chat started as "light" runs: a change you can describe in a
-    #: line and check at a glance. `model` and `effort` are for the rest.
-    light_model: str = "sonnet"
-    light_effort: str | None = "medium"
-
-    @property
-    def codex_reasoning(self) -> str | None:
-        """The reasoning effort to pass to Codex.
-
-        Codex has no "max" level, so "max" maps to its highest, "xhigh".
-        """
-        effort = self.codex_effort or self.effort
-        return "xhigh" if effort == "max" else effort
-
-    @property
-    def thinking_config(self) -> dict:
-        """`thinking` in the shape the SDK's own type asks for."""
-        if self.thinking == "off":
-            return {"type": "disabled"}
-        if isinstance(self.thinking, int):
-            return {"type": "enabled", "budget_tokens": self.thinking}
-        return {"type": "adaptive"}
-
-    def skills_wanted(self, in_directory: "list[str] | None" = None) -> "str | list[str]":
-        """`skills` in the shape the SDK's own type asks for.
-
-        `[]` and `"all"` are the two ends: an empty list hides every skill,
-        while "all" offers whatever the CLI can find. "workbench" is the middle
-        — only what is in your own skills directory, whose names the caller
-        works out and passes in, because this dataclass does not read disks.
-        """
-        if self.skills == "none":
-            return []
-        if self.skills == "workbench":
-            return list(in_directory or [])
-        if isinstance(self.skills, str):
-            return self.skills
-        return list(self.skills)
-
-
-@dataclass(frozen=True)
 class Usage:
     """Whether to keep a local record of how the workbench is used.
 
@@ -259,10 +136,9 @@ class Config:
     paths: Paths
     paper: Paper
     server: Server
-    limits: Limits
     source: Path
     usage: Usage = Usage()
-    agent: Agent = Agent()
+    quick_model: str = "opus"
 
     @property
     def db_path(self) -> Path:
@@ -311,132 +187,15 @@ def find_config(start: Path | None = None) -> Path:
     )
 
 
-#: What the SDK's `EffortLevel` allows. Pinned here so a typo is caught while
-#: reading the config rather than at the first spawn.
-EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
-
-#: Galley's ceiling on how deep the agent may delegate. Two is not arbitrary:
-#: `services.agent` bounds the tree by giving the bottom tier no way to spawn
-#: at all, and there is no third tier to give that property to.
-MAX_FAN_OUT_DEPTH = 2
-
-#: Where Galley's own skills live, unless the config names somewhere else.
 BUNDLED_SKILLS = Path(__file__).resolve().parent.parent / "galley-skills"
 
 
-def _effort(value: object, source: Path) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip().lower()
-    if text in ("", "default"):
-        return None
-    if text not in EFFORT_LEVELS:
-        raise ConfigError(
-            f"{source}: [agent] effort must be one of {', '.join(EFFORT_LEVELS)}, not {text!r}"
-        )
-    return text
-
-
-def _thinking(value: object, source: Path) -> str | int:
-    """Either "adaptive", "off", or a fixed token budget."""
-    if value is None or value is True:
-        return "adaptive"
-    if value is False:
-        return "off"
-    if isinstance(value, int):
-        if value < 1:
-            raise ConfigError(
-                f"{source}: [agent] thinking = {value} would mean no thinking; write 'off'"
-            )
-        return value
-    text = str(value).strip().lower()
-    if text in ("adaptive", "on", ""):
-        return "adaptive"
-    if text in ("off", "disabled", "none"):
-        return "off"
-    raise ConfigError(
-        f"{source}: [agent] thinking must be 'adaptive', 'off', or a token budget, not {text!r}"
-    )
-
-
-def _depth(value: object, source: Path) -> int:
-    if value is None:
-        return MAX_FAN_OUT_DEPTH
-    if value is True:
-        return MAX_FAN_OUT_DEPTH
-    if value is False:
-        return 0
-    depth = int(value)
-    if not 0 <= depth <= MAX_FAN_OUT_DEPTH:
-        raise ConfigError(
-            f"{source}: [agent] fan_out_depth must be between 0 and "
-            f"{MAX_FAN_OUT_DEPTH}, not {depth}. Galley bounds the tree by "
-            "giving the bottom tier no way to spawn, and there is no tier "
-            "below the second to give that property to."
-        )
-    return depth
-
-
-def _skills(value: object) -> str | tuple[str, ...]:
-    # A bare true/false means on or off, and "on" is the workbench's own —
-    # everything the CLI can find is a deliberate choice, spelled "all".
-    if value is None or value is True:
-        return "workbench"
-    if value is False:
-        return "none"
-    if isinstance(value, (list, tuple)):
-        return tuple(str(v).strip() for v in value if str(v).strip())
-    text = str(value).strip().lower()
-    return text if text in ("all", "none", "workbench") else (text,)
-
-
-def _choice(value: object, key: str, allowed: tuple[str, ...], source: Path) -> str:
-    """One of `allowed`, defaulting to the first."""
-    if value is None:
-        return allowed[0]
-    if value is True and key == "shell":
-        return "auto"
-    if value is False and key == "shell":
-        return "off"
-    text = str(value).strip().lower()
-    if text not in allowed:
-        raise ConfigError(
-            f"{source}: [agent] {key} must be one of {', '.join(allowed)}, not {text!r}"
-        )
-    return text
-
-
-def _text(value: object) -> str | None:
-    """A setting that is either a real string or genuinely absent."""
-    text = str(value).strip() if value is not None else ""
-    return text or None
-
-
-def _count(value: object, key: str, source: Path) -> int | None:
-    """A positive whole number, or nothing. Zero would mean "never answer"."""
-    if value is None:
-        return None
-    number = int(value)
-    if number < 1:
-        raise ConfigError(f"{source}: [agent] {key} must be at least 1, not {number}")
-    return number
-
-
-def _amount(value: object, key: str, source: Path) -> float | None:
-    if value is None:
-        return None
-    number = float(value)
-    if number <= 0:
-        raise ConfigError(f"{source}: [agent] {key} must be more than 0, not {number:g}")
-    return number
-
-
-def load(path: Path | None = None) -> Config:
+def load(path: Path | None = None, *, notices: bool = True, create_state: bool = True) -> Config:
     path = (path or find_config()).resolve()
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
     root = path.parent
 
-    def _path(section: dict, key: str) -> Path | None:
+    def _path(section: dict[str, object], key: str) -> Path | None:
         """A path from the config, relative ones taken from beside the file."""
         value = section.get(key)
         if value is None:
@@ -444,18 +203,18 @@ def load(path: Path | None = None) -> Config:
         resolved = Path(str(value)).expanduser()
         return resolved if resolved.is_absolute() else (root / resolved).resolve()
 
-    def _required(section: dict, key: str) -> Path:
+    def _required(section: dict[str, object], key: str) -> Path:
         value = _path(section, key)
         if value is None:
             raise ConfigError(f"{path}: [paths] {key} is required")
         return value
 
-    def _path_list(section: dict, key: str) -> tuple[Path, ...]:
+    def _path_list(section: dict[str, object], key: str) -> tuple[Path, ...]:
         """A list of paths, or a single one written without the brackets."""
         value = section.get(key)
         if value is None:
             return ()
-        items = value if isinstance(value, (list, tuple)) else [value]
+        items = cast("list[object] | tuple[object, ...]", value) if isinstance(value, (list, tuple)) else [value]
         return tuple(
             found
             for found in (_path({key: item}, key) for item in items)
@@ -491,35 +250,12 @@ def load(path: Path | None = None) -> Config:
     s = raw.get("server", {})
     server = Server(bind=s.get("bind", "127.0.0.1"), port=int(s.get("port", 8124)))
 
-    limit = raw.get("limits", {})
-    limits = Limits(max_concurrent_sessions=int(limit.get("max_concurrent_sessions", 2)))
-
-    u = raw.get("usage", {})
-    usage = Usage(enabled=bool(u.get("enabled", True)))
-
-    a = raw.get("agent", {})
-    agent = Agent(
-        model=str(a.get("model") or Agent.model),
-        fallback_model=_text(a.get("fallback_model")),
-        max_turns=_count(a.get("max_turns"), "max_turns", path),
-        max_budget_usd=_amount(a.get("max_budget_usd"), "max_budget_usd", path),
-        stream=bool(a.get("stream", True)),
-        effort=_effort(a.get("effort", "xhigh"), path),
-        thinking=_thinking(a.get("thinking"), path),
-        fan_out_depth=_depth(a.get("fan_out_depth"), path),
-        web=bool(a.get("web", True)),
-        skills=_skills(a.get("skills")),
-        provider=_choice(a.get("provider"), "provider", PROVIDERS, path),
-        shell=_choice(a.get("shell"), "shell", SHELL_MODES, path),
-        codex_model=_text(a.get("codex_model")),
-        codex_effort=_effort(a.get("codex_effort"), path),
-        quick_model=str(a.get("quick_model") or Agent.quick_model),
-        light_model=str(a.get("light_model") or Agent.light_model),
-        light_effort=_effort(a.get("light_effort", "medium"), path),
-    )
-
-    cfg = Config(paths, paper, server, limits, path, usage, agent)
-    validate(cfg, raw_paper=p)
+    usage = Usage(enabled=bool(raw.get("usage", {}).get("enabled", True)))
+    model = raw.get("quick", {}).get("model") or raw.get("agent", {}).get("quick_model")
+    cfg = Config(paths, paper, server, path, usage, str(model or Config.quick_model))
+    validate(cfg, raw_paper=p, notices=notices)
+    if create_state:
+        cfg.paths.state_dir.mkdir(parents=True, exist_ok=True)
     return cfg
 
 
@@ -527,11 +263,13 @@ def load(path: Path | None = None) -> Config:
 RENAMED_KEYS = {"overleaf_remote": "publish_remote", "overleaf_branch": "publish_branch"}
 
 
-def validate(cfg: Config, raw_paper: dict | None = None) -> None:
-    """Fail loudly and early, rather than halfway through a session."""
+def validate(
+    cfg: Config, raw_paper: dict[str, object] | None = None, *, notices: bool = True
+) -> None:
+    """Fail loudly and early, rather than halfway through a request."""
     raw_paper = raw_paper or {}
     for old, new in RENAMED_KEYS.items():
-        if old in raw_paper:
+        if notices and old in raw_paper:
             print(
                 f"galley: [paper] {old} is the old name for {new}; both load, "
                 f"but rename it in {cfg.source.name} and this notice goes away."
@@ -562,7 +300,7 @@ def validate(cfg: Config, raw_paper: dict | None = None) -> None:
     for writable in cfg.paths.writable:
         if not writable.is_dir():
             raise ConfigError(f"[paths] writable names {writable}, which does not exist")
-    if cfg.server.bind not in ("127.0.0.1", "localhost", "::1"):
+    if notices and cfg.server.bind not in ("127.0.0.1", "localhost", "::1"):
         # Not fatal, but this port can spawn agents and write files in the
         # paper repo, so it should never be a surprise.
         import warnings
@@ -573,7 +311,6 @@ def validate(cfg: Config, raw_paper: dict | None = None) -> None:
             stacklevel=2,
         )
 
-    cfg.paths.state_dir.mkdir(parents=True, exist_ok=True)
 
 
 def child_env() -> dict[str, str]:
@@ -585,6 +322,6 @@ def child_env() -> dict[str, str]:
     session's id, its message socket and its effort level.
     """
     env = os.environ.copy()
-    for var in (*BILLING_ENV_VARS, *CODEX_BILLING_ENV_VARS, *SESSION_ENV_VARS):
+    for var in (*BILLING_ENV_VARS, *SESSION_ENV_VARS):
         env.pop(var, None)
     return env

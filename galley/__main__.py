@@ -14,17 +14,39 @@ import urllib.request
 import webbrowser
 import zlib
 from pathlib import Path
+from io import TextIOWrapper
+from typing import BinaryIO, cast
 
 import uvicorn
 
-from .config import CONFIG_ENV_VAR, ConfigError, load
+from .config import CONFIG_ENV_VAR, Config, ConfigError, child_env, load
+
+
+class Arguments(argparse.Namespace):
+    config: Path | None
+    port: int | None
+    bind: str | None
+    uds: Path | None
+    reload: bool
+    command: str | None
+    root: list[Path] | None
+    stop: bool
+    socket: str | None
+    detach: bool
+    host: str
+    local_port: int | None
+    no_browser: bool
+    forget: str | None
+    json: bool
+    days: float
 
 
 def main() -> int:
     # A line is for whoever is waiting on it: `connect` reads the socket a
     # far hub prints, and a log is read while the server still runs.
-    with contextlib.suppress(AttributeError, ValueError):
-        sys.stdout.reconfigure(line_buffering=True)
+    stdout = sys.stdout
+    if isinstance(stdout, TextIOWrapper):
+        cast("TextIOWrapper[BinaryIO]", stdout).reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(prog="galley", description="Galley backend")
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--port", type=int, default=None)
@@ -103,13 +125,13 @@ def main() -> int:
             "Start the hub on HOST if it is not running, forward a local port "
             "to its socket over SSH, and open it in the browser. SSH is the "
             "login: you reach exactly what your account on HOST can. Closing "
-            "the tunnel leaves the hub, and any agent at work, running."
+            "the tunnel leaves the hub running."
         ),
     )
     connect.add_argument("host", help="as you would give it to ssh: a name from ~/.ssh/config, or user@address")
     connect.add_argument("--local-port", type=int, default=None, help="default: one derived from HOST, so bookmarks hold")
     connect.add_argument("--no-browser", action="store_true", help="print the address and do not open it")
-    args = parser.parse_args()
+    args = parser.parse_args(namespace=Arguments())
 
     if args.command == "hub":
         return _hub(args)
@@ -128,11 +150,10 @@ def main() -> int:
     host = args.bind or cfg.server.bind
     port = args.port or cfg.server.port
     # Where to listen: a socket when one is named, a port otherwise.
-    where = {"uds": str(args.uds)} if args.uds else {"host": host, "port": port}
+    uds = str(args.uds) if args.uds else None
     print(f"galley: paper  {cfg.paths.paper_repo}")
     if cfg.paths.code_mirror is not None:
         print(f"galley: code   {cfg.paths.code_mirror}")
-    print(f"galley: agent  {cfg.agent.model}" + _caps(cfg.agent))
     if not cfg.builds_a_pdf:
         print(
             f"galley: no {cfg.paper.main_tex} in the paper — the PDF, SyncTeX "
@@ -150,7 +171,7 @@ def main() -> int:
         uvicorn.run(
             "galley.app:create_app",
             factory=True,
-            **where,
+            host=host, port=port, uds=uds,
             reload=True,
             reload_dirs=[str(Path(__file__).resolve().parent)],
             log_level="info",
@@ -159,16 +180,11 @@ def main() -> int:
 
     from .app import create_app
 
-    uvicorn.run(create_app(cfg), **where, **QUICK, log_level="info")
+    uvicorn.run(create_app(cfg), host=host, port=port, uds=uds, ws_per_message_deflate=False, log_level="info")
     return 0
 
 
-#: A terminal sends one keystroke a frame, and compressing a frame that small
-#: costs time and saves nothing.
-QUICK = {"ws_per_message_deflate": False}
-
-
-def _hub(args) -> int:
+def _hub(args: Arguments) -> int:
     """Serve the hub until interrupted. It stops every Galley it started."""
     from . import hub as hubmod
 
@@ -181,7 +197,7 @@ def _hub(args) -> int:
             pid = 0
         # The file outlives a hub that was killed, and its number may since
         # have gone to something else: only a process that is a hub is stopped.
-        named = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+        named = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, env=child_env()).stdout
         if pid and "galley" in named and " hub" in named:
             os.kill(pid, 15)
             print(f"galley hub: stopped {pid}")
@@ -214,7 +230,7 @@ def _hub(args) -> int:
 
     listeners = [_unix_listener(sock)]
     if args.socket is None:
-        listeners.append(socket.create_server(("127.0.0.1", args.port), reuse_port=False))
+        listeners.append(socket.create_server(("127.0.0.1", (args.port or 8124)), reuse_port=False))
     hub = hubmod.Hub(roots)
     print(f"galley hub: looking in {', '.join(str(r) for r in roots)}")
     print(f"galley hub: data in {hub.data}")
@@ -222,7 +238,7 @@ def _hub(args) -> int:
         print(f"galley hub: serving on http://127.0.0.1:{args.port}/")
     print(f"galley hub: serving on {sock}")
     pidfile.write_text(str(os.getpid()))
-    server = uvicorn.Server(uvicorn.Config(hubmod.create_app(hub), **QUICK, log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(hubmod.create_app(hub), ws_per_message_deflate=False, log_level="warning"))
     try:
         server.run(sockets=listeners)
     finally:
@@ -241,7 +257,7 @@ def _unix_listener(path: Path) -> socket.socket:
     return listener
 
 
-def _hub_detached(args, sock: Path) -> int:
+def _hub_detached(args: Arguments, sock: Path) -> int:
     """Start the hub in a session of its own, and return once it answers.
 
     The last line printed is the socket, which is what `galley connect` reads.
@@ -255,7 +271,7 @@ def _hub_detached(args, sock: Path) -> int:
         command += ["--root", str(root)]
     with open(log, "ab") as out:
         proc = subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True
+            command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True, env=child_env()
         )
     deadline = time.time() + 20
     while time.time() < deadline:
@@ -288,7 +304,7 @@ def _hub_on(port: int) -> bool:
         return False
 
 
-def _connect(args) -> int:
+def _connect(args: Arguments) -> int:
     """Open another machine's hub here, through SSH, and keep it open.
 
     A tunnel that drops, with the VPN or a laptop's lid, is opened again on
@@ -309,13 +325,13 @@ def _connect(args) -> int:
             if not opened:
                 print(f"galley: starting the hub on {host}")
             # stderr is left alone so a password or passphrase prompt reaches you.
-            started = subprocess.run(["ssh", host, hubmod.REMOTE_HUB], stdout=subprocess.PIPE, text=True)
+            started = subprocess.run(["ssh", "--", host, hubmod.REMOTE_HUB], stdout=subprocess.PIPE, text=True, env=child_env())
             lines = [line.strip() for line in started.stdout.splitlines() if line.strip()]
             sock = lines[-1] if lines else ""
             tunnel = None
             if started.returncode == 0 and sock.startswith("/") and sock.endswith(".sock"):
                 tunnel = subprocess.Popen(
-                    ["ssh", "-N", *hubmod.SSH_TUNNEL, "-L", f"127.0.0.1:{port}:{sock}", host]
+                    ["ssh", "-N", *hubmod.SSH_TUNNEL, "-L", f"127.0.0.1:{port}:{sock}", "--", host], env=child_env(),
                 )
                 deadline = time.time() + 30
                 while not _hub_on(port) and tunnel.poll() is None and time.time() < deadline:
@@ -330,7 +346,7 @@ def _connect(args) -> int:
             if tunnel is not None and tunnel.poll() is None and _hub_on(port):
                 if not opened:
                     print(f"galley: {host} is at {url}")
-                    print("galley: Ctrl-C closes the tunnel; the hub and its agents keep running there")
+                    print("galley: Ctrl-C closes the tunnel; the hub keeps running there")
                     if not args.no_browser:
                         webbrowser.open(url)
                 else:
@@ -355,17 +371,7 @@ def _connect(args) -> int:
         return 0
 
 
-def _caps(agent) -> str:
-    """The limits, when there are any. Silence means nothing stops a turn early."""
-    said = []
-    if agent.max_turns is not None:
-        said.append(f"{agent.max_turns} turns")
-    if agent.max_budget_usd is not None:
-        said.append(f"${agent.max_budget_usd:g}")
-    return f" (stops at {' or '.join(said)})" if said else ""
-
-
-def _usage(cfg, args) -> int:
+def _usage(cfg: Config, args: Arguments) -> int:
     """Print the usage log, or delete it. Never both."""
     from .db import Database
     from .services import usage

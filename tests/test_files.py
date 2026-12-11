@@ -14,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from galley.services import files
-from galley.services.agent import Selection, compose_prompt
 
 
 def _commit(git_helper, repo: Path, message: str = "more") -> None:
@@ -64,8 +63,10 @@ def test_deleted_and_moved_files_disappear_before_commit(client, paper_repo: Pat
     assert " D deleted.txt" in status and " D moved.txt" in status
 
 
-def test_session_worktrees_never_appear_in_the_tree(client, paper_repo: Path) -> None:
-    client.post("/api/sessions", json={"prompt": "a session", "start": False})
+def test_galley_worktrees_never_appear_in_the_tree(client, paper_repo: Path) -> None:
+    from galley.services import worktree
+
+    worktree.create(paper_repo, "test", "main")
     assert (paper_repo / ".worktrees").is_dir()
     assert not any(p.startswith(".worktrees") for p in files.listing(paper_repo))
 
@@ -170,13 +171,6 @@ def test_a_path_cannot_climb_out_of_the_project(client) -> None:
     for route in ("/api/file", "/api/blob"):
         assert client.get(route, params={"path": "../../etc/passwd"}).status_code == 400
     assert client.put("/api/files/../escape.tex", json={"content": "x"}).status_code != 200
-
-
-def test_the_tree_can_be_read_from_a_session_checkout(client) -> None:
-    row = client.post("/api/sessions", json={"prompt": "read me", "start": False}).json()
-    body = client.get("/api/tree", params={"session_id": row["id"]}).json()
-    assert body["root"] == row["worktree_path"]
-    assert [n["name"] for n in body["tree"]] == ["main.tex"]
 
 
 # -- creating ----------------------------------------------------------------
@@ -572,7 +566,7 @@ def test_a_body_that_is_not_what_the_route_asked_for_is_a_bad_request(
     client, paper_repo: Path
 ) -> None:
     (paper_repo / "draft.tex").write_text("x")
-    assert client.post("/api/files", json={"name": ["intro.tex"]}).status_code == 400
+    assert client.post("/api/files", json={"name": ["intro.tex"]}).status_code == 422
     assert client.post("/api/files/rename", json={"path": "draft.tex"}).status_code == 400
 
 
@@ -598,61 +592,3 @@ def test_the_rail_can_do_a_whole_afternoons_tidying(client, paper_repo: Path) ->
     ]
     assert [c["path"] for c in tree[0]["children"]] == ["figures/loss.pdf"]
     assert [c["path"] for c in tree[1]["children"]] == ["sections/intro.tex"]
-
-
-# -- a session that starts from a selection ---------------------------------
-
-
-def test_a_selection_is_recorded_on_the_session(client, paper_repo: Path) -> None:
-    text = "The model improves over the baseline by a large margin across all settings."
-    start = (paper_repo / "main.tex").read_text().index(text)
-    row = client.post(
-        "/api/sessions",
-        json={
-            "prompt": "hedge this",
-            "start": False,
-            "selection": {
-                "path": "main.tex",
-                "start": start,
-                "end": start + len(text),
-                "text": text,
-            },
-        },
-    ).json()
-    assert row["sel_path"] == "main.tex"
-    assert row["sel_text"] == text
-    assert row["sel_start"] == start
-
-
-def test_an_empty_selection_is_simply_no_selection(client) -> None:
-    row = client.post(
-        "/api/sessions",
-        json={"prompt": "no block", "start": False, "selection": {"path": "main.tex", "text": "  "}},
-    ).json()
-    assert row["sel_path"] is None
-
-
-def test_the_prompt_quotes_the_passage_and_says_where_it_is() -> None:
-    source = "line one\nline two\nthe selected sentence\nline four\n"
-    selection = Selection(
-        path="sections/method.tex",
-        start=source.index("the selected"),
-        end=source.index("the selected") + len("the selected sentence"),
-        text="the selected sentence",
-    )
-    prompt = compose_prompt("Make it shorter.", selection, source)
-
-    assert "<selection>\nthe selected sentence\n</selection>" in prompt
-    assert "`sections/method.tex`, line 3" in prompt
-    assert "Make it shorter." in prompt
-    assert "byte-for-byte identical" in prompt
-
-
-def test_a_multi_line_selection_reports_a_span() -> None:
-    source = "a\nb\nc\nd\n"
-    selection = Selection(path="p.tex", start=2, end=6, text="b\nc\n")
-    assert "lines 2\u20134" in compose_prompt("go", selection, source)
-
-
-def test_without_a_selection_the_prompt_is_yours_untouched() -> None:
-    assert compose_prompt("just do this", None) == "just do this"
