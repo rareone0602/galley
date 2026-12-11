@@ -13,9 +13,10 @@ from galley.app import create_app
 from galley.services.evidence import EvidenceLedger
 
 CROSSREF = "@article{RegistryKey, title={Measured result}, author={R. Author}, doi={10.1234/example}}"
-ARXIV = """<feed xmlns="http://www.w3.org/2005/Atom">
+ARXIV = """<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
   <entry><id>http://arxiv.org/abs/2410.12345v2</id><title>A &amp; B</title>
     <author><name>A. Author</name></author><published>2024-10-09T12:00:00Z</published>
+    <arxiv:doi>10.1234/arxiv-example</arxiv:doi>
   </entry>
 </feed>"""
 DBLP = json.dumps({"results": {"bindings": [{
@@ -192,17 +193,47 @@ def test_live_claim_can_be_verified_by_key_and_reopens_on_source_edit(evidence, 
     assert stored.reopened and not stored.author_confirmed and "conclusive" in stored.claim_text
 
 
-def test_a_verified_key_cannot_authorize_a_different_registry_record(evidence, paper_repo):
+@pytest.mark.parametrize("origin", ["author", "ai"])
+def test_a_verified_key_cannot_authorize_a_different_registry_record(evidence, paper_repo, origin):
     client, _ = evidence
     path = paper_repo / "references.bib"
     path.write_text(
-        "@article{measured, title={Measured result}, doi={10.1234/another}, source_origin={ai}}"
+        f"@article{{measured, title={{Measured result}}, doi={{10.1234/another}}, source_origin={{{origin}}}}}"
     )
-    answer = _verify(client)
-    assert answer.status_code == 409 and not _gate(client)["draft_ok"]
+    answer = _verify(client, source_origin=origin)
+    assert answer.status_code == 409, answer.text
+    assert _gate(client)["draft_ok"] == (origin == "author")
     path.write_text(path.read_text().replace("10.1234/another", "10.1234/example"))
-    assert _verify(client).json()["record_verified"] and _gate(client)["draft_ok"]
+    assert _verify(client, source_origin=origin).json()["record_verified"] and _gate(client)["draft_ok"]
     path.write_text(path.read_text().replace("10.1234/example", "10.1234/another"))
+    assert not client.get("/api/evidence").json()["entries"][0]["record_verified"]
+    assert _gate(client)["draft_ok"] == (origin == "author")
+
+
+@pytest.mark.parametrize(("doi", "eprint", "url", "status"), [
+    ("10.1234/arxiv-example", "2410.12345v1", "https://arxiv.org/abs/2410.12345", 409),
+    ("10.1234/arxiv-example", "2410.12345v2", "https://arxiv.org/pdf/2410.12345v1.pdf", 409),
+    ("10.1234/another", "2410.12345v2", "https://arxiv.org/abs/2410.12345v2", 409),
+    ("10.1234/arxiv-example", "2410.12345v2", "https://arxiv.org/abs/2410.12345", 200),
+    ("https://doi.org/10.1234/ARXIV-EXAMPLE", "2410.12345", "https://arxiv.org/abs/2410.12345v2", 200),
+])
+def test_arxiv_verification_checks_every_identifier(evidence, paper_repo, doi, eprint, url, status):
+    client, _ = evidence
+    (paper_repo / "references.bib").write_text(
+        rf"@misc{{measured,title={{A \& B}},doi={{{doi}}},eprint={{{eprint}}},url={{{url}}},source_origin={{ai}}}}"
+    )
+    answer = _verify(client, registry="arxiv", resolved_id="2410.12345")
+    assert answer.status_code == status, answer.text
+    assert _gate(client)["draft_ok"] == (status == 200)
+
+
+def test_matching_doi_cannot_verify_an_uncorroborated_arxiv_identifier(evidence, paper_repo):
+    client, _ = evidence
+    (paper_repo / "references.bib").write_text(
+        "@misc{measured,title={Measured result},doi={10.1234/example},eprint={2410.12345v1},source_origin={ai}}"
+    )
+    response = _verify(client)
+    assert response.status_code == 409, response.text
     assert not _gate(client)["draft_ok"]
 
 
@@ -266,6 +297,29 @@ def test_same_line_citations_of_one_key_require_separate_confirmations(evidence,
     _locate(client, **second).raise_for_status()
     client.post("/api/evidence/confirm", json=_claim(**second)).raise_for_status()
     assert _gate(client)["submission_ok"]
+
+
+def test_unchanged_citation_of_multiple_keys_keeps_stored_line_clearances(evidence, paper_repo):
+    client, _ = evidence
+    (paper_repo / "main.tex").write_text(r"Two sources \cite{a,b}." + "\n")
+    for key in ("a", "b"):
+        _verify(client, bib_key=key).raise_for_status()
+        # Older ledgers used the same source line ID independently for both keys.
+        claim = {"bib_key": key, "claim_span_id": "main.tex#L1", "claim_text": None}
+        _locate(client, **claim).raise_for_status()
+        client.post("/api/evidence/confirm", json=_claim(**claim)).raise_for_status()
+
+    entries = client.get("/api/evidence").json()["entries"]
+    assert {entry["bib_key"]: [link["claim_span_id"] for link in entry["claims"]] for entry in entries} == {
+        "a": ["main.tex#L1"], "b": ["main.tex#L1"],
+    }
+    assert _gate(client)["submission_ok"]
+
+    (paper_repo / "main.tex").write_text(r"Two sources \cite{a,b}. Another claim \cite{a}." + "\n")
+    entries = client.get("/api/evidence").json()["entries"]
+    assert {entry["bib_key"]: [link["claim_span_id"] for link in entry["claims"]] for entry in entries} == {
+        "a": ["main.tex#L1", "main.tex#L1:2"], "b": ["main.tex#L1"],
+    }
 
 
 def test_every_live_span_needs_its_own_confirmation(evidence, paper_repo):

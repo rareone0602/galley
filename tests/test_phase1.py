@@ -324,6 +324,52 @@ def test_patch_restores_external_saves_that_race_atomic_exchange(client, paper_r
         assert not copies
 
 
+@pytest.mark.parametrize("swap_at", ["before_exchange", "after_exchange_check"])
+def test_patch_rolls_back_if_the_parent_moves_during_exchange(client, paper_repo, monkeypatch, swap_at):
+    parent = paper_repo / "sections"
+    parent.mkdir()
+    path = parent / "notes.tex"
+    original = "original\n"
+    live = "new directory contents\n"
+    path.write_text(original)
+    request = _patch(client, "sections/notes.tex")
+    moved = paper_repo / "moved-sections"
+    exchange_at = files._exchange_at
+    matches = files._FileVersion.matches
+
+    def swap_parent():
+        parent.rename(moved)
+        parent.mkdir()
+        path.write_text(live)
+
+    def exchange_with_parent_swap(directory, first, second):
+        if not moved.exists():
+            swap_parent()
+        exchange_at(directory, first, second)
+
+    def match_with_parent_swap(version, directory, name):
+        matched = matches(version, directory, name)
+        if not moved.exists():
+            swap_parent()
+        return matched
+
+    if swap_at == "before_exchange":
+        monkeypatch.setattr(files, "_exchange_at", exchange_with_parent_swap)
+    else:
+        monkeypatch.setattr(files._FileVersion, "matches", match_with_parent_swap)
+
+    response = client.post("/api/files/patch", json=request)
+    assert response.status_code == 409, response.text
+    assert response.json() == {
+        "detail": "The revision, file, or selected lines changed. Reload before applying.",
+        "current_rev": revision.stamp(paper_repo),
+        "current_fingerprint": files.digest(live),
+    }
+    assert path.read_text() == live
+    assert (moved / path.name).read_text() == original
+    assert not list(moved.glob(".galley-upload-*"))
+
+
 @pytest.mark.parametrize("operation", ["patch", "save"])
 def test_content_writes_refuse_a_parent_directory_replaced_by_a_link(
     client, paper_repo, tmp_path, monkeypatch, operation,

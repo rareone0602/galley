@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -139,16 +139,28 @@ def fetch_registry(url: str) -> str:
 
 _DOI = re.compile(r"10\.\d{4,9}/\S+", re.IGNORECASE)
 _ARXIV = re.compile(r"(?:\d{4}\.\d{4,5}|[A-Za-z][\w.-]*/\d{7})(?:v[1-9]\d*)?")
+_ARXIV_PREFIX = re.compile(r"^(?:https?://arxiv\.org/(?:abs|pdf)/|arxiv:\s*)", re.I)
+_ARXIV_VERSION = re.compile(r"v\d+$")
 _DBLP = re.compile(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)+")
+_DBLP_PREFIX = re.compile(r"^(?:https?://dblp\.org/rec/|DBLP:)", re.I)
 _ATOM = "{http://www.w3.org/2005/Atom}"
+_ARXIV_ATOM = "{http://arxiv.org/schemas/atom}"
 
 
 def _doi(text: str) -> str:
-    return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", text, flags=re.I).lower()
+    identifier = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", text.strip(), flags=re.I)
+    return re.sub(r"\\([&%#_${}])", r"\1", identifier).lower()
 
 
 def _arxiv_id(text: str) -> str:
-    return re.sub(r"^(?:https?://arxiv\.org/abs/|arxiv:\s*)", "", text, flags=re.I)
+    text = text.strip()
+    if text.lower().startswith(("https://arxiv.org/pdf/", "http://arxiv.org/pdf/")):
+        text = text.removesuffix(".pdf")
+    return _ARXIV_PREFIX.sub("", text)
+
+
+def _dblp_id(text: str) -> str:
+    return _DBLP_PREFIX.sub("", text).removesuffix(".bib").removesuffix(".html")
 
 
 def _bib_value(text: str) -> str:
@@ -169,12 +181,14 @@ def _arxiv_record(identifier: str, body: str) -> tuple[str, str]:
         for author in entry.findall(f"{_ATOM}author")
     )
     year = entry.findtext(f"{_ATOM}published", "")[:4]
-    unversioned = re.sub(r"v\d+$", "", actual)
+    unversioned = _ARXIV_VERSION.sub("", actual)
     if (
         not _ARXIV.fullmatch(actual) or identifier not in (actual, unversioned)
         or not title or not authors or not year.isdecimal()
     ):
         raise RegistryError("arXiv returned incomplete or different metadata")
+    doi = _doi(entry.findtext(f"{_ARXIV_ATOM}doi", ""))
+    doi_field = f"  doi = {{{_bib_value(doi)}}},\n" if _DOI.fullmatch(doi) else ""
     canonical = (
         f"@misc{{arxiv:{actual},\n"
         f"  title = {{{_bib_value(title)}}},\n"
@@ -182,6 +196,7 @@ def _arxiv_record(identifier: str, body: str) -> tuple[str, str]:
         f"  year = {{{year}}},\n"
         f"  eprint = {{{actual}}},\n"
         "  archivePrefix = {arXiv},\n"
+        f"{doi_field}"
         f"  url = {{https://arxiv.org/abs/{actual}}}\n"
         "}"
     )
@@ -267,8 +282,7 @@ def _registry_record(
             raise EvidenceConflict("Provide an arXiv identifier")
         url = "https://export.arxiv.org/api/query?" + urlencode({"id_list": identifier})
     else:
-        identifier = re.sub(r"^(?:https?://dblp\.org/rec/|DBLP:)", "", identifier, flags=re.I)
-        identifier = identifier.removesuffix(".bib").removesuffix(".html")
+        identifier = _dblp_id(identifier)
         if not _DBLP.fullmatch(identifier) or any(part in (".", "..") for part in identifier.split("/")):
             raise EvidenceConflict("Provide a DBLP publication key")
         url = _dblp_query(identifier)
@@ -329,49 +343,50 @@ def _paper_citations(repo: Path, bib: dict[str, list[BibEntry]]) -> dict[str, di
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         rel = path.relative_to(repo.resolve()).as_posix()
-        occurrences: Counter[tuple[int, int]] = Counter()
+        occurrences: Counter[tuple[str, int, int]] = Counter()
         for key, start, end in citation_spans_in(text):
-            span_id = f"{rel}#L{start}" + (f"-L{end}" if end != start else "")
-            occurrences[start, end] += 1
-            # Keep the first ID stable for stored confirmations on this range.
-            if occurrences[start, end] > 1:
-                span_id += f":{occurrences[start, end]}"
+            base_id = f"{rel}#L{start}" + (f"-L{end}" if end != start else "")
             _, span_text, _ = line_span(text, start, end)
             for item in bib if key == "*" else (key,):
+                occurrences[item, start, end] += 1
+                count = occurrences[item, start, end]
+                span_id = base_id if count == 1 else f"{base_id}:{count}"
                 citations.setdefault(item, {})[span_id] = CitedSpan(span_id, span_text)
     return citations
 
 
-def _infer_registry(records: list[BibEntry]) -> tuple[Registry, str] | None:
-    choices: set[tuple[Registry, str]] = set()
-    for record in records:
-        fields = record.fields
-        doi = _doi(fields.get("doi", ""))
-        arxiv = _arxiv_id(fields.get("eprint", ""))
-        url = fields.get("url", "")
+def _record_identifiers(record: BibEntry) -> Iterator[tuple[Registry, str]]:
+    """Yield every identifier, starting with the preferred registry for lookup."""
+    url = record.fields.get("url", "").strip()
+    for raw in (record.fields.get("doi", ""), url):
+        doi = _doi(raw)
         if _DOI.fullmatch(doi):
-            choices.add(("crossref", doi))
-        elif _ARXIV.fullmatch(arxiv):
-            choices.add(("arxiv", arxiv))
-        elif url.startswith("https://arxiv.org/abs/"):
-            choices.add(("arxiv", url))
-        elif record.key.startswith("DBLP:"):
-            choices.add(("dblp", record.key))
-        elif url.startswith("https://dblp.org/rec/"):
-            choices.add(("dblp", url))
+            yield "crossref", doi
+    for raw in (record.fields.get("eprint", ""), url):
+        arxiv = _arxiv_id(raw)
+        if _ARXIV.fullmatch(arxiv):
+            yield "arxiv", arxiv
+    if record.key.lower().startswith("arxiv:") and _ARXIV.fullmatch(arxiv := _arxiv_id(record.key)):
+        yield "arxiv", arxiv
+    for raw in (record.key, url):
+        if _DBLP_PREFIX.match(raw) and _DBLP.fullmatch(dblp := _dblp_id(raw)):
+            yield "dblp", dblp
+
+
+def _infer_registry(records: list[BibEntry]) -> tuple[Registry, str] | None:
+    choices = {
+        choice for record in records if (choice := next(_record_identifiers(record), None)) is not None
+    }
     return next(iter(choices)) if len(choices) == 1 else None
 
 
-def _same_identifier(registry: Registry, bib_id: str, verified_id: str) -> bool:
-    if registry == "crossref":
-        return _doi(bib_id) == verified_id
+def _same_identifier(registry: Registry, expected: str, verified: set[str]) -> bool:
     if registry == "arxiv":
-        expected = _arxiv_id(bib_id)
-        return expected == verified_id or expected == re.sub(r"v\d+$", "", verified_id)
-    if registry == "dblp":
-        expected = re.sub(r"^(?:https?://dblp\.org/rec/|DBLP:)", "", bib_id, flags=re.I)
-        return expected.removesuffix(".bib").removesuffix(".html") == verified_id
-    return False
+        base = _ARXIV_VERSION.sub("", expected)
+        if expected == base:
+            return {_ARXIV_VERSION.sub("", value) for value in verified} == {base}
+        return expected in verified and verified <= {base, expected}
+    return verified == {expected}
 
 
 def _title_key(value: str) -> str:
@@ -394,18 +409,23 @@ def _record_mismatch(
     if len(canonical) != 1:
         return mismatch
     title = _title_key(canonical[0].fields.get("title", ""))
+    # The lookup ID establishes the queried registry identity. Other identifiers
+    # need corroboration from the returned record.
+    verified = {entry.registry: {entry.resolved_id}}
+    for registry, identifier in _record_identifiers(canonical[0]):
+        verified.setdefault(registry, set()).add(identifier)
     for record in records:
         bib_title = record.fields.get("title", "").strip()
         title_matches = bool(title) and _title_key(bib_title) == title
         if bib_title and not title_matches:
             return "The bibliography title does not match the registry record title"
-        if entry.source_origin != "ai":
-            continue
-        inferred = _infer_registry([record])
-        if inferred is not None and inferred[0] == entry.registry:
-            if not _same_identifier(entry.registry, inferred[1], entry.resolved_id):
-                return mismatch
-        elif not title_matches:
+        identifiers = list(_record_identifiers(record))
+        if any(
+            not _same_identifier(registry, identifier, verified.get(registry, set()))
+            for registry, identifier in identifiers
+        ):
+            return mismatch
+        if entry.source_origin == "ai" and not identifiers and not title_matches:
             return mismatch
     return None
 

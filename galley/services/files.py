@@ -641,7 +641,8 @@ def _restore_exchange(directory: int, name: str, temporary: str, staged: _FileVe
 
 def _replace_at(
     directory: int, name: str, data: bytes, mode: int, *,
-    check: Callable[[], None] | None = None, exclusive: bool = False, original: _FileVersion | None = None,
+    check: Callable[[], None] | None = None, check_published: Callable[[_FileVersion], None] | None = None,
+    exclusive: bool = False, original: _FileVersion | None = None,
 ) -> None:
     temporary = f".galley-upload-{uuid.uuid4().hex}"
     if original is not None:
@@ -663,9 +664,14 @@ def _replace_at(
                 except (OSError, Refused):
                     discard = True
                     raise
-                if not original.matches(directory, temporary):
+                try:
+                    if not original.matches(directory, temporary):
+                        raise _ConcurrentEdit
+                    if check_published is not None:
+                        check_published(staged)
+                except _ConcurrentEdit as exc:
                     discard = _restore_exchange(directory, name, temporary, staged)
-                    raise _ConcurrentEdit(None if discard else temporary)
+                    raise _ConcurrentEdit(None if discard else temporary) from exc
                 discard = True
             elif exclusive:
                 os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
@@ -783,31 +789,49 @@ class _EditTarget:
     limit: int | None
 
     def replace(self, data: bytes, resolve_again: Callable[[], Path]) -> None:
-        def check() -> None:
+        def check_path(expected: os.stat_result | None, *, include_ctime: bool = True) -> None:
             try:
-                if resolve_again() != self.path:
-                    raise _ConcurrentEdit
-                info, current = _read_open_file(self.handle, self.limit)
-                if _file_signature(info) != _file_signature(self.info) or current != self.original:
-                    raise _ConcurrentEdit
                 with _parent_fd(self.path) as fresh:
-                    if not os.path.samestat(os.fstat(fresh), os.fstat(self.parent)):
-                        raise _ConcurrentEdit
                     try:
                         named = os.stat(self.path.name, dir_fd=fresh, follow_symlinks=False)
                     except FileNotFoundError:
                         named = None
-                    if _file_signature(named) != _file_signature(self.info):
+                    signature = _file_signature(expected, include_ctime=include_ctime)
+                    if _file_signature(named, include_ctime=include_ctime) != signature:
                         raise _ConcurrentEdit
+                    pinned = os.fstat(self.parent)
+                    if not os.path.samestat(os.fstat(fresh), pinned):
+                        raise _ConcurrentEdit
+                    # The parent may also have moved after opening the fresh FD.
+                    if not os.path.samestat(self.path.parent.stat(follow_symlinks=False), pinned):
+                        raise _ConcurrentEdit
+                if resolve_again() != self.path:
+                    raise _ConcurrentEdit
             except (ValueError, FileNotFoundError) as exc:
                 raise _ConcurrentEdit from exc
+
+        def check() -> None:
+            try:
+                info, current = _read_open_file(self.handle, self.limit)
+            except (ValueError, FileNotFoundError) as exc:
+                raise _ConcurrentEdit from exc
+            if _file_signature(info) != _file_signature(self.info) or current != self.original:
+                raise _ConcurrentEdit
+            check_path(self.info)
+
+        def check_published(staged: _FileVersion) -> None:
+            # The exchange can succeed through a directory FD after its path moves.
+            check_path(staged.info, include_ctime=False)
 
         mode = stat.S_IMODE(self.info.st_mode) if self.info is not None else 0o644
         original = (
             _FileVersion(self.handle.fileno(), self.info, self.original)
             if self.handle is not None and self.info is not None else None
         )
-        _replace_at(self.parent, self.path.name, data, mode, check=check, exclusive=self.info is None, original=original)
+        _replace_at(
+            self.parent, self.path.name, data, mode, check=check, check_published=check_published,
+            exclusive=self.info is None, original=original,
+        )
 
 
 @contextmanager
