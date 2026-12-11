@@ -104,6 +104,15 @@ export default function PdfPane({
   onStatusNow.current = onStatus
   /** Which status read is current, so an older answer cannot land last. */
   const statusGeneration = useRef(0)
+  const modeNow = useRef(mode)
+  modeNow.current = mode
+
+  /** Put a retained PDF on screen when nothing is there yet. A failed build
+   *  keeps the last good PDF, and a pane opened after the failure should show
+   *  it, stamped stale, rather than say there is none. */
+  function showRetained(which: Mode, built: string | null) {
+    setShown((prev) => prev ?? { mode: which, stamp: Date.now(), branch: built })
+  }
 
   function stopPolling() {
     if (poll.current) window.clearInterval(poll.current)
@@ -127,6 +136,7 @@ export default function PdfPane({
       if (mine !== statusGeneration.current) return
       setStatusRead({ kind: 'ok', status })
       onStatusNow.current(status)
+      if (status.pdf !== null && modeNow.current === 'accepted') showRetained('accepted', null)
     } catch (e) {
       if (mine !== statusGeneration.current || e instanceof Unreachable) return
       if (e instanceof HttpError && (e.status === 404 || e.status === 405)) {
@@ -158,10 +168,13 @@ export default function PdfPane({
     const settle = (result: BuildStatus) => {
       if (mine !== generation.current) return
       setWork(result)
-      // Only a build that produced a PDF replaces the one on screen.
+      // Only a build that produced a PDF replaces the one on screen; a failed
+      // one that kept the last good PDF fills an empty pane with it.
       if (result.state === 'done' && result.ok) {
         setShown({ mode: which, stamp: Date.now(), branch: built })
         if (which === 'accepted') onBuiltNow.current?.()
+      } else if (result.pdf !== null) {
+        showRetained(which, built)
       }
       if (which === 'accepted') void readStatus()
       /* A save that landed while this build was running is not in it, so it
@@ -177,6 +190,11 @@ export default function PdfPane({
       record('error.shown', { where: 'pdf', reason: 'build' })
       setWork((prev) => (prev?.state === 'running' ? null : prev))
       setUnreached({ phase, message: e instanceof Error ? e.message : String(e) })
+      /* The stamped status may still say "running" from before contact was
+       * lost. It no longer counts as a build under way (see `building`), and
+       * it is read again: this drops any read still in flight, and replaces
+       * the snapshot if the server answers. */
+      void readStatus()
     }
 
     try {
@@ -209,8 +227,11 @@ export default function PdfPane({
 
   const status = statusRead.kind === 'ok' ? statusRead.status : null
   const workRunning = work?.state === 'running'
-  /** A build is under way: asked for, or reported running by either route. */
-  const building = kicking || workRunning || (mode === 'accepted' && status?.state === 'running')
+  /** A build is under way: asked for, or reported running by either route.
+   *  Not after contact was lost: a "running" read before then is not news of
+   *  a build anyone is watching, and Compile has to be pressable again. */
+  const building =
+    kicking || workRunning || (mode === 'accepted' && status?.state === 'running' && unreached === null)
   const settled = work !== null && !workRunning
   /* Your paper's problems come from the stamped status; a branch or marked-up
    * build carries its own, from the route that built it. */

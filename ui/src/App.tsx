@@ -261,10 +261,12 @@ export default function App() {
     else panel.collapse()
   }
 
-  /* What the evidence drawer re-reads on: a finished build, or a change in
-   * which citations the build calls draft-blocking. Not every save. */
+  /* What the evidence drawer re-reads on: any new build status. The source
+   * revision and the outcome are in it as well as the PDF's revision, because
+   * a failed build leaves `pdf_rev` where it was and can still change the
+   * ledger; so can a change in which citations are draft-blocking. */
   const evidenceStamp = buildStatus
-    ? `${buildStatus.pdf_rev ?? ''}|${(buildStatus.problems ?? [])
+    ? `${buildStatus.source_rev}|${buildStatus.pdf_rev ?? ''}|${String(buildStatus.ok)}|${String(buildStatus.stale)}|${(buildStatus.problems ?? [])
         .filter((p) => p.kind === 'unverified_ai_bib')
         .map((p) => p.key ?? '')
         .join(',')}`
@@ -424,7 +426,6 @@ export default function App() {
                       onDirtyChange={markStuck}
                       onSaved={noteSaved}
                       quickWhy={config ? config.quick : 'Loading the configuration.'}
-                      sourceRev={buildStatus?.source_rev ?? null}
                       jumpTo={jumpTo}
                       onShowInPdf={config?.builds_pdf ? showLineInPdf : undefined}
                       onText={takeEditorText}

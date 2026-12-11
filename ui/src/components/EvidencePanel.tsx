@@ -311,7 +311,8 @@ function RecordFact({
       'evidence.verify',
     )
     if (answer === null || !answer.record_verified) {
-      // Unchanged or refused: nothing could be read off the entry.
+      // Refused (the refusal is on the row), or answered without verifying:
+      // either way nothing could be read off the entry, so ask for it.
       if (answer !== null) setHint('nothing in the entry names a registry. provide the registry and identifier.')
       setFormOpen(true)
     }
@@ -333,6 +334,8 @@ function RecordFact({
     }
     const answer = await onChange(entry.bib_key, tag, () => api.verifyCitation(request), 'evidence.verify')
     if (answer?.record_verified) setFormOpen(false)
+    // Answered without verifying: the form stays open, and says why.
+    else if (answer !== null) setHint('the registry did not confirm this record. check the registry and identifier.')
   }
 
   return (
