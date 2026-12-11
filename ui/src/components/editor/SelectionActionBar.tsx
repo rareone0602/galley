@@ -65,6 +65,7 @@ export default function SelectionActionBar({
   canEdit,
   autoRun,
   run,
+  refresh,
   apply,
   onClose,
 }: {
@@ -77,6 +78,9 @@ export default function SelectionActionBar({
   /** An action asked for by key from the editor. The nonce is the gesture. */
   autoRun: { action: QuickAction; nonce: number } | null
   run: (action: QuickAction) => Promise<QuickActionResponse>
+  /** Read the file again, then run `action` on the passage as it now stands
+   *  (through `autoRun`). Rejects when the file could not be read. */
+  refresh: (action: QuickAction) => Promise<void>
   apply: (response: QuickActionResponse, patch: RevisionPatch, replacement: string) => Promise<ApplyOutcome>
   onClose: () => void
 }) {
@@ -102,6 +106,8 @@ export default function SelectionActionBar({
     if (disabledWhy) return
     const mine = ++generation.current
     setState({ phase: 'running', action })
+    // The card that held the keys is gone, and its blur never fired.
+    setHoldsKeys(false)
     try {
       const response = await run(action)
       if (mine !== generation.current || !alive.current) return
@@ -118,6 +124,20 @@ export default function SelectionActionBar({
       } else {
         setState({ phase: 'notes', action, count: response.notes.length })
       }
+    } catch (e) {
+      if (mine !== generation.current || !alive.current) return
+      setState({ phase: 'failed', action, message: e instanceof Error ? e.message : String(e) })
+    }
+  }
+
+  async function startAfresh(action: QuickAction) {
+    if (disabledWhy) return
+    const mine = ++generation.current
+    setState({ phase: 'running', action })
+    try {
+      // Success hands over to the `autoRun` effect, here or in the panel
+      // that replaces this one if the new text moved the selection.
+      await refresh(action)
     } catch (e) {
       if (mine !== generation.current || !alive.current) return
       setState({ phase: 'failed', action, message: e instanceof Error ? e.message : String(e) })
@@ -319,9 +339,9 @@ export default function SelectionActionBar({
         <div className="row card-foot">
           <button
             className="tiny primary"
-            onClick={() => void start(state.response.action)}
+            onClick={() => void startAfresh(state.response.action)}
             disabled={disabledWhy !== null}
-            title={`Run ${ACTION_INFO[state.response.action].label} again on the passage as it is now`}
+            title={`Read the file again and run ${ACTION_INFO[state.response.action].label} on the passage as it is now`}
           >
             refresh
           </button>

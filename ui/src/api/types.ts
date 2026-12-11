@@ -75,11 +75,10 @@ export type FileBody = {
   /** Null when there is no text at all. */
   encoding: 'utf-8' | 'unknown' | null
   editable: boolean
-  /** The revision this text was read at, when the backend reports one. A
-   *  quick action is pinned to it, so a proposal made against it can be
-   *  refused if the passage has moved since. Not in the locked Phase 1
-   *  contract: proposed to the backend branch. */
-  rev?: string | null
+  /** The paper's source revision when this text was read: every `.tex` and
+   *  `.bib` input in the checkout, so any save anywhere moves it. A quick
+   *  action is pinned to it, and refused if the paper has moved since. */
+  source_rev: string
 }
 
 /** A block you highlighted, and where in the file it came from. */

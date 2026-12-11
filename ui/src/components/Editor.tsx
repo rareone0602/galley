@@ -258,7 +258,6 @@ export default function Editor({
   onDirtyChange,
   onSaved,
   quickWhy = null,
-  sourceRev,
   jumpTo,
   onShowInPdf,
   onText,
@@ -274,10 +273,6 @@ export default function Editor({
   onSaved: (path: string) => void
   /** Why the quick actions cannot run here, or null when they can. */
   quickWhy?: string | null
-  /** The source revision the last build status reported. A quick action is
-   *  pinned to the file's own revision when the backend sends one, and to
-   *  this otherwise. Null when neither is known. */
-  sourceRev: string | null
   /** A line to put the cursor on, from double-clicking the PDF. */
   jumpTo?: { path: string; line: number; nonce: number } | null
   /** The same arrow the other way: show the line you are on in the PDF. */
@@ -704,12 +699,11 @@ export default function Editor({
         // a file that agrees with disk rather than a moment of false dirt.
         const status = { ...remembered.status, dirty: false, changedOnDisk: false }
         updateBuffer(rel, { saved: disk, diskText: null, status, meta: body })
-        // Replacing the whole document would otherwise leave the cursor at the
-        // end of it; the same offset is the best guess at where you were.
-        const head = Math.min(v.state.selection.main.head, disk.length)
+        // Only the stretch that differs is replaced, so the cursor and a
+        // selected passage outside it stay on the same words. A quick action
+        // refreshed after the file moved reads that selection again.
         v.dispatch({
-          changes: { from: 0, to: v.state.doc.length, insert: disk },
-          selection: { anchor: head },
+          changes: splice(v.state.doc.toString(), disk),
           effects: editable.current.reconfigure(EditorView.editable.of(body.editable)),
           annotations: [
             // Undo should not reach back into a version of the file that is
@@ -853,13 +847,31 @@ export default function Editor({
     void flush(rel)
   }
 
-  /** The revision a quick action is pinned to: the file's own when the
-   *  backend reports one, else the last build's source revision. */
-  const baseRev = file?.rev ?? sourceRev ?? null
   const actionsWhy =
     quickWhy ??
     (readOnlyText(file) ? 'This file cannot be edited here, so nothing can be proposed for it.' : null) ??
-    (baseRev ? null : 'The server has not reported a revision yet, so a finding could not be pinned to one.')
+    (file ? null : 'The file has not finished loading.')
+
+  /** Read a file from the server again and bring the buffer into agreement
+   *  with it. Returns what the server sent, revision included. */
+  async function reread(rel: string): Promise<FileBody> {
+    const body = await api.file(rel)
+    const v = view.current
+    if (v && pathRef.current === rel) reconcile(v, rel, body)
+    return body
+  }
+
+  /** Refresh on a refused proposal: read the file as it is now, then run the
+   *  action again. The run goes through `autoRun`, because taking the new
+   *  text can move the selection and so remount the panel that asked. */
+  async function refreshAction(action: QuickAction): Promise<void> {
+    const rel = pathRef.current
+    if (!rel) throw new Error('no file open.')
+    await flush(rel)
+    await reread(rel)
+    if (pathRef.current !== rel) return
+    setAutoRun({ action, nonce: Date.now() })
+  }
 
   /** Apply an effect to whichever state holds a file's notes: the view when
    *  the file is on screen, its kept buffer when it is not. */
@@ -876,12 +888,17 @@ export default function Editor({
   /** Run one quick action on the selection, with its findings anchored. */
   async function runAction(action: QuickAction): Promise<QuickActionResponse> {
     const v = view.current
-    const picked = bubbleRef.current?.selection
     const rel = pathRef.current
-    if (!v || !picked || !rel) throw new Error('select a passage first.')
-    if (!baseRev) throw new Error('no revision to pin the request to.')
-    // The backend reads the file from disk; it must be reading what is on screen.
+    if (!v || !rel || !bubbleRef.current) throw new Error('select a passage first.')
+    // The backend reads the file from disk; it must be reading what is on
+    // screen. The revision is read after the write, not kept from when the
+    // file was opened: every save moves it.
     await flush(rel)
+    const { source_rev: baseRev } = await reread(rel)
+    if (view.current !== v || pathRef.current !== rel) throw new Error('the file was closed before the action ran.')
+    const { from, to } = v.state.selection.main
+    if (to - from < 3) throw new Error('select a passage first.')
+    const picked = { start: from, end: to, text: v.state.sliceDoc(from, to) }
     const lines = linesOf(v.state.doc, picked.start, picked.end)
     const id = `q${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
     v.dispatch({
@@ -941,20 +958,10 @@ export default function Editor({
       return
     }
     const disk = body.content
-    const now = v.state.doc.toString()
-    let head = 0
-    while (head < now.length && head < disk.length && now[head] === disk[head]) head++
-    let tail = 0
-    while (
-      tail < now.length - head &&
-      tail < disk.length - head &&
-      now[now.length - 1 - tail] === disk[disk.length - 1 - tail]
-    )
-      tail++
     const status = { ...kept.status, dirty: false, changedOnDisk: false, failed: null }
     updateBuffer(rel, { saved: disk, diskText: null, status, meta: body })
     v.dispatch({
-      changes: { from: head, to: now.length - tail, insert: disk.slice(head, disk.length - tail) },
+      changes: splice(v.state.doc.toString(), disk),
       // Not typed by you, so not a change to save; but in the history, so
       // Ctrl+Z takes the proposal back out (and that undo is then saved).
       annotations: RELOADING.of(true),
@@ -1195,6 +1202,7 @@ export default function Editor({
               canEdit={!readOnly}
               autoRun={autoRun}
               run={runAction}
+              refresh={refreshAction}
               apply={applyProposal}
               onClose={closePanel}
             />
@@ -1213,6 +1221,21 @@ export default function Editor({
       </div>
     </div>
   )
+}
+
+/** The one change that turns `now` into `next`: everything between their
+ *  common start and common end. */
+function splice(now: string, next: string): { from: number; to: number; insert: string } {
+  let head = 0
+  while (head < now.length && head < next.length && now[head] === next[head]) head++
+  let tail = 0
+  while (
+    tail < now.length - head &&
+    tail < next.length - head &&
+    now[now.length - 1 - tail] === next[next.length - 1 - tail]
+  )
+    tail++
+  return { from: head, to: now.length - tail, insert: next.slice(head, next.length - tail) }
 }
 
 /** Whether a file is open but cannot be written. */
