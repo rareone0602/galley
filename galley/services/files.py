@@ -15,6 +15,7 @@ directories before creating files.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import hashlib
 import os
@@ -117,6 +118,9 @@ class _UnsafeWritePath(Refused):
 
 class _ConcurrentEdit(RuntimeError):
     """The open file no longer matches its pathname or original contents."""
+
+    def __init__(self, conflict_name: str | None = None) -> None:
+        self.recovery_hint = f" A copy is preserved beside the file as {conflict_name}." if conflict_name else ""
 
 
 def kind_of(rel: str) -> str:
@@ -584,28 +588,95 @@ def _parent_fd(target: Path, *, create: bool = False) -> Generator[int, None, No
         os.close(descriptor)
 
 
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_RENAME_EXCHANGE = 2
+
+
+def _exchange_at(directory: int, first: str, second: str) -> None:
+    """Exchange two names within a pinned directory without following links."""
+    unsupported = "This filesystem does not support atomic file exchange."
+    try:
+        renameat2 = _LIBC.renameat2
+    except AttributeError as exc:
+        raise Refused(unsupported) from exc
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    if renameat2(directory, os.fsencode(first), directory, os.fsencode(second), _RENAME_EXCHANGE) != 0:
+        error = ctypes.get_errno()
+        if error in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+            raise Refused(unsupported)
+        raise OSError(error, os.strerror(error), second)
+
+
+@dataclass(frozen=True)
+class _FileVersion:
+    descriptor: int
+    info: os.stat_result
+    data: bytes
+
+    def matches(self, directory: int, name: str) -> bool:
+        try:
+            named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            # An exchange changes ctime even when the inode and bytes are identical.
+            if _file_signature(named, include_ctime=False) != _file_signature(self.info, include_ctime=False):
+                return False
+            return (
+                os.pread(self.descriptor, len(self.data) + 1, 0) == self.data
+                and _file_signature(os.fstat(self.descriptor)) == _file_signature(named)
+                and _file_signature(os.stat(name, dir_fd=directory, follow_symlinks=False)) == _file_signature(named)
+            )
+        except OSError:
+            return False
+
+
+def _restore_exchange(directory: int, name: str, temporary: str, staged: _FileVersion) -> bool:
+    if not staged.matches(directory, name):
+        return False
+    try:
+        _exchange_at(directory, temporary, name)
+    except (OSError, Refused):
+        return False
+    # An editor may have saved after the check above. Keep that copy as well.
+    return staged.matches(directory, temporary)
+
+
 def _replace_at(
     directory: int, name: str, data: bytes, mode: int, *,
-    check: Callable[[], None] | None = None, exclusive: bool = False,
+    check: Callable[[], None] | None = None, exclusive: bool = False, original: _FileVersion | None = None,
 ) -> None:
     temporary = f".galley-upload-{uuid.uuid4().hex}"
-    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
+    if original is not None:
+        temporary += ".conflict"
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, dir_fd=directory)
+    discard = True
     try:
-        with os.fdopen(fd, "wb") as handle:
+        with os.fdopen(fd, "w+b") as handle:
             handle.write(data)
             handle.flush()
             os.fchmod(handle.fileno(), mode)
-        if check is not None:
-            check()
-        if exclusive:
-            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
-        else:
-            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+            if check is not None:
+                check()
+            if original is not None:
+                staged = _FileVersion(fd, os.fstat(fd), data)
+                discard = False
+                try:
+                    _exchange_at(directory, temporary, name)
+                except (OSError, Refused):
+                    discard = True
+                    raise
+                if not original.matches(directory, temporary):
+                    discard = _restore_exchange(directory, name, temporary, staged)
+                    raise _ConcurrentEdit(None if discard else temporary)
+                discard = True
+            elif exclusive:
+                os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+            else:
+                os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
     finally:
-        try:
-            os.unlink(temporary, dir_fd=directory)
-        except FileNotFoundError:
-            pass
+        if discard:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
 
 
 def atomic_write(target: Path, data: bytes, *, mode: int = 0o644) -> None:
@@ -646,9 +717,9 @@ class StalePatchError(BaseModel):
 
 
 class StalePatch(RuntimeError):
-    def __init__(self, current_rev: str, current_fingerprint: str) -> None:
+    def __init__(self, current_rev: str, current_fingerprint: str, recovery_hint: str = "") -> None:
         self.response = StalePatchError(
-            detail="The revision, file, or selected lines changed. Reload before applying.",
+            detail="The revision, file, or selected lines changed. Reload before applying." + recovery_hint,
             current_rev=current_rev,
             current_fingerprint=current_fingerprint,
         )
@@ -680,10 +751,11 @@ def _write_path(repo: Path, rel: str) -> Path:
     return target
 
 
-def _file_signature(info: os.stat_result | None) -> tuple[int, ...] | None:
+def _file_signature(info: os.stat_result | None, *, include_ctime: bool = True) -> tuple[int, ...] | None:
     if info is None:
         return None
-    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, info.st_ctime_ns)
+    signature = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    return (*signature, info.st_ctime_ns) if include_ctime else signature
 
 
 def _read_open_file(handle: BinaryIO | None, limit: int | None) -> tuple[os.stat_result | None, bytes]:
@@ -731,7 +803,11 @@ class _EditTarget:
                 raise _ConcurrentEdit from exc
 
         mode = stat.S_IMODE(self.info.st_mode) if self.info is not None else 0o644
-        _replace_at(self.parent, self.path.name, data, mode, check=check, exclusive=self.info is None)
+        original = (
+            _FileVersion(self.handle.fileno(), self.info, self.original)
+            if self.handle is not None and self.info is not None else None
+        )
+        _replace_at(self.parent, self.path.name, data, mode, check=check, exclusive=self.info is None, original=original)
 
 
 @contextmanager
@@ -765,7 +841,8 @@ def write_file(repo: Path, rel: str, data: bytes, *, if_match: str | None) -> No
                 raise _ConcurrentEdit
             edit.replace(data, lambda: _write_path(repo, rel))
     except (_ConcurrentEdit, _UnsafeWritePath, FileExistsError, FileNotFoundError) as exc:
-        raise Refused(f"{rel} changed on disk. Reload before saving.") from exc
+        hint = exc.recovery_hint if isinstance(exc, _ConcurrentEdit) else ""
+        raise Refused(f"{rel} changed on disk. Reload before saving.{hint}") from exc
 
 
 def line_span(text: str, start: int, end: int) -> tuple[str, str, str]:
@@ -825,5 +902,6 @@ def apply_patch(repo: Path, request: PatchApplyRequest) -> PatchApplyResponse:
                     current = _decode_patch(latest.original)
             except (_ConcurrentEdit, ValueError, FileNotFoundError):
                 pass
-            raise StalePatch(revision.stamp(repo), digest(current)) from exc
+            hint = exc.recovery_hint if isinstance(exc, _ConcurrentEdit) else ""
+            raise StalePatch(revision.stamp(repo), digest(current), hint) from exc
         return PatchApplyResponse(new_rev=revision.stamp(repo), new_fingerprint=digest(result))

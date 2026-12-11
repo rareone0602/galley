@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from galley import hub
 from galley.app import create_app
 from galley.services import files, latex, revision
+from galley.services.evidence import CitationGateRequest, EvidenceLedger, VerifyCitationRequest
 
 
 def _compile(client, payload=None):
@@ -140,6 +141,36 @@ def test_draft_gate_reads_the_target_branch_ledger(client, paper_repo, tmp_path,
     assert [(p["kind"], p["key"]) for p in status["problems"]] == [("unverified_ai_bib", "ledger-only")]
 
 
+@pytest.mark.parametrize("live", [False, True])
+def test_older_branch_does_not_inherit_accepted_citations(client, paper_repo, tmp_path, git_helper, monkeypatch, live):
+    bib = paper_repo / "refs.bib"
+    bib.write_text("")
+    ledger = paper_repo / ".galley" / "evidence.json"
+    ledger.parent.mkdir()
+    ledger.write_text('{"entries": []}')
+    git_helper(paper_repo, "add", "-f", "refs.bib", ".galley/evidence.json")
+    git_helper(paper_repo, "commit", "-qm", "Paper before the citation")
+    git_helper(paper_repo, "branch", "older")
+    if live:
+        branch_tree = tmp_path / "older"
+        git_helper(paper_repo, "worktree", "add", str(branch_tree), "older")
+
+    bib.write_text("@misc{recent,title={Accepted citation},doi={10.1234/example},source_origin={ai}}")
+    accepted = EvidenceLedger(
+        paper_repo, lambda _: "@misc{canonical,title={Accepted citation},doi={10.1234/example}}",
+    )
+    assert accepted.verify(VerifyCitationRequest(bib_key="recent", source_origin="ai")).record_verified
+    assert accepted.listing().entries[0].bib_key == "recent"
+
+    monkeypatch.setattr(latex, "compile_pdf", _good_build)
+    status = _compile(client, {"branch": "older"})
+    assert status["ok"] and status["problems"] == []
+    if live:
+        older = EvidenceLedger(branch_tree)
+        assert older.listing().entries == []
+        assert older.gate(CitationGateRequest()).draft_ok
+
+
 @pytest.mark.parametrize("checkout", ["accepted", "detached", "live"])
 def test_compile_snapshot_strips_external_bibliography_links(
     client, paper_repo, tmp_path, git_helper, monkeypatch, checkout,
@@ -224,14 +255,14 @@ def test_patch_preserves_crlf_and_serializes_competing_requests(client, paper_re
 def _before_final_write_check(monkeypatch, redirect):
     replace_at = files._replace_at
 
-    def replace_with_edit(directory, name, data, mode, *, check=None, exclusive=False):
+    def replace_with_edit(directory, name, data, mode, *, check=None, **kwargs):
         assert check is not None
 
         def check_after_edit():
             redirect()
             check()
 
-        replace_at(directory, name, data, mode, check=check_after_edit, exclusive=exclusive)
+        replace_at(directory, name, data, mode, check=check_after_edit, **kwargs)
 
     monkeypatch.setattr(files, "_replace_at", replace_with_edit)
 
@@ -259,6 +290,38 @@ def test_patch_conflicts_with_an_external_save_after_its_temporary_file_is_writt
     assert response.json()["current_fingerprint"] == files.digest(external_text)
     assert path.read_text() == external_text
     assert not list(paper_repo.glob(".galley-upload-*"))
+
+
+@pytest.mark.parametrize("save_during_restore", [False, True])
+def test_patch_restores_external_saves_that_race_atomic_exchange(client, paper_repo, monkeypatch, save_during_restore):
+    path = paper_repo / "notes.tex"
+    path.write_text("original\n")
+    request = _patch(client, "notes.tex")
+    exchange_at = files._exchange_at
+    exchanges = 0
+
+    def exchange_with_editor_save(directory, first, second):
+        nonlocal exchanges
+        exchanges += 1
+        if exchanges == 1 or (exchanges == 2 and save_during_restore):
+            editor_file = path.with_suffix(".swp")
+            editor_file.write_text("first external save\n" if exchanges == 1 else "second external save\n")
+            editor_file.replace(path)
+        exchange_at(directory, first, second)
+
+    monkeypatch.setattr(files, "_exchange_at", exchange_with_editor_save)
+    response = client.post("/api/files/patch", json=request)
+    assert exchanges == 2
+    assert response.status_code == 409, response.text
+    assert path.read_text() == "first external save\n"
+    assert response.json()["current_fingerprint"] == files.digest(path.read_text())
+    copies = list(paper_repo.glob(".galley-upload-*.conflict"))
+    if save_during_restore:
+        copy, = copies
+        assert copy.read_text() == "second external save\n"
+        assert copy.name in response.json()["detail"]
+    else:
+        assert not copies
 
 
 @pytest.mark.parametrize("operation", ["patch", "save"])

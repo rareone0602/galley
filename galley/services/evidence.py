@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tempfile
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -328,8 +329,13 @@ def _paper_citations(repo: Path, bib: dict[str, list[BibEntry]]) -> dict[str, di
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         rel = path.relative_to(repo.resolve()).as_posix()
+        occurrences: Counter[tuple[int, int]] = Counter()
         for key, start, end in citation_spans_in(text):
             span_id = f"{rel}#L{start}" + (f"-L{end}" if end != start else "")
+            occurrences[start, end] += 1
+            # Keep the first ID stable for stored confirmations on this range.
+            if occurrences[start, end] > 1:
+                span_id += f":{occurrences[start, end]}"
             _, span_text, _ = line_span(text, start, end)
             for item in bib if key == "*" else (key,):
                 citations.setdefault(item, {})[span_id] = CitedSpan(span_id, span_text)
@@ -374,26 +380,37 @@ def _title_key(value: str) -> str:
     return "".join(char for char in value.casefold() if char.isalnum())
 
 
-def _matches_record(
+def _record_mismatch(
     entry: CitationEvidence, records: list[BibEntry]
-) -> bool:
+) -> str | None:
+    if entry.registry == "manual" and entry.source_origin == "author":
+        return None
+    mismatch = "The registry record does not match the bibliography entry"
     if entry.registry is None or entry.resolved_id is None or entry.canonical_bib is None:
-        return False
+        return mismatch
+    if entry.registry == "manual":
+        return "AI-introduced entries require external registry verification"
     canonical = bib_entries(entry.canonical_bib)
     if len(canonical) != 1:
-        return False
+        return mismatch
     title = _title_key(canonical[0].fields.get("title", ""))
     for record in records:
+        bib_title = record.fields.get("title", "").strip()
+        title_matches = bool(title) and _title_key(bib_title) == title
+        if bib_title and not title_matches:
+            return "The bibliography title does not match the registry record title"
+        if entry.source_origin != "ai":
+            continue
         inferred = _infer_registry([record])
         if inferred is not None and inferred[0] == entry.registry:
             if not _same_identifier(entry.registry, inferred[1], entry.resolved_id):
-                return False
-        elif not title or _title_key(record.fields.get("title", "")) != title:
-            return False
-    return True
+                return mismatch
+        elif not title_matches:
+            return mismatch
+    return None
 
 
-_SPAN = re.compile(r"(?P<path>.+)#L(?P<start>[1-9]\d*)(?:-L(?P<end>[1-9]\d*))?")
+_SPAN = re.compile(r"(?P<path>.+)#L(?P<start>[1-9]\d*)(?:-L(?P<end>[1-9]\d*))?(?::[1-9]\d*)?")
 
 
 def _source_claim(repo: Path, span_id: str) -> str | None:
@@ -466,22 +483,20 @@ class EvidenceLedger:
             records = bib.get(key, [])
             if entry.record_verified and (
                 entry.bib_fingerprint != _bib_fingerprint(records)
-                or (entry.source_origin == "ai" and (
-                    entry.registry == "manual" or not _matches_record(entry, records)
-                ))
+                or _record_mismatch(entry, records) is not None
             ):
                 _invalidate(entry)
                 changed = True
         return changed
 
     def _entries(
-        self, bib: dict[str, list[BibEntry]], *, refresh_claims: bool = False,
+        self, bib: dict[str, list[BibEntry]], *, refresh_claims: bool = False, persist: bool = True,
     ) -> dict[str, _StoredEvidence]:
         entries = self._read()
         ai_keys = _ai_keys(bib)
         records_changed = self._refresh_records(entries, bib, ai_keys)
         claims_changed = refresh_claims and self._refresh_claims(entries)
-        if records_changed or claims_changed:
+        if persist and (records_changed or claims_changed):
             self._save(entries)
         for key in ai_keys:
             entries.setdefault(key, _StoredEvidence(bib_key=key, source_origin="ai"))
@@ -533,17 +548,8 @@ class EvidenceLedger:
             with edit_lock(self.repo):
                 return self._unverified_ai(self._entries(_bibliography(tree)))
 
-        bib = _bibliography(tree)
-        accepted = self._read()
-        inherited = {
-            key: entry for key, entry in accepted.items() if entry.source_origin == "ai"
-        }
-        entries = inherited | EvidenceLedger(ledger_tree)._read() if ledger_tree != self.repo else accepted
-        ai_keys = _ai_keys(bib) | inherited.keys()
-        self._refresh_records(entries, bib, ai_keys)
-        for key in ai_keys:
-            entries.setdefault(key, _StoredEvidence(bib_key=key, source_origin="ai"))
-        return self._unverified_ai(entries)
+        ledger = self if ledger_tree == self.repo else EvidenceLedger(ledger_tree)
+        return self._unverified_ai(ledger._entries(_bibliography(tree), persist=False))
 
     def _claim_text(
         self, span_id: str, supplied: str | None, previous: str | None = None
@@ -614,8 +620,11 @@ class EvidenceLedger:
                 "registry": registry, "resolved_id": identifier, "version_label": version,
                 "canonical_bib": canonical, "record_verified": True, "bib_fingerprint": fingerprint,
             })
-            if entry.source_origin == "ai" and not _matches_record(verified, current_records):
-                raise EvidenceConflict("The registry record does not match the AI-introduced bibliography entry")
+            mismatch = _record_mismatch(verified, current_records)
+            if mismatch is not None:
+                _invalidate(entry)
+                self._save(entries)
+                raise EvidenceConflict(mismatch)
             entries[key] = verified
             self._save(entries)
             return verified

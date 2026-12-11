@@ -206,6 +206,68 @@ def test_a_verified_key_cannot_authorize_a_different_registry_record(evidence, p
     assert not _gate(client)["draft_ok"]
 
 
+@pytest.mark.parametrize(("registry", "identifier", "bib_fields", "matching_title"), [
+    ("crossref", "10.1234/example", "doi={10.1234/example}", "{MEASURED} -- result!"),
+    ("arxiv", "2410.12345", "eprint={2410.12345}", "{A} -- B!"),
+    ("dblp", "conf/test/Author24", "url={https://dblp.org/rec/conf/test/Author24}", "{MEASURED} -- result!"),
+])
+def test_matching_registry_identifiers_cannot_verify_unrelated_titles(
+    evidence, paper_repo, registry, identifier, bib_fields, matching_title,
+):
+    client, _ = evidence
+    path = paper_repo / "references.bib"
+    path.write_text(f"@misc{{measured, title={{Unrelated study}}, {bib_fields}, source_origin={{ai}}}}")
+
+    response = _verify(client, registry=registry, resolved_id=identifier)
+    assert response.status_code == 409 and "title" in response.json()["detail"]
+    assert client.get("/api/evidence").json()["entries"][0]["record_verified"] is False
+    gate = _gate(client)
+    assert not gate["draft_ok"] and gate["blocking_draft_keys"] == ["measured"]
+
+    path.write_text(path.read_text().replace("Unrelated study", matching_title))
+    assert _verify(client, registry=registry, resolved_id=identifier).json()["record_verified"]
+    assert _gate(client)["draft_ok"]
+
+
+def test_the_stored_registry_title_is_checked_even_when_the_bib_fingerprint_matches(evidence, paper_repo):
+    client, _ = evidence
+    (paper_repo / "references.bib").write_text(
+        "@article{measured, title={Measured result}, doi={10.1234/example}, source_origin={ai}}"
+    )
+    assert _verify(client).json()["record_verified"]
+    ledger = paper_repo / ".galley" / "evidence.json"
+    data = json.loads(ledger.read_text())
+    data["entries"][0]["canonical_bib"] = CROSSREF.replace("Measured result", "Unrelated study")
+    ledger.write_text(json.dumps(data))
+
+    assert client.get("/api/evidence").json()["entries"][0]["record_verified"] is False
+    gate = _gate(client)
+    assert not gate["draft_ok"] and gate["blocking_draft_keys"] == ["measured"]
+
+
+def test_same_line_citations_of_one_key_require_separate_confirmations(evidence, paper_repo):
+    client, _ = evidence
+    tex = paper_repo / "main.tex"
+    tex.write_text(r"A positive result \cite{measured}. A second claim \cite{measured}." + "\n")
+    _verify(client).raise_for_status()
+    claims = client.get("/api/evidence").json()["entries"][0]["claims"]
+    ids = [claim["claim_span_id"] for claim in claims]
+    assert ids == ["main.tex#L1", "main.tex#L1:2"]
+
+    first = {"claim_span_id": ids[0], "claim_text": None}
+    _locate(client, **first).raise_for_status()
+    client.post("/api/evidence/confirm", json=_claim(**first)).raise_for_status()
+    claims = client.get("/api/evidence").json()["entries"][0]["claims"]
+    assert [claim["author_confirmed"] for claim in claims] == [True, False]
+    gate = _gate(client)
+    assert not gate["submission_ok"] and gate["unresolved_submission_keys"] == ["measured"]
+
+    second = {"claim_span_id": ids[1], "claim_text": None}
+    _locate(client, **second).raise_for_status()
+    client.post("/api/evidence/confirm", json=_claim(**second)).raise_for_status()
+    assert _gate(client)["submission_ok"]
+
+
 def test_every_live_span_needs_its_own_confirmation(evidence, paper_repo):
     client, _ = evidence
     tex = paper_repo / "main.tex"
