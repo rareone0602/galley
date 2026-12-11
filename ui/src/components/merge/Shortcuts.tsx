@@ -72,7 +72,8 @@ function shows(chord: string): string {
 /** The first chord for an action, for a button's tooltip. */
 export function chordFor(action: Action): string {
   const binding = BINDINGS.find((b) => b.action === action)
-  return binding ? shows(binding.chords[0]) : ''
+  const chord = binding?.chords[0]
+  return chord ? shows(chord) : ''
 }
 
 /** Whether a key press belongs to whatever the user is typing into. */

@@ -20,9 +20,8 @@ export default defineConfig({
         changeOrigin: true,
         // The terminal is a WebSocket.
         ws: true,
-        // The session log is one HTTP response that never ends. Without this
-        // the proxy hangs up on it after two minutes and the log goes quiet
-        // in dev but not in a built copy — which is a bad afternoon.
+        // A long build or quick action holds its response open. Without this
+        // the proxy hangs up after two minutes in dev but not in a built copy.
         timeout: 0,
         proxyTimeout: 0,
       },
@@ -49,6 +48,7 @@ export default defineConfig({
             '@codemirror/search',
             '@codemirror/autocomplete',
             '@lezer/highlight',
+            '@replit/codemirror-vim',
           ],
           react: ['react', 'react-dom', 'react-resizable-panels'],
         },

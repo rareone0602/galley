@@ -28,12 +28,35 @@ import {
   rectangularSelection,
 } from '@codemirror/view'
 import { tags as t } from '@lezer/highlight'
-import { api, type FileBody, type Selection } from '../api'
+import { vim } from '@replit/codemirror-vim'
+import {
+  HttpError,
+  api,
+  asStalePatchError,
+  type FileBody,
+  type QuickAction,
+  type QuickActionResponse,
+  type RevisionPatch,
+  type Selection,
+} from '../api'
 import { completionKind, latexCompletion } from '../editor/completion'
 import { languageFor } from '../editor/languages'
 import { record } from '../usage'
-import AskPopover from './editor/AskPopover'
+import { paperAnchor, useRepo } from './discord'
+import MarginLane from './editor/MarginLane'
+import SelectionActionBar, { type ApplyOutcome } from './editor/SelectionActionBar'
 import { attach, flush, schedule } from './editor/autosave'
+import {
+  type AnchoredNote,
+  type MarginState,
+  dismissNote,
+  dropPending,
+  marginField,
+  marginOf,
+  marginTheme,
+  settlePending,
+  startPending,
+} from './editor/marginNotes'
 import {
   CLEAN,
   type SaveStatus,
@@ -101,7 +124,7 @@ const galleyTheme = EditorView.theme({
 })
 
 /* Arriving from a double-click on the PDF, the line is flashed rather than
- * selected: a selection here would raise the "Ask Claude" bubble over the
+ * selected: a selection here would raise the selection bar over the
  * text you came to read, and you have not asked for anything yet. */
 const flashLine = StateEffect.define<number>()
 const clearFlash = StateEffect.define<null>()
@@ -120,16 +143,44 @@ const flashField = StateField.define<DecorationSet>({
   provide: (field) => EditorView.decorations.from(field),
 })
 
+/** Whether Vim keys are on. Remembered on this machine. */
+const VIM_KEY = 'galley:vim'
+function storedVim(): boolean {
+  try {
+    return localStorage.getItem(VIM_KEY) === 'on'
+  } catch {
+    return false
+  }
+}
+
+/** Whether the margin lane is shown. Remembered on this machine. */
+const LANE_KEY = 'galley:margin'
+function storedLane(): boolean {
+  try {
+    return localStorage.getItem(LANE_KEY) !== 'off'
+  } catch {
+    return true
+  }
+}
+
+/** The 1-based lines a selection covers. A selection that ends at the very
+ *  start of a line does not include that line. */
+function linesOf(doc: EditorState['doc'], from: number, to: number): { start: number; end: number } {
+  const start = doc.lineAt(from).number
+  const endPos = to > from && doc.lineAt(to).from === to ? to - 1 : to
+  return { start, end: Math.max(start, doc.lineAt(endPos).number) }
+}
+
 /** How wide the ask panel is. The number lives here rather than in the
  *  stylesheet because the placement arithmetic needs it, and one owner is
  *  better than two that can drift; the panel is given it as an inline style. */
-const PANEL_WIDTH = 420
+const PANEL_WIDTH = 460
 /* Roughly how much room each panel needs, used only to choose a side. The real
  * height is whatever the content comes to, and is never measured. */
 const BUBBLE_ROOM = 34
-const POPOVER_ROOM = 290
+const POPOVER_ROOM = 320
 
-/** Where the "Ask Claude" panel may sit, in editor-relative pixels. */
+/** Where the selection bar may sit, in editor-relative pixels. */
 type Bubble = {
   /** Under the end of the selection, and above its start: the two places a
    *  panel can go without landing on the passage it is about. */
@@ -137,9 +188,18 @@ type Bubble = {
   above: number
   left: number
   boxHeight: number
+  /** The editor's width, which the panel must fit inside. */
+  boxWidth: number
   /** How much is selected, in the units you would say it in. */
   size: string
   selection: Selection
+}
+
+/** The panel's box: as wide as it may be inside the editor, and moved left
+ *  rather than allowed to spill over the margin lane. */
+function panelBox(bubble: Bubble, top: number): { top: number; left: number; width: number } {
+  const width = Math.max(240, Math.min(PANEL_WIDTH, bubble.boxWidth - 16))
+  return { top, left: Math.max(8, Math.min(bubble.left, bubble.boxWidth - width - 8)), width }
 }
 
 /** Put the panel where it does not cover the passage. `above` is applied as a
@@ -197,10 +257,8 @@ export default function Editor({
   reloadKey,
   onDirtyChange,
   onSaved,
-  onAsk,
-  agentName = 'Claude',
   quickWhy = null,
-  busy,
+  sourceRev,
   jumpTo,
   onShowInPdf,
   onText,
@@ -212,24 +270,25 @@ export default function Editor({
    *  or a file that changed on disk underneath it. Text merely on its way to
    *  disk is not worth a mark: it lands within the second. */
   onDirtyChange: (path: string, stuck: boolean) => void
+  /** A file was written: by autosave, or by an accepted proposal. */
   onSaved: (path: string) => void
-  onAsk: (selection: Selection, instruction: string) => Promise<void>
-  /** The agent a new session runs, as it is named on screen. */
-  agentName?: string
-  /** Why a suggestion cannot be answered in place here, or null when it can. */
+  /** Why the quick actions cannot run here, or null when they can. */
   quickWhy?: string | null
-  busy: boolean
+  /** The source revision the last build status reported. A quick action is
+   *  pinned to the file's own revision when the backend sends one, and to
+   *  this otherwise. Null when neither is known. */
+  sourceRev: string | null
   /** A line to put the cursor on, from double-clicking the PDF. */
   jumpTo?: { path: string; line: number; nonce: number } | null
   /** The same arrow the other way: show the line you are on in the PDF. */
-  onShowInPdf?: (path: string, line: number) => void
+  onShowInPdf?: ((path: string, line: number) => void) | undefined
   /** What is in the editor right now, for the preview pane beside it. Sent as
    *  you type rather than on save, because the pane is there to be watched
    *  while you write. */
   onText?: (path: string, text: string) => void
   /** Ctrl-S pressed somewhere else in the workbench: write now rather than
    *  in a moment. A changing number, so two presses are two writes. */
-  saveNow?: number
+  saveNow?: number | undefined
 }) {
   const [host, setHost] = useState<HTMLDivElement | null>(null)
   const view = useRef<EditorView | null>(null)
@@ -244,7 +303,16 @@ export default function Editor({
   const [error, setError] = useState<string | null>(null)
   const [bubble, setBubble] = useState<Bubble | null>(null)
   const [asking, setAsking] = useState(false)
+  const [autoRun, setAutoRun] = useState<{ action: QuickAction; nonce: number } | null>(null)
   const [fontSize, setFontSize] = useState(storedSize)
+  const [vimOn, setVimOn] = useState(storedVim)
+  const [laneOn, setLaneOn] = useState(storedLane)
+  const [margin, setMargin] = useState<MarginState>({ notes: [], pending: [] })
+  const [scrollTick, setScrollTick] = useState(0)
+  const vimMode = useRef(new Compartment())
+  const vimRef = useRef(vimOn)
+  vimRef.current = vimOn
+  const repo = useRepo()
 
   /* The editor is built once and re-used for every file, so anything a
    * keystroke reaches for has to be read at the moment of the keystroke rather
@@ -338,6 +406,8 @@ export default function Editor({
   const refreshBubble = useCallback((v: EditorView) => {
     const { from, to } = v.state.selection.main
     const rel = pathRef.current
+    // A key pressed for the last selection is not a request about this one.
+    setAutoRun(null)
     if (!rel || to - from < 3) {
       setBubble(null)
       setAsking(false)
@@ -360,6 +430,7 @@ export default function Editor({
       above: start.top - box.top - 6,
       left: Math.max(8, Math.min(start.left - box.left, box.width - PANEL_WIDTH - 8)),
       boxHeight: box.height,
+      boxWidth: box.width,
       size: describeSelection(text, lines),
       selection: { path: rel, start: from, end: to, text },
     })
@@ -371,6 +442,16 @@ export default function Editor({
     if (!bubbleRef.current) return false
     setBubble(null)
     setAsking(false)
+    setAutoRun(null)
+    return true
+  }, [])
+
+  /** Alt+C, Alt+K, Alt+T, Alt+W: run an action on the selection. Declines
+   *  the key when nothing is selected, so it types as it normally would. */
+  const quickKey = useCallback((action: QuickAction) => {
+    if (!bubbleRef.current) return false
+    setAsking(true)
+    setAutoRun({ action, nonce: Date.now() })
     return true
   }, [])
 
@@ -379,6 +460,8 @@ export default function Editor({
       EditorState.create({
         doc,
         extensions: [
+          // Vim first: its keymap must see a key before any other does.
+          vimMode.current.of(vimRef.current ? vim() : []),
           lineNumbers(),
           highlightActiveLine(),
           highlightActiveLineGutter(),
@@ -410,6 +493,11 @@ export default function Editor({
             { key: 'Mod--', preventDefault: true, run: () => bumpSize(-1) },
             { key: 'Mod-0', preventDefault: true, run: () => bumpSize(0) },
             { key: 'Mod-Alt-j', preventDefault: true, run: () => showCursorInPdf() },
+            // The four actions on a selection, without reaching for the mouse.
+            { key: 'Alt-c', run: () => quickKey('challenge') },
+            { key: 'Alt-k', run: () => quickKey('check_citation') },
+            { key: 'Alt-t', run: () => quickKey('typeset') },
+            { key: 'Alt-w', run: () => quickKey('tighten') },
             {
               key: 'Mod-s',
               preventDefault: true,
@@ -426,7 +514,11 @@ export default function Editor({
           editable.current.of(EditorView.editable.of(canEdit)),
           sizing.current.of(sizeTheme(fontSizeRef.current)),
           flashField,
+          marginField,
+          marginTheme,
           EditorView.updateListener.of((update) => {
+            if (marginOf(update.state) !== marginOf(update.startState)) setMargin(marginOf(update.state))
+            if (update.geometryChanged || update.viewportChanged) setScrollTick((n) => n + 1)
             const reloaded = update.transactions.some((tr) => tr.annotation(RELOADING))
             if (update.docChanged && !reloaded) {
               const rel = pathRef.current
@@ -452,7 +544,7 @@ export default function Editor({
           }),
         ],
       }),
-    [bumpSize, dismissBubble, pushText, refreshBubble, save],
+    [bumpSize, dismissBubble, pushText, quickKey, refreshBubble, save],
   )
 
   /** Put a state on screen. The font size and the language both live in the
@@ -467,11 +559,32 @@ export default function Editor({
       const settings = [
         sizing.current.reconfigure(sizeTheme(fontSizeRef.current)),
         language.current.reconfigure(languageFor(pathRef.current) ?? []),
+        vimMode.current.reconfigure(vimRef.current ? vim() : []),
       ]
       v.dispatch({ effects: scroll ? [...settings, scroll] : settings })
+      setMargin(marginOf(v.state))
     },
     [],
   )
+
+  /* Vim keys on or off, for the file on screen now; every other state picks
+   * the setting up from `showState` on the way in. */
+  useEffect(() => {
+    view.current?.dispatch({ effects: vimMode.current.reconfigure(vimOn ? vim() : []) })
+    try {
+      localStorage.setItem(VIM_KEY, vimOn ? 'on' : 'off')
+    } catch {
+      /* a private window; the choice is not remembered */
+    }
+  }, [vimOn])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LANE_KEY, laneOn ? 'on' : 'off')
+    } catch {
+      /* a private window; the choice is not remembered */
+    }
+  }, [laneOn])
 
   /** The size this editor was last drawn at. The stored preference arrives
    *  with the component, so only a move away from it is a zoom. */
@@ -509,7 +622,20 @@ export default function Editor({
     if (!host) return
     const v = new EditorView({ parent: host, state: makeState('', false) })
     view.current = v
+    /* The margin follows the source as it scrolls. One redraw per frame is
+     * as often as the eye can tell. */
+    let frame = 0
+    const onScroll = () => {
+      if (frame) return
+      frame = window.requestAnimationFrame(() => {
+        frame = 0
+        setScrollTick((n) => n + 1)
+      })
+    }
+    v.scrollDOM.addEventListener('scroll', onScroll, { passive: true })
     return () => {
+      v.scrollDOM.removeEventListener('scroll', onScroll)
+      window.cancelAnimationFrame(frame)
       // The buffer is only worth keeping if it is current, and this is the
       // last moment the view exists: leaving the Editor tab lands here.
       const rel = pathRef.current
@@ -525,8 +651,8 @@ export default function Editor({
 
   /** Bring the buffer and the file on disk back into agreement.
    *
-   * Claude's merges are written into the paper while you are editing it, so
-   * the two can genuinely differ. Nothing typed is thrown away here: a clean
+   * Accepted proposals and reviewed merges are written into the paper while
+   * you are editing it, so the two can genuinely differ. Nothing typed is thrown away here: a clean
    * buffer takes the newer text, an unsaved one keeps yours and the bar says
    * the file moved underneath it. */
   const reconcile = useCallback(
@@ -716,56 +842,175 @@ export default function Editor({
     void flush(rel)
   }
 
-  /** A chat about the passage: the bigger of the two asks. */
-  async function ask(instruction: string) {
-    if (!bubble) return
+  /** The revision a quick action is pinned to: the file's own when the
+   *  backend reports one, else the last build's source revision. */
+  const baseRev = file?.rev ?? sourceRev ?? null
+  const actionsWhy =
+    quickWhy ??
+    (readOnlyText(file) ? 'This file cannot be edited here, so nothing can be proposed for it.' : null) ??
+    (baseRev ? null : 'The server has not reported a revision yet, so a finding could not be pinned to one.')
+
+  /** Apply an effect to whichever state holds a file's notes: the view when
+   *  the file is on screen, its kept buffer when it is not. */
+  function dispatchTo(rel: string, effects: StateEffect<unknown>) {
+    const v = view.current
+    if (v && pathRef.current === rel) {
+      v.dispatch({ effects })
+      return
+    }
+    const kept = bufferFor(rel)
+    if (kept) updateBuffer(rel, { state: kept.state.update({ effects }).state })
+  }
+
+  /** Run one quick action on the selection, with its findings anchored. */
+  async function runAction(action: QuickAction, instruction: string): Promise<QuickActionResponse> {
+    const v = view.current
+    const picked = bubbleRef.current?.selection
+    const rel = pathRef.current
+    if (!v || !picked || !rel) throw new Error('select a passage first.')
+    if (!baseRev) throw new Error('no revision to pin the request to.')
+    // The backend reads the file from disk; it must be reading what is on screen.
+    await flush(rel)
+    const lines = linesOf(v.state.doc, picked.start, picked.end)
+    const id = `q${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+    v.dispatch({
+      effects: startPending.of({ id, action, from: picked.start, to: picked.end, requestLine: lines.start }),
+    })
     try {
-      await onAsk(bubble.selection, instruction)
-      setAsking(false)
-      setBubble(null)
+      const response = await api.quickAction({
+        action,
+        path: rel,
+        selection: picked.text,
+        line_start: lines.start,
+        line_end: lines.end,
+        base_rev: baseRev,
+        ...(instruction ? { instruction } : {}),
+      })
+      record('quick.action', { action, mode: response.mode, notes: response.notes.length })
+      if (response.mode === 'note') {
+        dispatchTo(
+          rel,
+          settlePending.of({
+            id,
+            notes: response.notes.map((note) => ({
+              note,
+              action,
+              baseRev: response.base_rev,
+              discordAnchor:
+                note.line_start === response.line_start && note.line_end === response.line_end
+                  ? response.discord_anchor
+                  : paperAnchor(repo, response.path, note.line_start, note.line_end, response.base_rev),
+            })),
+          }),
+        )
+        if (response.notes.length > 0) setLaneOn(true)
+      } else {
+        dispatchTo(rel, dropPending.of(id))
+      }
+      return response
     } catch (e) {
-      record('error.shown', { where: 'editor', reason: 'ask' })
+      dispatchTo(rel, dropPending.of(id))
+      record('error.shown', { where: 'editor', reason: 'quick_action' })
       throw e
     }
   }
 
-  /** The text on either side of the passage, for a suggestion to fit into. */
-  function around(): { before: string; after: string } {
+  /** Take the file as the server has just written it, as one undoable edit.
+   *  Only a buffer with nothing of yours waiting to be written takes it this
+   *  way; otherwise the usual reconciliation keeps your text and the bar
+   *  says the file moved under it. */
+  async function takeWrittenFile(rel: string) {
+    const body = await api.file(rel)
     const v = view.current
-    const picked = bubbleRef.current?.selection
-    if (!v || !picked) return { before: '', after: '' }
-    const doc = v.state.doc
-    return {
-      before: doc.sliceString(Math.max(0, picked.start - 2400), picked.start),
-      after: doc.sliceString(picked.end, Math.min(doc.length, picked.end + 2400)),
+    if (!v || pathRef.current !== rel) return
+    const kept = bufferFor(rel)
+    if (!kept || kept.status.dirty || body.content === null) {
+      reconcile(v, rel, body)
+      return
+    }
+    const disk = body.content
+    const now = v.state.doc.toString()
+    let head = 0
+    while (head < now.length && head < disk.length && now[head] === disk[head]) head++
+    let tail = 0
+    while (
+      tail < now.length - head &&
+      tail < disk.length - head &&
+      now[now.length - 1 - tail] === disk[disk.length - 1 - tail]
+    )
+      tail++
+    const status = { ...kept.status, dirty: false, changedOnDisk: false, failed: null }
+    updateBuffer(rel, { saved: disk, diskText: null, status, meta: body })
+    v.dispatch({
+      changes: { from: head, to: now.length - tail, insert: disk.slice(head, disk.length - tail) },
+      // Not typed by you, so not a change to save; but in the history, so
+      // Ctrl+Z takes the proposal back out (and that undo is then saved).
+      annotations: RELOADING.of(true),
+      userEvent: 'input.patch',
+    })
+    updateBuffer(rel, { state: v.state })
+    setFile(body)
+    setStatus(status)
+    reportDirty.current(rel, false)
+    pushText(rel, disk)
+  }
+
+  /** Apply an accepted proposal through the revision-pinned patch route. */
+  async function applyProposal(
+    response: QuickActionResponse,
+    patch: RevisionPatch,
+    replacement: string,
+  ): Promise<ApplyOutcome> {
+    const rel = response.path
+    await flush(rel)
+    try {
+      const result = await api.applyPatch({
+        path: rel,
+        base_rev: patch.base_rev,
+        base_fingerprint: patch.base_fingerprint,
+        line_start: response.line_start,
+        line_end: response.line_end,
+        expected_original: patch.original,
+        replacement,
+      })
+      if (!result.ok) {
+        record('patch.apply', { outcome: 'refused' })
+        return { kind: 'failed', message: 'The server did not apply it, and gave no reason.' }
+      }
+      record('patch.apply', { outcome: 'applied', edited: replacement !== patch.proposed })
+      await takeWrittenFile(rel)
+      reportSaved.current(rel)
+      return { kind: 'applied' }
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 409) {
+        record('patch.apply', { outcome: 'stale' })
+        const stale = asStalePatchError(e.body)
+        return { kind: 'stale', detail: stale?.detail ?? e.message, currentRev: stale?.current_rev ?? null }
+      }
+      record('patch.apply', { outcome: 'failed' })
+      return { kind: 'failed', message: e instanceof Error ? e.message : String(e) }
     }
   }
 
-  /** Put a suggestion where the passage is. An ordinary edit: it is saved as
-   *  typing is, and Ctrl+Z brings the passage back. */
-  function takeSuggestion(text: string): boolean {
+  /** Select the passage a margin note is about, and bring it into view. */
+  function goToNote(note: AnchoredNote) {
     const v = view.current
-    const picked = bubbleRef.current?.selection
-    if (!v || !picked) return false
-    let from = picked.start
-    if (v.state.sliceDoc(from, picked.end) !== picked.text) {
-      // You typed above it while the answer was being written.
-      from = v.state.doc.toString().indexOf(picked.text)
-      if (from < 0) return false
-    }
+    if (!v || note.gone) return
     v.dispatch({
-      changes: { from, to: from + picked.text.length, insert: text },
-      selection: { anchor: from + text.length },
-      scrollIntoView: true,
-      userEvent: 'input.suggestion',
+      selection: { anchor: note.from, head: note.to },
+      effects: EditorView.scrollIntoView(note.from, { y: 'center' }),
     })
     v.focus()
-    return true
+  }
+
+  function dismiss(id: string) {
+    view.current?.dispatch({ effects: dismissNote.of(id) })
   }
 
   /** Back to the editor, where Escape reaches the bubble again. */
   function stopAsking() {
     setAsking(false)
+    setAutoRun(null)
     view.current?.focus()
   }
 
@@ -850,6 +1095,24 @@ export default function Editor({
         ) : null}
         {plainText && <span className="save-state">plain text</span>}
         <span className="grow" />
+        <button
+          className={`tiny toggle${vimOn ? ' on' : ''}`}
+          onClick={() => setVimOn((on) => !on)}
+          aria-pressed={vimOn}
+          title="Vim keys in the editor"
+        >
+          vim
+        </button>
+        {!binary && (
+          <button
+            className={`tiny toggle${laneOn ? ' on' : ''}`}
+            onClick={() => setLaneOn((on) => !on)}
+            aria-pressed={laneOn}
+            title="The margin notes beside the source"
+          >
+            margin{margin.notes.length > 0 ? ` · ${margin.notes.length}` : ''}
+          </button>
+        )}
         {onShowInPdf && !binary && (
           <button
             className="tiny"
@@ -872,9 +1135,9 @@ export default function Editor({
               where a plain sentence belongs — as well as handing a file of
               unknown type to the renderer on Galley's own origin. */}
           {file.type === 'image' ? (
-            <img src={api.blobUrl(path, undefined, reloadKey)} alt={path} />
+            <img src={api.blobUrl(path, reloadKey)} alt={path} />
           ) : path.toLowerCase().endsWith('.pdf') ? (
-            <iframe className="pdf" src={api.blobUrl(path, undefined, reloadKey)} title={path} />
+            <iframe className="pdf" src={api.blobUrl(path, reloadKey)} title={path} />
           ) : (
             <div className="empty small">
               Nothing to show for this one — {file.bytes.toLocaleString()} bytes of{' '}
@@ -884,12 +1147,12 @@ export default function Editor({
         </div>
       )}
 
-      <div className="editor-host" style={binary ? { display: 'none' } : undefined}>
+      <div className="editor-body" style={binary ? { display: 'none' } : undefined}>
+      <div className="editor-host">
         <div ref={setHost} className="cm-host" style={path ? undefined : { display: 'none' }} />
         {!path && (
           <div className="empty">
-            Pick a file in the rail to start writing. Select a passage and {agentName}
-            can propose a rewrite of just that passage.
+            nothing open. pick a file on the left; select a passage for margin notes.
           </div>
         )}
 
@@ -901,8 +1164,9 @@ export default function Editor({
               if (e.key === 'Escape') dismissBubble()
             }}
             onClick={() => setAsking(true)}
+            title="Challenge, check citations, typeset or tighten this passage (Alt+C, K, T, W)"
           >
-            ask
+            notes
             <span className="size">· {bubble.size}</span>
           </button>
         )}
@@ -910,24 +1174,36 @@ export default function Editor({
         {bubble && popoverAt && asking && (
           <div
             className={`ask-popover${popoverAt.above ? ' above' : ''}`}
-            style={{ top: popoverAt.top, left: bubble.left, width: PANEL_WIDTH }}
+            style={panelBox(bubble, popoverAt.top)}
           >
-            <AskPopover
+            <SelectionActionBar
               key={`${bubble.selection.start}:${bubble.selection.end}`}
-              selection={bubble.selection}
               size={bubble.size}
-              agentName={agentName}
-              quickWhy={quickWhy}
-              canReplace={!readOnly}
-              busy={busy}
-              context={around}
-              onChat={ask}
-              onTake={takeSuggestion}
+              disabledWhy={actionsWhy}
+              canEdit={!readOnly}
+              autoRun={autoRun}
+              run={runAction}
+              apply={applyProposal}
               onClose={stopAsking}
             />
           </div>
         )}
       </div>
+      {path && laneOn && (
+        <MarginLane
+          view={view.current}
+          margin={margin}
+          scrollTick={scrollTick}
+          onGo={goToNote}
+          onDismiss={dismiss}
+        />
+      )}
+      </div>
     </div>
   )
+}
+
+/** Whether a file is open but cannot be written. */
+function readOnlyText(file: FileBody | null): boolean {
+  return file !== null && !file.editable
 }

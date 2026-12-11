@@ -87,6 +87,11 @@ export type FileBody = {
   /** Null when there is no text at all. */
   encoding: 'utf-8' | 'unknown' | null
   editable: boolean
+  /** The revision this text was read at, when the backend reports one. A
+   *  quick action is pinned to it, so a proposal made against it can be
+   *  refused if the passage has moved since. Not in the locked Phase 1
+   *  contract: proposed to the backend branch. */
+  rev?: string | null
 }
 
 /** A block you highlighted, and where in the file it came from. */
@@ -108,44 +113,6 @@ export type SourceView = {
   line: number
   fell_forward: boolean
   areas: PageArea[]
-}
-
-/** The agents a session can run. */
-export type Agent = 'claude' | 'codex'
-
-/** How each agent is named on screen. */
-export const AGENT_NAMES: Record<Agent, string> = { claude: 'Claude', codex: 'Codex' }
-
-export type Session = {
-  id: string
-  slug: string
-  branch: string
-  worktree_path: string
-  prompt: string
-  status: string
-  base_sha: string | null
-  error: string | null
-  created_at: number
-  ended_at: number | null
-  sel_path: string | null
-  sel_start: number | null
-  sel_end: number | null
-  sel_text: string | null
-  /** The CLI's own id for the conversation. Null until the first turn has
-   *  started, which is also when there is nothing yet to compact. */
-  claude_session_id: string | null
-  /** Which agent the session runs. */
-  provider: Agent
-  /** "light" for a chat started as a small one; null for the rest. */
-  depth: 'light' | null
-  /** How big the conversation was on the agent's last call, in tokens — what
-   *  a follow-up pays for again on every call. Null after a compaction until
-   *  the next turn says. */
-  context_tokens: number | null
-  /** What the session has cost so far, over every turn. */
-  cost_usd: number | null
-  running?: boolean
-  files?: { path: string; added: number | null; removed: number | null }[]
 }
 
 export type GitStatus = {
@@ -175,10 +142,6 @@ export type GitStatus = {
   }
 }
 
-/** How big a chat is meant to be: a light one answers sooner with a quicker
- *  model; a thorough one is the configured model at its configured effort. */
-export type Depth = 'light' | 'thorough'
-
 export type Config = {
   paper_repo: string
   /** Null when the project has no companion codebase, which is the usual case. */
@@ -190,25 +153,15 @@ export type Config = {
   builds_pdf: boolean
   /** `remote/branch`, the place Sync pushes to. */
   publish: string
-  max_concurrent_sessions: number
-  /** Which Claude answers — an alias like `opus`, or a pinned model id. */
-  agent_model: string
-  /** Each agent, with the reason it cannot be used here, or null when it can. */
-  providers: Record<Agent, string | null>
-  /** The agent a new session uses unless you pick another. */
-  default_provider: Agent
   /** The hub that started this Galley, or null when it was started alone. */
   hub: string | null
   /** The file the editor starts on, or null when nothing obvious is there. */
   opens: string | null
   /** Which machine this Galley runs on: `user@hostname`. */
   where: string
-  /** Why a suggestion in the editor cannot be had here, or null when it can. */
+  /** Why the quick actions on a selection cannot run here, or null when
+   *  they can. */
   quick: string | null
-  quick_model: string
-  light_model: string
-  /** How much of a shell the agents get: sandboxed, full or off. */
-  shell: 'auto' | 'sandboxed' | 'full' | 'off'
   latexdiff: boolean
   /** Whether Galley keeps a local record of how you use it. Never leaves this
    *  machine; `[usage] enabled` in the config is the switch. */
@@ -264,15 +217,6 @@ export type UsageReport = {
   }
 }
 
-export type LogEvent = {
-  id: number
-  session_id: string | null
-  job_id: string | null
-  kind: string
-  payload: any
-  ts: number
-}
-
 /** One thing the compile log says you should go and look at. `path` and `line`
  *  are null unless the log said so plainly or the guess could be checked: being
  *  sent to the wrong sentence is worse than being sent nowhere. */
@@ -292,11 +236,6 @@ export type Work = {
   pdf?: string | null
   problems?: Problem[]
   log_tail?: string
-  /** What to ask Claude when this build failed, written by the server so the
-   *  wording has one owner and can be tested. Null on a build that worked, and
-   *  absent on the marked-up review: that one compiles a latexdiff scratch
-   *  tree, whose line numbers belong to files nobody edits. */
-  fix_prompt?: string | null
 }
 
 export type SyncResult = {

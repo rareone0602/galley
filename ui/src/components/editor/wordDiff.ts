@@ -14,6 +14,9 @@ function words(text: string): string[] {
  * whole asks you to find that by eye. Passages are a paragraph or two, so the
  * quadratic table is a few thousand cells; a passage long enough for that to
  * matter is shown as old and new instead.
+ *
+ * The table is one flat typed array indexed by `i * width + j`, which keeps
+ * every read in range by construction rather than by assertion.
  */
 export function wordDiff(before: string, after: string): Piece[] {
   const a = words(before)
@@ -24,13 +27,19 @@ export function wordDiff(before: string, after: string): Piece[] {
       { kind: 'new', text: after },
     ]
   }
-  const same = (x: string, y: string) => x.trim() === y.trim()
-  const table: number[][] = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0))
+  const width = b.length + 1
+  const table = new Uint32Array((a.length + 1) * width)
+  const cell = (i: number, j: number): number => table[i * width + j] ?? 0
+  const wordA = (i: number): string => a[i] ?? ''
+  const wordB = (j: number): string => b[j] ?? ''
+  const same = (i: number, j: number) => wordA(i).trim() === wordB(j).trim()
+
   for (let i = a.length - 1; i >= 0; i--) {
     for (let j = b.length - 1; j >= 0; j--) {
-      table[i][j] = same(a[i], b[j]) ? table[i + 1][j + 1] + 1 : Math.max(table[i + 1][j], table[i][j + 1])
+      table[i * width + j] = same(i, j) ? cell(i + 1, j + 1) + 1 : Math.max(cell(i + 1, j), cell(i, j + 1))
     }
   }
+
   const out: Piece[] = []
   const push = (kind: Piece['kind'], text: string) => {
     const last = out[out.length - 1]
@@ -40,15 +49,15 @@ export function wordDiff(before: string, after: string): Piece[] {
   let i = 0
   let j = 0
   while (i < a.length && j < b.length) {
-    if (same(a[i], b[j])) {
+    if (same(i, j)) {
       // The new text's own spacing: it is what will be on the page.
-      push('same', b[j])
+      push('same', wordB(j))
       i++
       j++
-    } else if (table[i + 1][j] >= table[i][j + 1]) push('gone', a[i++])
-    else push('new', b[j++])
+    } else if (cell(i + 1, j) >= cell(i, j + 1)) push('gone', wordA(i++))
+    else push('new', wordB(j++))
   }
-  while (i < a.length) push('gone', a[i++])
-  while (j < b.length) push('new', b[j++])
+  while (i < a.length) push('gone', wordA(i++))
+  while (j < b.length) push('new', wordB(j++))
   return out
 }

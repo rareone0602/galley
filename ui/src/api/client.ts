@@ -1,8 +1,15 @@
+import type { paths } from './schema'
+
 /** A refusal from the server, with its status, so a caller can tell "this
  *  changed under you" (409) from "this went wrong". */
 export class HttpError extends Error {
-  constructor(message: string, readonly status: number) {
+  /** The parsed JSON body of the refusal, or null when it was not JSON. A
+   *  409 carries the state the request was refused against, which the caller
+   *  needs in order to say what moved. */
+  readonly body: unknown
+  constructor(message: string, readonly status: number, body: unknown = null) {
     super(message)
+    this.body = body
   }
 }
 
@@ -76,15 +83,66 @@ export async function json<T>(input: string, init?: RequestInit): Promise<T> {
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   })
   if (!res.ok) {
-    let detail = res.statusText
+    let body: unknown = null
     try {
-      detail = (await res.json()).detail ?? detail
+      body = await res.json()
     } catch {
       /* the body was not JSON; the status line will do */
     }
-    throw new HttpError(detail, res.status)
+    throw new HttpError(detailOf(body) ?? res.statusText, res.status, body)
   }
   return res.json() as Promise<T>
+}
+
+/** FastAPI's `detail`, when it is a sentence. A structured detail (a 422's
+ *  list, a 409's model) is left to the caller, which reads `HttpError.body`. */
+function detailOf(body: unknown): string | null {
+  if (typeof body !== 'object' || body === null || !('detail' in body)) return null
+  const detail = (body as { detail: unknown }).detail
+  if (typeof detail === 'string') return detail
+  if (typeof detail === 'object' && detail !== null && 'detail' in detail) {
+    const inner = (detail as { detail: unknown }).detail
+    if (typeof inner === 'string') return inner
+  }
+  return null
+}
+
+// -- typed routes, read off the OpenAPI schema --------------------------------
+
+type HttpMethod = 'get' | 'post' | 'put' | 'delete'
+
+/** The paths in `schema.ts` that define an operation for `M`. */
+export type PathsWith<M extends HttpMethod> = {
+  [P in keyof paths]: paths[P] extends { [K in M]: object } ? P : never
+}[keyof paths]
+
+type OperationOf<P extends keyof paths, M extends HttpMethod> = paths[P] extends { [K in M]: infer O } ? O : never
+
+/** The JSON body an operation takes. */
+export type RequestBodyOf<P extends keyof paths, M extends HttpMethod> =
+  OperationOf<P, M> extends { requestBody: { content: { 'application/json': infer B } } } ? B : never
+
+/** The JSON an operation answers with on success. */
+export type ResponseOf<P extends keyof paths, M extends HttpMethod> =
+  OperationOf<P, M> extends { responses: { 200: { content: { 'application/json': infer R } } } } ? R : never
+
+/** GET a schema route. The path is checked against `schema.ts`, and so is
+ *  the shape of the answer. */
+export function getRoute<P extends PathsWith<'get'>>(path: P, init?: RequestInit): Promise<ResponseOf<P, 'get'>> {
+  return json<ResponseOf<P, 'get'>>(path, init)
+}
+
+/** POST to a schema route. A route that declares a body requires one of
+ *  exactly that shape; a route that declares none takes none. */
+export function postRoute<P extends PathsWith<'post'>>(
+  path: P,
+  ...body: [RequestBodyOf<P, 'post'>] extends [never] ? [] : [RequestBodyOf<P, 'post'>]
+): Promise<ResponseOf<P, 'post'>> {
+  const [payload] = body
+  return json<ResponseOf<P, 'post'>>(path, {
+    method: 'POST',
+    ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+  })
 }
 
 /** `?a=1&b=2`, skipping anything undefined, null or false. */

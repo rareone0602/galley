@@ -45,7 +45,7 @@ export function configure(on: boolean): void {
 export function record(kind: string, detail?: Detail): void {
   if (!enabled) return
   try {
-    queue.push({ kind, at: Date.now() / 1000, detail })
+    queue.push(detail === undefined ? { kind, at: Date.now() / 1000 } : { kind, at: Date.now() / 1000, detail })
     if (queue.length >= MAX_QUEUE) void flush()
     else schedule()
   } catch {

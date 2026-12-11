@@ -38,7 +38,7 @@ function projectPath(base: string, href: string): string | null {
   }
   const from = href.startsWith('/') ? href.slice(1) : base ? `${base}/${href}` : href
   const out: string[] = []
-  for (const part of from.split('?')[0].split('#')[0].split('/')) {
+  for (const part of (from.split('?')[0] ?? '').split('#')[0]?.split('/') ?? []) {
     if (!part || part === '.') continue
     if (part === '..') {
       if (out.length === 0) return null
@@ -59,7 +59,7 @@ export default function Markdown({
   path: string
   onOpenFile?: (path: string) => void
 }) {
-  const ctx: Ctx = { base: path.split('/').slice(0, -1).join('/'), onOpenFile }
+  const ctx: Ctx = { base: path.split('/').slice(0, -1).join('/'), ...(onOpenFile ? { onOpenFile } : {}) }
   return <div className="md">{blocks(marked.lexer(text), ctx)}</div>
 }
 

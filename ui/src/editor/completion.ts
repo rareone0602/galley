@@ -95,14 +95,9 @@ const KEY_CHARS = /^[^{},\s]*$/
 const NAME_CHARS = /^[A-Za-z*]*$/
 const COMMAND_CHARS = /^\\[A-Za-z]*$/
 
-export type LatexCompletionOptions = {
-  /** Complete against a session's checkout instead of the main worktree. */
-  sessionId?: string
-}
-
 /** LaTeX completion for the editor: citations, labels, macros, environments. */
-export function latexCompletion(options: LatexCompletionOptions = {}): Extension {
-  const index = indexHolder(options.sessionId)
+export function latexCompletion(): Extension {
+  const index = indexHolder()
   /* Built once, deliberately. CodeMirror tells one completion source from
    * another by identity, so handing back a fresh function each time it asks
    * makes every update look like a new source: the query it already had in
@@ -120,7 +115,7 @@ export function latexCompletion(options: LatexCompletionOptions = {}): Extension
 }
 
 /** The one copy of the index this editor holds, and when it was last read. */
-function indexHolder(sessionId: string | undefined) {
+function indexHolder() {
   let current: ProjectIndex | null = null
   let fetchedAt = 0
   let editedAt = 0
@@ -137,7 +132,7 @@ function indexHolder(sessionId: string | undefined) {
       if (current && !stale()) return Promise.resolve(current)
       if (!inflight) {
         inflight = projectApi
-          .projectIndex(sessionId)
+          .projectIndex()
           .then((fresh) => (current = fresh))
           // Keep whatever we already had and wait out the usual interval. An
           // editor that cannot complete is a nuisance; one that retries the
@@ -219,13 +214,18 @@ export function completionKind(option: Completion): string | undefined {
 
 // -- turning the index into what the list shows -------------------------------
 
+/** A completion's detail, left off entirely when there is nothing to say. */
+function optionalDetail(detail: string): { detail?: string } {
+  return detail ? { detail } : {}
+}
+
 function citationOption(entry: ProjectCitation): Completion {
   const who = [shortAuthor(entry.author), entry.year].filter(Boolean).join(' ')
   const title = clip(entry.title ?? '', TITLE_LIMIT)
   const full = [entry.author, entry.title].filter(Boolean).join(' — ')
   return {
     label: entry.key,
-    detail: clip([who, title].filter(Boolean).join(' · '), DETAIL_LIMIT) || undefined,
+    ...optionalDetail(clip([who, title].filter(Boolean).join(' · '), DETAIL_LIMIT)),
     info: [full, `${entry.file}:${entry.line}`].filter(Boolean).join('  ·  '),
     type: 'variable',
   }
@@ -235,7 +235,7 @@ function labelOption(entry: ProjectLabel): Completion {
   const detail = [entry.kind, entry.context].filter(Boolean).join(' · ')
   return {
     label: entry.key,
-    detail: clip(detail, DETAIL_LIMIT) || undefined,
+    ...optionalDetail(clip(detail, DETAIL_LIMIT)),
     info: `${entry.file}:${entry.line}`,
     type: 'constant',
   }
@@ -307,7 +307,7 @@ function commandOption(
 /** The surname you would write in prose, from a BibTeX author field. */
 function shortAuthor(author: string | null): string {
   if (!author) return ''
-  const first = author.split(/\s+and\s+/)[0].trim()
+  const first = (author.split(/\s+and\s+/)[0] ?? '').trim()
   const surname = first.includes(',')
     ? first.slice(0, first.indexOf(','))
     : (first.split(/\s+/).pop() ?? first)
