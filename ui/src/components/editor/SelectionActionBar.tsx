@@ -189,7 +189,9 @@ export default function SelectionActionBar({
   }
 
   const pieces = useMemo(
-    () => (state.phase === 'proposal' ? wordDiff(state.patch.original.trim(), state.patch.proposed.trim()) : null),
+    // Untrimmed: the diff shows exactly the text Accept writes, leading and
+    // trailing whitespace included.
+    () => (state.phase === 'proposal' ? wordDiff(state.patch.original, state.patch.proposed) : null),
     [state],
   )
 
@@ -201,7 +203,7 @@ export default function SelectionActionBar({
   if (state.phase === 'proposal') {
     const { patch, response } = state
     const label = ACTION_INFO[response.action].label
-    const unchanged = patch.original.trim() === patch.proposed.trim()
+    const unchanged = patch.original === patch.proposed
     const deltas = patch.semantic_deltas
     /* Offsets into the original and the proposal, advanced piece by piece,
      * so each piece knows which rings fall inside it. */

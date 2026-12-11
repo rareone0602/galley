@@ -115,7 +115,7 @@ export default function PdfPane({
   }
 
   function stopPolling() {
-    if (poll.current) window.clearInterval(poll.current)
+    if (poll.current) window.clearTimeout(poll.current)
     poll.current = null
   }
   useEffect(
@@ -187,6 +187,10 @@ export default function PdfPane({
 
     const lost = (phase: 'start' | 'poll', e: unknown) => {
       if (mine !== generation.current) return
+      // Nothing this run asked for counts after this: a late answer saying
+      // "running" must not bring back a build nobody is watching.
+      generation.current++
+      stopPolling()
       record('error.shown', { where: 'pdf', reason: 'build' })
       setWork((prev) => (prev?.state === 'running' ? null : prev))
       setUnreached({ phase, message: e instanceof Error ? e.message : String(e) })
@@ -203,22 +207,22 @@ export default function PdfPane({
       setKicking(false)
       setWork(first)
       if (first.state !== 'running') return settle(first)
-      const id = window.setInterval(async () => {
-        if (mine !== generation.current) return window.clearInterval(id)
+      /* One poll at a time: the next is scheduled only once the last has
+       * answered, so a slow answer can never land after a newer one. */
+      const step = async () => {
+        poll.current = null
+        if (mine !== generation.current) return
         try {
           const next = await check()
-          if (mine !== generation.current) return window.clearInterval(id)
+          if (mine !== generation.current) return
           setWork(next)
-          if (next.state !== 'running') {
-            window.clearInterval(id)
-            settle(next)
-          }
+          if (next.state !== 'running') return settle(next)
+          poll.current = window.setTimeout(() => void step(), 2000)
         } catch (e) {
-          window.clearInterval(id)
           lost('poll', e)
         }
-      }, 2000)
-      poll.current = id
+      }
+      poll.current = window.setTimeout(() => void step(), 2000)
     } catch (e) {
       if (mine === generation.current) setKicking(false)
       lost('start', e)
