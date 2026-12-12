@@ -11,7 +11,6 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ValidationError
 
 from ..config import child_env
-from ..loopback import local_origin
 from ..services.terminal import TerminalInfo, TooManyShells
 from .deps import Deps
 
@@ -47,7 +46,8 @@ def register(app: FastAPI, deps: Deps) -> None:
         `{"ended": true}` to it when the shell has gone. Closing the socket
         only stops watching: the shell runs on.
         """
-        if not local_origin(ws.headers):
+        protocol = getattr(ws.state, "terminal_protocol", None)
+        if not protocol:
             # Closing before accepting answers the handshake with 403.
             await ws.close(code=REFUSED)
             return
@@ -60,7 +60,7 @@ def register(app: FastAPI, deps: Deps) -> None:
             except (ValueError, TooManyShells):
                 await ws.close(code=REFUSED)
                 return
-        await ws.accept()
+        await ws.accept(subprotocol=protocol)
         feed = shell.attach()
         shell.fit(cols, rows)
 

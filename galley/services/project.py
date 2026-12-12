@@ -18,6 +18,7 @@ completion list surprises you, it can be checked in a second.
 
 from __future__ import annotations
 
+import os
 import re
 import time
 import unicodedata
@@ -25,7 +26,7 @@ from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import files
+from . import files, source
 
 # Where each kind of definition lives. Macros are as often in a project's own
 # package as in its prose — this paper keeps every name it has invented in
@@ -172,7 +173,8 @@ def _stamp(repo: Path, sources: list[str]) -> tuple[tuple[str, int, int], ...]:
     out: list[tuple[str, int, int]] = []
     for rel in sources:
         try:
-            info = files.editable_path(repo, rel).stat()
+            with source.open_source(repo, rel) as handle:
+                info = os.fstat(handle.fileno())
             out.append((rel, info.st_mtime_ns, info.st_size))
         except (OSError, ValueError):
             # Listed by git but not on disk: a deleted file you have not
@@ -191,7 +193,8 @@ def _build(repo: Path, sources: list[str]) -> ProjectIndex:
     for rel in sources:
         suffix = Path(rel).suffix.lower()
         try:
-            text = files.editable_path(repo, rel).read_text(errors="replace")
+            with source.open_source(repo, rel) as handle:
+                text = handle.read().decode("utf-8", errors="replace")
         except (OSError, ValueError):
             continue
         read += 1

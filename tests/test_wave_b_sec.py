@@ -11,13 +11,125 @@ import sys
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from galley import config as settings, hub
+from galley import config as settings, hub, loopback
+from galley.__main__ import _stop_hub
 from galley.app import create_app
 from galley.services import files, git, latex, project, worktree
+
+
+@pytest.mark.parametrize("options", [
+    ("--literal-pathspecs",), ("-c", "color.ui=false", "--literal-pathspecs", "-C", "."),
+    ("--no-pager", "--namespace=testing", "-c", "color.ui=false", "--literal-pathspecs"),
+])
+def test_global_options_cannot_skip_checkout_verification(paper_repo, options):
+    nested = paper_repo / "nested"
+    nested.mkdir()
+    (nested / "note").write_text("private")
+    with pytest.raises(git.GitError, match="expected Git worktree"):
+        git.run(nested, *options, "add", "--", "note")
+    assert not git.run(paper_repo, "diff", "--cached", "--name-only")
+
+
+def test_git_verifies_effective_checkout_after_global_C(paper_repo, code_mirror):
+    (code_mirror / "note").write_text("private")
+    with pytest.raises(git.GitError, match="expected Git worktree"):
+        git.run(paper_repo, "-C", str(code_mirror), "add", "--", "note")
+    assert not git.run(code_mirror, "diff", "--cached", "--name-only")
+
+
+@pytest.mark.parametrize("rel", [".", "./main.tex", "main.tex/", "other/../main.tex", "other//new",
+                                 "/main.tex", "main.tex", "other", "absent"])
+def test_commit_rejects_non_files_before_staging_any_selection(client, paper_repo, rel):
+    (paper_repo / "main.tex").unlink()
+    for directory in ("other", "main.tex"):
+        (paper_repo / directory).mkdir()
+        (paper_repo / directory / "new").write_text("private")
+    (paper_repo / "valid").write_text("yes")
+    head = git.head_sha(paper_repo)
+    res = client.post("/api/git/commit", json={"message": "explicit", "paths": ["valid", rel]})
+    assert res.status_code == 400
+    assert git.head_sha(paper_repo) == head
+    assert not git.run(paper_repo, "diff", "--cached", "--name-only")
+
+
+def test_missing_index_prefix_cannot_select_deletions(paper_repo):
+    (paper_repo / "sub").mkdir()
+    (paper_repo / "sub/doc").write_text("keep")
+    git.commit(paper_repo, "doc", ["sub/doc"])
+    shutil.rmtree(paper_repo / "sub")
+    with pytest.raises(git.GitError):
+        git.commit(paper_repo, "delete", ["sub"])
+    assert not git.run(paper_repo, "diff", "--cached", "--name-only")
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_commit_allows_an_exact_tracked_deletion(client, paper_repo, staged):
+    (paper_repo / "main.tex").unlink()
+    if staged:
+        git.run(paper_repo, "add", "--", "main.tex")
+    res = client.post("/api/git/commit", json={"message": "deleted", "paths": ["main.tex"]})
+    assert res.status_code == 200, res.text
+    assert git.show(paper_repo, "HEAD", "main.tex") == ""
+
+
+@pytest.mark.parametrize("operation", ["index", "count"])
+@pytest.mark.parametrize("swap", ["parent", "leaf"])
+def test_pinned_read_rejects_symlink_swap_after_validation(paper_repo, tmp_path, monkeypatch, operation, swap):
+    section = paper_repo / "section"
+    section.mkdir()
+    (section / "new.tex").write_text("ordinary")
+    (tmp_path / "new.tex").write_text("\\label{private}\n" * 5)
+    original = files.editable_path
+    swapped = False
+
+    def race(repo, rel):
+        nonlocal swapped
+        path = original(repo, rel)
+        if rel == "section/new.tex" and not swapped:
+            swapped = True
+            if swap == "parent":
+                section.rename(tmp_path / "moved")
+                section.symlink_to(tmp_path)
+            else:
+                path.unlink()
+                path.symlink_to(tmp_path / "new.tex")
+        return path
+
+    monkeypatch.setattr(files, "editable_path", race)
+    if operation == "index":
+        assert not project._build(paper_repo, ["section/new.tex"]).labels
+    else:
+        assert git.changed_against(paper_repo, "HEAD") == []
+    assert swapped
+
+
+@pytest.mark.parametrize("seen,changed", [("a\n", b"a\r\n"), ("\ufffd", b"\xff")])
+def test_if_match_rejects_lossy_byte_equivalence(client, paper_repo, seen, changed):
+    path = paper_repo / "main.tex"
+    path.write_bytes(seen.encode())
+    fingerprint = client.get("/api/file?path=main.tex").json()["fingerprint"]
+    path.write_bytes(changed)
+    result = client.put("/api/files/main.tex", json={"content": "replacement", "if_match": fingerprint})
+    assert result.status_code == 409
+    assert path.read_bytes() == changed
+
+
+def test_numstat_preserves_tabs_and_carriage_returns_in_committed_names(paper_repo, git_helper):
+    name = "one\ttwo\rthree.tex"
+    (paper_repo / name).write_text("a\nb\n")
+    git_helper(paper_repo, "add", "--", name)
+    git_helper(paper_repo, "commit", "-qm", "new")
+    expected = [{"path": name, "added": 2, "removed": 0, "binary": False}]
+    assert git.changed_files(paper_repo, "HEAD~", "HEAD") == expected
+    assert git.changed_against(paper_repo, "HEAD~") == expected
+    renamed = "a\tb.tex"
+    git_helper(paper_repo, "mv", name, renamed)
+    assert git.changed_against(paper_repo, "HEAD")[0]["path"] == renamed
 
 
 def test_index_and_untracked_counts_do_not_follow_external_links(tmp_path, paper_repo):
@@ -242,6 +354,137 @@ def _compile(client, branch=None):
     pytest.fail("the build did not settle")
 
 
+@pytest.mark.parametrize("review", [False, True])
+def test_build_store_refuses_symlink_above_branch_directory(
+    client, config, paper_repo, tmp_path, git_helper, review,
+):
+    git_helper(paper_repo, "branch", "draft")
+    deps = client.app.state.deps
+    store = deps.build_store(deps.source_for("draft"), review)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    store.directory.parent.symlink_to(outside)
+    pdf = store.generations / "build-12345678" / store.legacy_pdf.name
+    pdf.parent.mkdir(parents=True)
+    pdf.write_bytes(b"private")
+    store.manifest.write_text(json.dumps({"pdf": str(pdf.relative_to(store.directory)), "ok": True}))
+    assert client.get("/api/pdf", params={"branch": "draft", "review": review}).status_code == 404
+    assert store.read().pdf is None
+    if not review:
+        assert _compile(client, "draft")["state"] == "failed"
+        assert list(store.generations.iterdir()) == [pdf.parent]
+
+
+def test_pdf_response_pins_file_after_manifest_validation(client, config, tmp_path, monkeypatch):
+    import galley.routes.build as routes
+
+    build = config.paths.state_dir / "build"
+    name = "generations/build-12345678/main.pdf"
+    pdf = build / name
+    pdf.parent.mkdir(parents=True)
+    pdf.write_bytes(b"real PDF")
+    (build / "last-build.json").write_text(json.dumps({"pdf": name, "ok": True}))
+    partial = client.get("/api/pdf", headers={"Range": "bytes=0-3"})
+    assert partial.status_code == 206 and partial.content == b"real"
+    outside = tmp_path / "other"
+    (outside / name).parent.mkdir(parents=True)
+    (outside / name).write_bytes(b"private")
+
+    def swap(path):
+        build.rename(tmp_path / "old")
+        build.symlink_to(outside)
+        return files.open_regular(path)
+
+    monkeypatch.setattr(routes, "open_regular", swap)
+    assert client.get("/api/pdf").status_code == 404
+    assert build.is_symlink()
+
+
+@pytest.mark.parametrize("case", ["legacy", "old-version", "no-recorder", "empty-recorder"])
+def test_build_without_current_dependency_metadata_is_stale(client, config, monkeypatch, case):
+    def compile(tree, main, outdir):
+        pdf = outdir / "main.pdf"
+        pdf.write_bytes(b"last good")
+        if case != "no-recorder":
+            (outdir / "main.fls").write_text("" if case == "empty-recorder" else "INPUT main.tex\n")
+        return latex.CompileResult(True, pdf, [], "")
+
+    monkeypatch.setattr(latex, "compile_pdf", compile)
+    status = _compile(client)
+    assert status["ok"]
+    if case in ("legacy", "old-version"):
+        assert not status["stale"]
+        manifest = config.paths.state_dir / "build/last-build.json"
+        data = json.loads(manifest.read_text())
+        if case == "legacy":
+            del data["dependencies"]
+            data["inputs"] = {}
+        else:
+            data["dependencies"]["version"] = 0
+        manifest.write_text(json.dumps(data))
+    assert client.get("/api/build/status").json()["stale"]
+    pdf = client.get("/api/pdf")
+    assert pdf.content == b"last good" and pdf.headers["x-galley-pdf-stale"] == "true"
+
+
+def test_detached_generation_rechecks_snapshot_and_absolute_paper_inputs(
+    client, config, paper_repo, git_helper, monkeypatch,
+):
+    data = paper_repo / "results.csv"
+    data.write_text("proposal")
+    git_helper(paper_repo, "add", "results.csv")
+    git_helper(paper_repo, "commit", "-qm", "branch data")
+    git_helper(paper_repo, "branch", "draft")
+    data.write_text("accepted")
+
+    def compile(tree, main, outdir):
+        assert (tree / data.name).read_text() == "proposal"
+        (outdir / "main.fls").write_text(f"INPUT main.tex\nINPUT results.csv\nINPUT {data}\n")
+        pdf = outdir / "main.pdf"
+        pdf.write_bytes(b"good")
+        return latex.CompileResult(True, pdf, [], "")
+
+    monkeypatch.setattr(latex, "compile_pdf", compile)
+    status = _compile(client, "draft")
+    assert status["ok"] and not status["stale"]
+    root = next((config.paths.state_dir / "checkouts").iterdir())
+    with TestClient(create_app(config), base_url="http://127.0.0.1") as again:
+        for path in (root / data.name, data):
+            original = path.read_bytes()
+            assert not again.get("/api/build/status?branch=draft").json()["stale"]
+            path.write_text("edited")
+            stale = again.get("/api/build/status?branch=draft").json()
+            assert stale["stale"] and stale["source_rev"] != status["pdf_rev"]
+            path.write_bytes(original)
+
+
+@pytest.mark.parametrize("case", ["local", "external", "mid-build"])
+def test_absolute_input_must_be_a_checkout_dependency(client, paper_repo, tmp_path, monkeypatch, case):
+    data = (tmp_path if case == "external" else paper_repo) / "numbers.csv"
+    data.write_text("one")
+
+    def compile(tree, main, outdir):
+        (outdir / "main.fls").write_text(f"INPUT main.tex\nINPUT {data}\n")
+        if case == "mid-build":
+            data.write_text("changed")
+        pdf = outdir / "main.pdf"
+        pdf.write_bytes(b"paper")
+        return latex.CompileResult(True, pdf, [], "")
+
+    monkeypatch.setattr(latex, "compile_pdf", compile)
+    status = _compile(client)
+    if case == "mid-build":
+        assert status["stale"] and not status["ok"] and status["pdf"] is None
+        assert status["problems"][0]["kind"] == "source_changed"
+    elif case == "external":
+        assert status["stale"] and not status["ok"] and status["pdf"] is None
+        assert "outside" in status["error"]
+    else:
+        assert status["ok"] and not status["stale"]
+        data.write_text("two")
+        assert client.get("/api/pdf").headers["x-galley-pdf-stale"] == "true"
+
+
 @pytest.mark.parametrize("branch", [None, "draft"])
 def test_recorded_inputs_checked_before_publication_and_after_restart(
     config, client, paper_repo, tmp_path, monkeypatch, git_helper, branch,
@@ -326,7 +569,63 @@ def test_browser_requires_matching_origin_session_and_csrf_header(config, paper_
         assert first.post(url, content=data, headers=headers).status_code == 200
         assert (paper_repo / "test.csv").read_bytes() == data
         dev = {**headers, "Origin": "http://localhost:5173"}
-        assert first.delete("/api/files/test.csv", headers=dev).status_code == 200
+        assert first.delete("/api/files/test.csv", headers=dev).status_code == 403
+    with TestClient(create_app(config, dev_mode=True), base_url=base) as development:
+        dev["X-Galley-CSRF"] = development.get("/api/csrf").json()["token"]
+        assert development.delete("/api/files/test.csv", headers=dev).status_code == 200
+
+
+@pytest.mark.parametrize("proxy", [False, True])
+def test_terminal_requires_single_use_session_ticket_before_opening(
+    config, tmp_path, paper_repo, monkeypatch, proxy,
+):
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    server = hub.Hub([], data=tmp_path / "data")
+    project = server._project(paper_repo)
+    prefix = f"/p/{project.slug}" if proxy else ""
+    app = hub.create_app(server) if proxy else create_app(config)
+    base = "http://127.0.0.1:8124"
+    path = prefix + "/api/terminal"
+    url = "ws://127.0.0.1:8124" + path + "?id=session"
+    origin = {"origin": base}
+
+    def refused(client, ticket=None, target=url):
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect(target, headers=origin.copy(), subprotocols=[ticket] if ticket else []):
+                pytest.fail("unauthorized terminal")
+        assert closed.value.code == 1008
+
+    with TestClient(app, base_url=base) as client:
+        assert client.post(path + "/ticket").status_code == 403
+        token = client.get(prefix + "/api/csrf").json()["token"]
+        assert client.post(path + "/ticket", headers=origin).status_code == 403
+        headers = {**origin, "X-Galley-CSRF": token}
+        assert client.post(path + "/ticket", headers={**headers, "origin": "http://localhost:5173"}).status_code == 403
+
+        def issue():
+            response = client.post(path + "/ticket", headers=headers)
+            assert response.headers["cache-control"] == "no-store"
+            return response.json()["ticket"]
+
+        refused(client)
+        refused(client, "made-up")
+        with monkeypatch.context() as scoped:
+            scoped.setattr(loopback, "TICKET_LIFETIME", -1)
+            refused(client, issue())
+        other = TestClient(app, base_url=base)
+        other.get(prefix + "/api/csrf")
+        refused(other, issue())
+        if proxy:
+            refused(client, issue(), url.replace(project.slug, "other"))
+            assert project.pid is None
+        else:
+            assert not app.state.deps.terminals.listing()
+        ticket = issue()
+        with client.websocket_connect(url, headers=origin.copy(), subprotocols=[ticket]) as ws:
+            assert ws.accepted_subprotocol == ticket
+            refused(client, ticket)
+            ws.send_text(json.dumps({"end": True}))
+        refused(client, ticket)
 
 
 def test_hub_checks_origin_before_start_and_forwards_raw_path_once(tmp_path, paper_repo):
@@ -390,6 +689,60 @@ def test_reloaded_hub_refuses_stale_or_missing_identity(tmp_path, paper_repo, mo
         assert [call[1] for call in called] == [signal.SIGTERM]
     finally:
         server.stop(str(paper_repo))
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+def test_hub_stop_checks_full_identity_after_pinning_pid(tmp_path, monkeypatch):
+    pidfile = tmp_path / "hub.pid"
+    argv = [sys.executable, "-m", "galley", "hub", "--socket", "/tmp/test.sock"]
+    expected = hub.ProcessIdentity(pid=123, start_ticks=456, executable=sys.executable, argv=argv)
+    pidfile.write_text(expected.model_dump_json())
+    events = []
+    monkeypatch.setattr(os, "pidfd_open", lambda pid: events.append(("pin", pid)) or 987)
+    original_close = os.close
+    monkeypatch.setattr(os, "close", lambda fd: events.append(("close", fd)) if fd == 987 else original_close(fd))
+    monkeypatch.setattr(os, "kill", lambda *args: pytest.fail("must use the pinned descriptor"))
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda *args: events.append(("signal", *args)))
+    for change in ({"start_ticks": 457}, {"executable": "/other"}, {"argv": argv + ["--port", "9999"]}):
+        monkeypatch.setattr(hub, "process_identity", lambda pid: expected.model_copy(update=change))
+        assert _stop_hub(pidfile) is None
+        assert events == [("pin", 123), ("close", 987)]
+        events.clear()
+    monkeypatch.setattr(hub, "process_identity", lambda pid: events.append(("inspect", pid)) or expected)
+    assert _stop_hub(pidfile) == 123
+    assert events == [("pin", 123), ("inspect", 123), ("signal", 987, signal.SIGTERM), ("close", 987)]
+    events.clear()
+    pidfile.write_text("123")
+    assert _stop_hub(pidfile) is None
+    impostor = expected.model_copy(update={"argv": [sys.executable, "-c", "print('galley hub')"]})
+    pidfile.write_text(impostor.model_dump_json())
+    monkeypatch.setattr(hub, "process_identity", lambda pid: impostor)
+    assert _stop_hub(pidfile) is None and not events
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+def test_private_hub_records_its_own_identity_and_stops(tmp_path):
+    data = tmp_path / "data"
+    sock = tmp_path / "hub.sock"
+    env = {**settings.child_env(), hub.HOME_ENV_VAR: str(data)}
+    argv = [sys.executable, "-m", "galley", "hub", "--socket", str(sock), "--root", str(tmp_path)]
+    proc = subprocess.Popen(argv, env=env)
+    try:
+        deadline = time.monotonic() + 10
+        while not hub.answers(sock, "/hub/repos"):
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        pidfile = data / "hub.pid"
+        record = hub.ProcessIdentity.model_validate_json(pidfile.read_bytes())
+        assert record.pid == proc.pid and record.argv == argv and record == hub.process_identity(proc.pid)
+        stopped = subprocess.run([*argv[:4], "--stop"], env=env, check=True, capture_output=True, text=True)
+        assert f"stopped {proc.pid}" in stopped.stdout
+        proc.wait(timeout=5)
+        assert not pidfile.exists()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
 
 
 def _sleeping_tool(tmp_path, monkeypatch, name):
@@ -459,6 +812,51 @@ def test_cancelling_background_compile_reaps_group_before_discarding_generation(
         time.sleep(0.02)
     assert not list(generations.iterdir())
     assert slot.state == "failed" and slot.error == "build cancelled"
+
+
+def _start_sleeping_build(client, stamp):
+    assert client.post("/api/compile", json={}).status_code == 200
+    deadline = time.monotonic() + 5
+    while not stamp.is_file() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert stamp.is_file()
+
+
+def _assert_reaped_at_shutdown(stamp):
+    leader, group, helper = map(int, stamp.read_text().split())
+    assert group == leader
+    assert not Path(f"/proc/{leader}").exists() and not Path(f"/proc/{helper}").exists()
+    with pytest.raises(ProcessLookupError):
+        os.killpg(group, 0)
+
+
+def test_server_shutdown_joins_build_worker_before_lifespan_returns(config, tmp_path, monkeypatch):
+    stamp = _sleeping_tool(tmp_path, monkeypatch, "latexmk")
+    with TestClient(create_app(config), base_url="http://127.0.0.1") as client:
+        _start_sleeping_build(client, stamp)
+        slot = client.app.state.work.state("compile:accepted")
+    assert slot.state == "failed" and slot.error == "build cancelled" and slot.task.done()
+    _assert_reaped_at_shutdown(stamp)
+    assert not list((config.paths.state_dir / "build/generations").iterdir())
+
+
+@pytest.mark.parametrize("reload_registry", [False, True])
+def test_hub_project_stop_waits_for_isolated_compiler_group(
+    paper_repo, tmp_path, monkeypatch, reload_registry,
+):
+    stamp = _sleeping_tool(tmp_path, monkeypatch, "latexmk")
+    server = hub.Hub([], data=tmp_path / "hub")
+    try:
+        project = server.open(str(paper_repo))
+        proc = project.process
+        with httpx.Client(transport=httpx.HTTPTransport(uds=str(project.socket)), base_url="http://localhost") as client:
+            _start_sleeping_build(client, stamp)
+        owner = hub.Hub([], data=server.data) if reload_registry else server
+        owner.stop(str(paper_repo))
+        _assert_reaped_at_shutdown(stamp)
+        assert proc.wait(timeout=2) != -signal.SIGKILL
+    finally:
+        server.shutdown()
 
 
 @pytest.mark.skipif(not all(map(shutil.which, ("latexmk", "latexdiff"))), reason="requires latexmk and latexdiff")

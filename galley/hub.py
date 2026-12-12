@@ -45,7 +45,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 
 from .config import CONFIG_NAME, child_env
-from .loopback import CSRF_HEADER, LoopbackOnly, local_origin
+from .loopback import CSRF_HEADER, LoopbackOnly
 from .services import git
 
 #: Where the hub keeps generated configs, project state, logs and the registry.
@@ -279,8 +279,14 @@ def address() -> str:
         return socket.gethostname()
 
 
-def _identity(pid: int, config: Path, sock: Path) -> tuple[int, str] | None:
-    """Only a Galley launched for this exact config and socket can match."""
+class ProcessIdentity(BaseModel):
+    pid: int
+    start_ticks: int
+    executable: str
+    argv: list[str]
+
+
+def process_identity(pid: int) -> ProcessIdentity | None:
     if pid <= 1:
         return None
     proc = Path("/proc") / str(pid)
@@ -289,11 +295,18 @@ def _identity(pid: int, config: Path, sock: Path) -> tuple[int, str] | None:
         fields = (proc / "stat").read_bytes().rpartition(b") ")[2].split()
         start = int(fields[19])  # field 22
         executable = str((proc / "exe").readlink())
-        args = (proc / "cmdline").read_bytes().split(b"\0")[1:]
-        if args == [b"-m", b"galley", b"--config", os.fsencode(config), b"--uds", os.fsencode(sock), b""]:
-            return start, executable
+        args = (proc / "cmdline").read_bytes().removesuffix(b"\0").split(b"\0")
+        return ProcessIdentity(pid=pid, start_ticks=start, executable=executable, argv=list(map(os.fsdecode, args)))
     except (OSError, ValueError, IndexError):
         pass
+    return None
+
+
+def _identity(pid: int, config: Path, sock: Path) -> tuple[int, str] | None:
+    """Only a Galley launched for this exact config and socket can match."""
+    process = process_identity(pid)
+    if process and process.argv[1:] == ["-m", "galley", "--config", str(config), "--uds", str(sock)]:
+        return process.start_ticks, process.executable
     return None
 
 
@@ -353,6 +366,7 @@ class Hub:
         self._lock = threading.Lock()
         self._scanned: tuple[float, list[Path]] = (0.0, [])
         self.projects: dict[str, Project] = self._load()
+        self.pid_record: bytes | None = None
 
     # -- the registry ------------------------------------------------------
 
@@ -499,11 +513,9 @@ class Hub:
             # poll and wait, and reaps promptly on graceful shutdown.
             if proc.pid == pid and proc.poll() is None:
                 proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+                # Lifespan shutdown cancels and joins each build. Killing
+                # the server mid-cleanup would orphan its isolated sessions.
+                proc.wait()
         elif pid is not None and pid > 1 and project.start_ticks and project.executable:
             self._stop_registered(project, pid)
         project.process = None
@@ -523,12 +535,8 @@ class Hub:
                 if _identity(pid, project.config, project.socket) != expected:
                     return
                 signal.pidfd_send_signal(fd, signal.SIGTERM)
-                for _ in range(50):
-                    if _identity(pid, project.config, project.socket) != expected:
-                        return
+                while _identity(pid, project.config, project.socket) == expected:
                     time.sleep(0.1)
-                if _identity(pid, project.config, project.socket) == expected:
-                    signal.pidfd_send_signal(fd, signal.SIGKILL)
             finally:
                 os.close(fd)
 
@@ -537,6 +545,15 @@ class Hub:
             with contextlib.suppress(Exception):
                 self._kill(project)
         self._save()
+        # Uvicorn can re-raise SIGTERM after lifespan shutdown, before the
+        # CLI's finally block gets control.
+        self.clear_pidfile()
+
+    def clear_pidfile(self) -> None:
+        path = self.data / "hub.pid"
+        with contextlib.suppress(OSError):
+            if self.pid_record is not None and path.read_bytes() == self.pid_record:
+                path.unlink()
 
 
 def create_app(hub: Hub) -> FastAPI:
@@ -700,7 +717,8 @@ def create_app(hub: Hub) -> FastAPI:
         from websockets.asyncio.client import unix_connect
         from websockets.exceptions import ConnectionClosed
 
-        if not local_origin(ws.headers):
+        protocol = getattr(ws.state, "terminal_protocol", None)
+        if not protocol:
             await ws.close(code=1008)
             return
         try:
@@ -710,10 +728,24 @@ def create_app(hub: Hub) -> FastAPI:
             await ws.close(code=1008)
             return
         try:
+            # The browser ticket was consumed before starting this project.
+            # Use an independent one-shot session on the private socket so
+            # concurrent handshakes cannot overwrite each other's cookies.
+            async with httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(uds=str(sock)), base_url="http://localhost",
+            ) as session:
+                bootstrap = await session.get("/api/csrf")
+                token = bootstrap.raise_for_status().json()["token"]
+                issued = await session.post(
+                    "/api/terminal/ticket", headers={"Origin": "http://localhost", CSRF_HEADER: token},
+                )
+                ticket = issued.raise_for_status().json()["ticket"]
+                cookie = session.build_request("GET", "/api/terminal").headers["cookie"]
             upstream = await unix_connect(
                 str(sock),
                 f"ws://localhost{target}",
-                # This end checked the page's origin; the far end checks ours.
+                additional_headers={"Cookie": cookie},
+                subprotocols=[ticket],
                 origin="http://localhost",
                 compression=None,
                 max_size=None,
@@ -721,7 +753,7 @@ def create_app(hub: Hub) -> FastAPI:
         except Exception:  # noqa: BLE001 - any refusal ends the same way
             await ws.close(code=1011)
             return
-        await ws.accept()
+        await ws.accept(subprotocol=protocol)
 
         async def down() -> None:
             with contextlib.suppress(ConnectionClosed, RuntimeError, WebSocketDisconnect):

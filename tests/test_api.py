@@ -316,7 +316,7 @@ def test_a_guarded_write_can_be_followed_by_another(client, paper_repo) -> None:
     assert (paper_repo / "main.tex").read_text() == "two\n"
 
 
-def test_a_crlf_file_matches_the_fingerprint_either_reader_was_given(client, paper_repo) -> None:
+def test_a_crlf_file_matches_only_its_exact_fingerprint(client, paper_repo) -> None:
     from galley.services import files
 
     (paper_repo / "notes.txt").write_bytes(b"a\r\nb\r\n")
@@ -325,7 +325,8 @@ def test_a_crlf_file_matches_the_fingerprint_either_reader_was_given(client, pap
         resp = client.put(
             "/api/files/notes.txt", json={"content": seen, "if_match": files.digest(seen)}
         )
-        assert resp.status_code == 200, seen
+        assert resp.status_code == (200 if seen == "a\r\nb\r\n" else 409), seen
+        assert (paper_repo / "notes.txt").read_bytes() == b"a\r\nb\r\n"
 
 
 def test_a_repository_with_no_commits_opens_and_says_what_it_needs(tmp_path) -> None:

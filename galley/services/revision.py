@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
-from ..config import PROJECT_INTERNAL, project_relative
+from ..config import PROJECT_INTERNAL
 from . import git
 
 _INPUT_SUFFIXES = {".tex", ".bib", ".sty", ".cls", ".bst", ".bbx", ".cbx", ".def", ".cfg"}
@@ -40,62 +41,103 @@ def input_paths(repo: Path) -> list[Path]:
     return sorted(paths)
 
 
-def recorded_inputs(tree: Path, recorder: Path, main_tex: str) -> dict[str, str]:
-    """Fingerprint additional inputs TeX actually opened in the build snapshot.
+INPUT_VERSION = 1
+# TeX records its installation and the generated auxiliary files alongside
+# document inputs. Only these system trees are installation dependencies.
+_TEX_ROOTS = tuple(map(Path, (
+    "/usr/share/texlive", "/usr/share/texmf", "/usr/local/texlive",
+    "/etc/texmf", "/var/lib/texmf", "/var/cache/texmf", "/usr/share/fonts",
+)))
 
-    The recorder also lists TeX's installation and generated files in the
-    output directory. Neither belongs in a working-copy revision. Retain a
-    symlink's input name so retargeting it invalidates the PDF.
-    """
-    tree = tree.resolve()
-    paths: set[str] = set()
-    if recorder.is_symlink():
-        raise ValueError("invalid TeX recorder file")
-    if recorder.is_file():
-        for line in recorder.read_text(errors="surrogateescape").splitlines():
-            if not line.startswith("INPUT "):
+
+@dataclass(frozen=True)
+class Dependencies:
+    version: int
+    inputs: dict[str, str]
+    paper_inputs: dict[str, str]
+
+    def current(self, checkout: Path, paper: Path) -> Dependencies:
+        return Dependencies(self.version, fingerprints(checkout, self.inputs), fingerprints(paper, self.paper_inputs))
+
+    def stamp(self, source: str) -> str:
+        # Keep two files with the same name in different trees distinct.
+        names = {"checkout/" + name: digest for name, digest in self.inputs.items()}
+        names.update({"paper/" + name: digest for name, digest in self.paper_inputs.items()})
+        return build_stamp(source, names)
+
+
+def recorded_inputs(tree: Path, recorder: Path, checkout: Path, paper: Path) -> Dependencies | None:
+    """Keep scratch and original-checkout inputs relative to their own roots."""
+    from .files import open_regular
+
+    try:
+        with open_regular(recorder) as handle:
+            lines = os.fsdecode(handle.read()).splitlines()
+    except FileNotFoundError:
+        return None
+
+    relative: set[str] = set()
+    original: set[str] = set()
+    accepted: set[str] = set()
+    recorded = False
+    outputs = {(tree / line[7:]).resolve() for line in lines if line.startswith("OUTPUT ")}
+    for line in lines:
+        if not line.startswith("INPUT "):
+            continue
+        path = tree / line[6:]
+        resolved = path.resolve()
+        if resolved.parent == recorder.parent and (
+            resolved in outputs or resolved.suffix in (".aux", ".bbl", ".toc", ".out", ".lof", ".lot")
+        ):
+            continue
+        if any(resolved.is_relative_to(root) for root in _TEX_ROOTS):
+            continue
+        # The snapshot and detached checkout may themselves be below the
+        # paper's .galley directory. Match the most specific root first.
+        for root, names in ((tree, relative), (checkout, original), (paper, accepted)):
+            if not resolved.is_relative_to(root):
                 continue
-            path = tree / line[6:]
-            if ".." in path.parts:
-                normalized = contained_path(tree, path)
-                if normalized is None:
-                    continue
-                path = normalized
-            if path.is_relative_to(tree):
-                rel = path.relative_to(tree)
-                if rel.suffix.lower() not in _INPUT_SUFFIXES and not PROJECT_INTERNAL.intersection(rel.parts):
-                    paths.add(rel.as_posix())
-    else:
-        # A compiler without a recorder can only be checked conservatively.
-        # Never count the previous PDF that place_beside will replace.
-        output = tree / Path(main_tex).with_suffix(".pdf")
-        for path in tree.rglob("*"):
-            if path != output and path.suffix.lower() in {
-                ".pdf", ".png", ".jpg", ".jpeg", ".eps", ".svg", ".csv", ".tsv", ".dat",
-            }:
-                paths.add(path.relative_to(tree).as_posix())
-    result = fingerprints(tree, paths)
-    if "missing" in result.values():
-        raise ValueError("a recorded input is unavailable in the build snapshot")
-    return result
+            # Preserve a symlink's input name so retargeting it invalidates the build.
+            within = path if path.is_relative_to(root) and ".." not in path.parts else resolved
+            rel = within.relative_to(root)
+            if PROJECT_INTERNAL.intersection(rel.parts + resolved.relative_to(root).parts):
+                raise ValueError("protected TeX input")
+            recorded = True
+            # Source files in the snapshot are covered by revision.stamp.
+            # In a marked review these contain generated markup.
+            if root != tree or rel.suffix.lower() not in _INPUT_SUFFIXES:
+                names.add(rel.as_posix())
+            break
+        else:
+            raise ValueError("TeX input outside the build snapshot and paper checkout")
+    if not recorded:
+        return None
+    # Absolute data paths may bypass the scratch copy. Use its pre-compile
+    # bytes as the baseline so publication also catches a mid-build edit.
+    # Marked reviews rewrite the source files, so compare those separately.
+    sources = {name for name in original if Path(name).suffix.lower() in _INPUT_SUFFIXES}
+    inputs = fingerprints(tree, relative | (original - sources))
+    inputs.update(fingerprints(checkout, sources))
+    paper_inputs = fingerprints(paper, accepted)
+    if "missing" in inputs.values() or "missing" in paper_inputs.values():
+        raise ValueError("a recorded input is unavailable")
+    return Dependencies(INPUT_VERSION, inputs, paper_inputs)
 
 
 def fingerprints(root: Path, paths: Iterable[str]) -> dict[str, str]:
     """Recheck manifest paths against this checkout before opening any file."""
-    root = root.resolve()
+    from .source import open_source
+
     result: dict[str, str] = {}
     for rel in paths:
-        result[rel] = "missing"
         try:
-            project_relative(rel)
-            path = contained_path(root, root / rel)
-            if path is None or PROJECT_INTERNAL.intersection(Path(rel).parts + path.relative_to(root).parts):
-                continue
-            if path.is_file():
-                with path.open("rb") as handle:
-                    result[rel] = hashlib.file_digest(handle, "sha256").hexdigest()
+            with open_source(root, rel) as handle:
+                digest = hashlib.sha256()
+                while chunk := handle.read(1024 * 1024):
+                    digest.update(chunk)
+                result[rel] = digest.hexdigest()
         except (ValueError, OSError):
-            continue
+            result[rel] = "missing"
     return result
 
 

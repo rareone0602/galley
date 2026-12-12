@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -60,7 +61,7 @@ def main() -> int:
     parser.add_argument(
         "--reload",
         action="store_true",
-        help="restart the backend when a Python file under galley/ changes",
+        help="development mode with Vite on 5173 and automatic backend restarts",
     )
 
     sub = parser.add_subparsers(dest="command")
@@ -169,7 +170,7 @@ def main() -> int:
         os.environ[CONFIG_ENV_VAR] = str(cfg.source)
         print("galley: reloading on changes under galley/")
         uvicorn.run(
-            "galley.app:create_app",
+            "galley.app:create_dev_app",
             factory=True,
             host=host, port=port, uds=uds,
             reload=True,
@@ -180,8 +181,38 @@ def main() -> int:
 
     from .app import create_app
 
-    uvicorn.run(create_app(cfg), host=host, port=port, uds=uds, ws_per_message_deflate=False, log_level="info")
+    uvicorn.run(create_app(cfg), host=host, port=port, uds=uds, ws_per_message_deflate=False,
+                timeout_graceful_shutdown=5, log_level="info")
     return 0
+
+
+def _stop_hub(pidfile: Path) -> int | None:
+    from .hub import ProcessIdentity, process_identity
+
+    try:
+        expected = ProcessIdentity.model_validate_json(pidfile.read_bytes(), strict=True)
+        pid, argv = expected.pid, expected.argv
+        # Both python -m galley and the installed console script run under
+        # Python. A similar command or an old PID-only record is insufficient.
+        module = argv[1:4] == ["-m", "galley", "hub"]
+        script = len(argv) >= 3 and Path(argv[1]).name == "galley" and argv[2] == "hub"
+        if pid <= 1 or not (module or script) or "--stop" in argv:
+            return None
+        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            fd = os.pidfd_open(pid)
+            try:
+                if process_identity(pid) != expected:
+                    return None
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+            finally:
+                os.close(fd)
+        elif process_identity(pid) == expected:
+            os.kill(pid, signal.SIGTERM)
+        else:
+            return None
+        return pid
+    except (OSError, ValueError, OverflowError):
+        return None
 
 
 def _hub(args: Arguments) -> int:
@@ -191,20 +222,11 @@ def _hub(args: Arguments) -> int:
     roots = [r.expanduser() for r in (args.root or [Path.home()])]
     pidfile = hubmod.home() / "hub.pid"
     if args.stop:
-        try:
-            pid = int(pidfile.read_text())
-        except (OSError, ValueError):
-            pid = 0
-        # The file outlives a hub that was killed, and its number may since
-        # have gone to something else: only a process that is a hub is stopped.
-        named = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, env=child_env()).stdout
-        if pid and "galley" in named and " hub" in named:
-            os.kill(pid, 15)
+        pid = _stop_hub(pidfile)
+        if pid is not None:
             print(f"galley hub: stopped {pid}")
         else:
-            print("galley hub: none is running")
-        with contextlib.suppress(OSError):
-            pidfile.unlink()
+            print("galley hub: no verified running hub")
         return 0
     if args.detach and args.socket is None:
         print("galley hub: --detach needs --socket", file=sys.stderr)
@@ -237,13 +259,17 @@ def _hub(args: Arguments) -> int:
     if args.socket is None:
         print(f"galley hub: serving on http://127.0.0.1:{args.port}/")
     print(f"galley hub: serving on {sock}")
-    pidfile.write_text(str(os.getpid()))
+    from .services.files import atomic_write
+
+    identity = hubmod.process_identity(os.getpid())
+    if identity is not None:
+        hub.pid_record = identity.model_dump_json().encode()
+        atomic_write(pidfile, hub.pid_record, mode=0o600)
     server = uvicorn.Server(uvicorn.Config(hubmod.create_app(hub), ws_per_message_deflate=False, log_level="warning"))
     try:
         server.run(sockets=listeners)
     finally:
-        with contextlib.suppress(OSError):
-            pidfile.unlink()
+        hub.clear_pidfile()
     return 0
 
 

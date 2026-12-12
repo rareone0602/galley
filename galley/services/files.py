@@ -45,19 +45,11 @@ def digest(text: str) -> str:
     The pane hands back the fingerprint it was given, and a write that no longer
     matches is refused instead of silently winning.
     """
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+    return _byte_digest(text.encode("utf-8"))
 
-def _fingerprints(data: bytes) -> set[str]:
-    """Every fingerprint a reader of this file could have been handed.
 
-    Two, because the file reaches the browser two ways: the editor gets its
-    bytes decoded as they are, and the merge pane gets it through
-    `read_text`, which turns CRLF into LF. A file with Windows line endings
-    would otherwise refuse every guarded write from one side or the other.
-    A file that is not there matches only a reader who saw it empty.
-    """
-    raw = data.decode("utf-8", errors="replace")
-    return {digest(raw), digest(normalize_lines(raw))}
+def _byte_digest(data: bytes) -> str:
+    return hashlib.sha1(data).hexdigest()[:16]
 
 
 IMAGE_SUFFIXES = frozenset(".png .jpg .jpeg .gif .svg .webp".split())
@@ -456,7 +448,7 @@ def create(repo: Path, parent: str, name: str, *, folder: bool = False) -> str:
             "Pick another name, or take the pattern out of .gitignore."
         )
     try:
-        with _parent_fd(directory / name) as parent_fd:
+        with pinned_parent(directory / name) as parent_fd:
             if folder:
                 os.mkdir(name, dir_fd=parent_fd)
             else:
@@ -554,7 +546,7 @@ def upload(
             "Rename it, or take the pattern out of .gitignore."
         )
     try:
-        with _parent_fd(directory / name) as parent_fd:
+        with pinned_parent(directory / name) as parent_fd:
             _replace_at(parent_fd, name, data, 0o644, exclusive=not replace)
     except FileExistsError as exc:
         raise Refused(f"{rel} is already there") from exc
@@ -562,7 +554,7 @@ def upload(
 
 
 @contextmanager
-def _parent_fd(target: Path, *, create: bool = False) -> Generator[int, None, None]:
+def pinned_parent(target: Path, *, create: bool = False) -> Generator[int, None, None]:
     """Pin each directory component without following a replaced symlink."""
     parts = target.absolute().parts
     if len(parts) < 2 or ".." in parts:
@@ -712,7 +704,7 @@ def _replace_at(
 
 def atomic_write(target: Path, data: bytes, *, mode: int = 0o644) -> None:
     """Publish a complete file with one rename inside its pinned directory."""
-    with _parent_fd(target) as directory:
+    with pinned_parent(target) as directory:
         _replace_at(directory, target.name, data, mode)
 
 
@@ -823,7 +815,7 @@ class _EditTarget:
 
         def check_path(expected: os.stat_result | None, *, include_ctime: bool = True) -> None:
             try:
-                with _parent_fd(self.path) as fresh:
+                with pinned_parent(self.path) as fresh:
                     try:
                         named = os.stat(self.path.name, dir_fd=fresh, follow_symlinks=False)
                     except FileNotFoundError:
@@ -871,19 +863,33 @@ class _EditTarget:
         return new_rev
 
 
+def _regular_fd(parent: int, name: str) -> int:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise Refused("this path is not a regular file")
+    return fd
+
+
+@contextmanager
+def open_regular(path: Path) -> Generator[BinaryIO, None, None]:
+    """Open a regular file without following a link in any component."""
+    with pinned_parent(path) as parent:
+        fd = _regular_fd(parent, path.name)
+    with os.fdopen(fd, "rb") as handle:
+        yield handle
+
+
 @contextmanager
 def _edit_target(
     target: Path, *, create: bool = False, limit: int | None = None,
 ) -> Generator[_EditTarget, None, None]:
-    with _parent_fd(target, create=create) as parent:
+    with pinned_parent(target, create=create) as parent:
         try:
-            fd = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            fd = _regular_fd(parent, target.name)
         except FileNotFoundError:
             yield _EditTarget(target, parent, None, None, b"", limit)
             return
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
-            raise Refused("this path is not a regular file")
         with os.fdopen(fd, "rb", buffering=0) as handle:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
@@ -898,7 +904,7 @@ def write_file(repo: Path, rel: str, data: bytes, *, if_match: str | None) -> No
     target = _write_path(repo, rel)
     try:
         with _edit_target(target, create=if_match in (None, digest(""))) as edit:
-            if if_match is not None and if_match not in _fingerprints(edit.original):
+            if if_match is not None and if_match != _byte_digest(edit.original):
                 raise _ConcurrentEdit
             edit.replace(data, lambda: _write_path(repo, rel))
     except (_ConcurrentEdit, _UnsafeWritePath, FileExistsError, FileNotFoundError) as exc:

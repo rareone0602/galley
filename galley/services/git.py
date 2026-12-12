@@ -7,6 +7,8 @@ what Galley sees is what your terminal sees.
 
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,11 +75,11 @@ _MUTATING = {
 }
 
 
-def verify_checkout(repo: Path) -> None:
+def verify_checkout(repo: Path, *options: str) -> None:
     """Never let Git discover a parent checkout or use a displaced gitfile."""
     root = repo.resolve()
     meta = root / ".git"
-    identity = run(repo, "rev-parse", "--show-toplevel", "--absolute-git-dir").splitlines()
+    identity = run(repo, *options, "rev-parse", "--show-toplevel", "--absolute-git-dir").splitlines()
     if len(identity) == 2 and Path(identity[0]) == root and not meta.is_symlink() and repo.absolute() == root:
         gitdir = Path(identity[1])
         if meta.is_dir() and gitdir == meta:
@@ -97,9 +99,17 @@ def run(
     timeout: float = 120,
     env_extra: dict[str, str] | None = None,
 ) -> str:
-    command = args[2:] if args[:1] == ("-c",) else args
+    # Git accepts repeated global switches, with either separate operands or
+    # attached values. Verify the effective checkout, including any -C option.
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in {
+            "-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env",
+            "--super-prefix", "--shallow-file", "--attr-source",
+        } else 1
+    command = args[i:]
     if command and command[0] in _MUTATING and command[:2] != ("worktree", "list"):
-        verify_checkout(repo)
+        verify_checkout(repo, *args[:i])
     # check-ignore accepts literal pathnames only and rejects the 'literal'
     # magic bit. Prefix a leading colon there so it cannot introduce magic.
     options = ["--literal-pathspecs"]
@@ -178,7 +188,9 @@ def conflicted(repo: Path) -> list[str]:
 
 def changed_files(repo: Path, base: str, head: str) -> list[FileChange]:
     """Files that differ between two revisions, with insert/delete counts."""
-    return _numstat(run(repo, "diff", "--numstat", "-z", f"{base}...{head}"))
+    from .source import git_bytes
+
+    return _numstat(git_bytes(repo, "diff", "--numstat", "-z", f"{base}...{head}"))
 
 
 def changed_against(tree: Path, base: str) -> list[FileChange]:
@@ -195,29 +207,29 @@ def changed_against(tree: Path, base: str) -> list[FileChange]:
     checkout's owner is using. Galley does not write to a checkout it does not
     own, and that includes the index.
     """
-    files = _numstat(run(tree, "diff", "--numstat", "-z", base))
+    from .source import git_bytes, open_source
+
+    files = _numstat(git_bytes(tree, "diff", "--numstat", "-z", base))
     known = {entry["path"] for entry in files}
-    for rel in run(tree, "ls-files", "--others", "--exclude-standard", "-z").split("\0"):
+    for name in git_bytes(tree, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
+        rel = os.fsdecode(name)
         # A directory git has no opinion about can hold another checkout
         # entirely; `seed_working_copy` skips the same two names.
         if not rel or rel in known or rel.split("/")[0] in (".worktrees", ".galley"):
             continue
         try:
-            path = (tree / rel).resolve()
-            if PROJECT_INTERNAL.intersection(path.relative_to(tree.resolve()).parts):
-                continue
+            with open_source(tree, rel) as handle:
+                files.append({"path": rel, **_new_file(handle.read())})
         except (OSError, RuntimeError, ValueError):
             continue
-        if path.is_file():
-            files.append({"path": rel, **_new_file(path)})
     return sorted(files, key=lambda entry: entry["path"])
 
 
-def _new_file(path: Path) -> ChangeCounts:
+def _new_file(data: bytes) -> ChangeCounts:
     """A wholly new file, counted the way numstat would have counted it."""
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
         # numstat's own word for "I will not count this one".
         return {"added": None, "removed": None, "binary": True}
     return {"added": len(text.splitlines()), "removed": 0, "binary": False}
@@ -239,26 +251,26 @@ def local_branches(repo: Path) -> list[BranchTip]:
     return entries
 
 
-def _numstat(out: str) -> list[FileChange]:
+def _numstat(out: bytes) -> list[FileChange]:
     files: list[FileChange] = []
-    fields = [f for f in out.split("\0") if f]
+    fields = [f for f in out.split(b"\0") if f]
     i = 0
     while i < len(fields):
-        parts = fields[i].split("\t")
+        parts = fields[i].split(b"\t", 2)
         if len(parts) < 3:
             i += 1
             continue
         added, removed, path = parts[0], parts[1], parts[2]
-        if path == "":  # rename: the two paths follow as separate records
+        if path == b"":  # rename: the two paths follow as separate records
             i += 1
-            path = fields[i + 1] if i + 1 < len(fields) else ""
+            path = fields[i + 1] if i + 1 < len(fields) else b""
             i += 1
         files.append(
             {
-                "path": path,
-                "added": None if added == "-" else int(added),
-                "removed": None if removed == "-" else int(removed),
-                "binary": added == "-",
+                "path": os.fsdecode(path),
+                "added": None if added == b"-" else int(added),
+                "removed": None if removed == b"-" else int(removed),
+                "binary": added == b"-",
             }
         )
         i += 1
@@ -294,11 +306,49 @@ def branch_exists(repo: Path, name: str) -> bool:
     return bool(run(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}", check=False).strip())
 
 
+def _stage_paths(repo: Path, paths: list[str]) -> list[str]:
+    """Reject recursive pathspecs in the working copy, index and HEAD."""
+    from .source import git_bytes
+
+    selected = set(paths)
+    missing: set[str] = set()
+    for rel in selected:
+        project_relative(rel)
+        path = repo / rel
+        if PROJECT_INTERNAL.intersection(Path(rel).parts) or path.parent.resolve() != path.parent.absolute():
+            raise ValueError("invalid project file")
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            missing.add(rel)
+        else:
+            if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                raise ValueError("select individual files, not directories")
+
+    def matches(*args: str) -> set[str]:
+        rows = git_bytes(repo, "--literal-pathspecs", *args, "--", *paths)
+        return {os.fsdecode(row) for row in rows.split(b"\0") if row}
+
+    indexed = matches("ls-files", "-z")
+    committed: set[str] = matches("ls-tree", "-r", "-z", "--name-only", "HEAD") if has_commits(repo) else set()
+    if (indexed | committed) - selected or missing - (indexed | committed):
+        raise ValueError("select exact file paths or tracked deletions")
+    # A deletion already staged has no entry left for git add to match.
+    return [rel for rel in paths if rel not in missing or rel in indexed]
+
+
 def commit(repo: Path, message: str, paths: list[str]) -> str:
     """Stage exactly these paths and commit them. Never `git add -A`."""
     if not paths:
         raise GitError(["commit"], 1, "no paths given; galley never stages everything")
-    run(repo, "add", "--", *paths)
+    try:
+        stage = _stage_paths(repo, paths)
+    except GitError:
+        raise
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise GitError(["commit"], 1, str(exc)) from exc
+    if stage:
+        run(repo, "add", "--", *stage)
     run(repo, "commit", "-m", message, "--", *paths)
     return head_sha(repo)
 

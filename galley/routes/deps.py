@@ -9,7 +9,7 @@ from fastapi import HTTPException
 
 from ..config import Config
 from ..db import Database
-from ..services import latex, source, usage
+from ..services import files, latex, source, usage
 from ..services.evidence import EvidenceLedger
 from ..services.quick import Quick
 from ..services.source import Source
@@ -55,10 +55,17 @@ class Deps:
 
     def pdf_path(self, src: Source | None, review: bool) -> Path:
         store = self.build_store(src, review)
-        return store.path(store.read())
+        path = store.path(store.read())
+        # SyncTeX also supports PDFs compiled directly into the legacy
+        # directory. Apply the generation's containment rule to that fallback.
+        try:
+            with files.open_regular(path):
+                return path
+        except (OSError, ValueError) as exc:
+            raise HTTPException(404, "no PDF available for synctex") from exc
 
     def build_store(self, src: Source | None, review: bool) -> latex.BuildStore:
-        return latex.BuildStore(self._legacy_pdf(src, review))
+        return latex.BuildStore(self._legacy_pdf(src, review), state_dir=self.cfg.paths.state_dir)
 
     def _legacy_pdf(self, src: Source | None, review: bool) -> Path:
         """Where a build of this source lands."""

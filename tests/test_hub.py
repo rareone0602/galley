@@ -129,7 +129,13 @@ def test_the_hub_serves_a_project_under_its_own_address(tmp_path, monkeypatch) -
             assert client.get(f"/p/{slug}/api/file", params={"path": "absent.md"}).status_code == 404
 
             here = {"origin": "http://127.0.0.1:8120", "host": "127.0.0.1:8120"}
-            with client.websocket_connect(f"/p/{slug}/api/terminal?cols=90&rows=20", headers=here) as ws:
+            token = client.get(f"/p/{slug}/api/csrf", headers=here).json()["token"]
+            issued = client.post(f"/p/{slug}/api/terminal/ticket", headers={**here, "X-Galley-CSRF": token})
+            assert issued.status_code == 200
+            with client.websocket_connect(
+                f"ws://127.0.0.1:8120/p/{slug}/api/terminal?cols=90&rows=20",
+                headers=here, subprotocols=[issued.json()["ticket"]],
+            ) as ws:
                 ws.send_bytes(b"pwd; echo size=$(stty size)\n")
                 seen = b""
                 while b"size=20 90" not in seen:

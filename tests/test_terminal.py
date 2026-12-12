@@ -15,6 +15,14 @@ from galley.services.terminal import local_origin
 HERE = {"origin": "http://127.0.0.1:8124", "host": "127.0.0.1:8124"}
 
 
+def _connect(client, path):
+    token = client.get("/api/csrf", headers=HERE).json()["token"]
+    issued = client.post("/api/terminal/ticket", headers={**HERE, "X-Galley-CSRF": token})
+    assert issued.status_code == 200
+    return client.websocket_connect("ws://" + HERE["host"] + path, headers=HERE.copy(),
+                                    subprotocols=[issued.json()["ticket"]])
+
+
 def _read_until(ws, marker: bytes, seconds: float = 10.0) -> bytes:
     seen = b""
     deadline = time.time() + seconds
@@ -28,7 +36,6 @@ def _read_until(ws, marker: bytes, seconds: float = 10.0) -> bytes:
     "headers",
     [
         {"origin": "http://127.0.0.1:8124", "host": "127.0.0.1:8124"},
-        {"origin": "http://localhost:5173", "host": "127.0.0.1:8124"},  # the dev server
         {"origin": "http://127.0.0.1:8231", "host": "127.0.0.1:8231"},  # through a tunnel and the hub
     ],
 )
@@ -39,6 +46,7 @@ def test_a_page_served_on_loopback_may_open_a_terminal(headers) -> None:
 @pytest.mark.parametrize(
     "headers",
     [
+        {"origin": "http://localhost:5173", "host": "127.0.0.1:8124"},
         {"host": "127.0.0.1:8124"},  # not a browser page at all
         {"origin": "https://example.com", "host": "127.0.0.1:8124"},  # any page you visit
         {"origin": "http://evil.test:8124", "host": "evil.test:8124"},  # a name that resolves to loopback
@@ -58,7 +66,7 @@ def test_the_handshake_is_refused_without_a_local_origin(client) -> None:
 
 def test_the_terminal_is_a_shell_in_the_repository(client, paper_repo, monkeypatch) -> None:
     monkeypatch.setenv("SHELL", "/bin/sh")
-    with client.websocket_connect("/api/terminal?cols=100&rows=30", headers=HERE) as ws:
+    with _connect(client, "/api/terminal?cols=100&rows=30") as ws:
         ws.send_bytes(b"pwd; echo size=$(stty size); echo is-a-tty=$(test -t 0 && echo yes)\n")
         seen = _read_until(ws, b"is-a-tty=yes")
         assert str(paper_repo).encode() in seen
@@ -70,7 +78,7 @@ def test_the_terminal_is_a_shell_in_the_repository(client, paper_repo, monkeypat
 
 def test_a_paste_larger_than_the_terminal_buffer_arrives_whole(client, monkeypatch) -> None:
     monkeypatch.setenv("SHELL", "/bin/sh")
-    with client.websocket_connect("/api/terminal", headers=HERE) as ws:
+    with _connect(client, "/api/terminal") as ws:
         # The marker is split so that the echo of this line is not mistaken
         # for the answer.
         ws.send_bytes(b"stty -echo; cat | wc -c; echo coun''ted\n")
@@ -99,7 +107,7 @@ def _until_ended(ws, seconds: float = 10.0) -> bytes:
 
 def test_exit_ends_the_terminal_and_says_so(client, monkeypatch) -> None:
     monkeypatch.setenv("SHELL", "/bin/sh")
-    with client.websocket_connect("/api/terminal?id=one", headers=HERE) as ws:
+    with _connect(client, "/api/terminal?id=one") as ws:
         assert [t["id"] for t in client.get("/api/terminals").json()["terminals"]] == ["one"]
         ws.send_bytes(b"exit\n")
         _until_ended(ws)
@@ -110,12 +118,12 @@ def test_a_shell_outlives_the_pane_and_shows_what_it_missed(client, monkeypatch)
     """Close the tab, lose the connection: the job runs on, and the next pane
     to attach is shown what was printed while nobody watched."""
     monkeypatch.setenv("SHELL", "/bin/sh")
-    with client.websocket_connect("/api/terminal?id=job", headers=HERE) as ws:
+    with _connect(client, "/api/terminal?id=job") as ws:
         ws.send_bytes(b"(sleep 0.6; echo fini''shed-unwatched) & echo star''ted\n")
         _read_until(ws, b"started")
     time.sleep(1.2)
     assert [t["id"] for t in client.get("/api/terminals").json()["terminals"]] == ["job"]
-    with client.websocket_connect("/api/terminal?id=job", headers=HERE) as ws:
+    with _connect(client, "/api/terminal?id=job") as ws:
         seen = _read_until(ws, b"finished-unwatched")
         assert b"started" in seen, "what was on the screen before is shown again"
         ws.send_bytes(b"echo same-sh''ell=$!\n")
@@ -124,7 +132,7 @@ def test_a_shell_outlives_the_pane_and_shows_what_it_missed(client, monkeypatch)
 
 def test_closing_a_terminal_hangs_up_what_ran_in_it(client, monkeypatch) -> None:
     monkeypatch.setenv("SHELL", "/bin/sh")
-    with client.websocket_connect("/api/terminal?id=doomed", headers=HERE) as ws:
+    with _connect(client, "/api/terminal?id=doomed") as ws:
         ws.send_bytes(b"echo p''id=$$=; sleep 300\n")
         seen = b""
         while not (found := re.search(rb"pid=(\d+)=", seen)):
@@ -139,8 +147,8 @@ def test_closing_a_terminal_hangs_up_what_ran_in_it(client, monkeypatch) -> None
 
 def test_two_terminals_are_two_shells(client, monkeypatch) -> None:
     monkeypatch.setenv("SHELL", "/bin/sh")
-    with client.websocket_connect("/api/terminal?id=a", headers=HERE) as a, \
-            client.websocket_connect("/api/terminal?id=b", headers=HERE) as b:
+    with _connect(client, "/api/terminal?id=a") as a, \
+            _connect(client, "/api/terminal?id=b") as b:
         a.send_bytes(b"X=in-a; echo se''t\n")
         _read_until(a, b"set")
         b.send_bytes(b"echo b-has=[$X]\n")
@@ -150,5 +158,5 @@ def test_two_terminals_are_two_shells(client, monkeypatch) -> None:
 
 def test_a_terminal_with_a_name_nobody_could_type_is_refused(client) -> None:
     with pytest.raises(WebSocketDisconnect):
-        with client.websocket_connect("/api/terminal?id=../etc", headers=HERE):
+        with _connect(client, "/api/terminal?id=../etc"):
             pass

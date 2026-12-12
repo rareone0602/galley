@@ -36,6 +36,7 @@ def _compile(client, payload=None):
 
 def _good_build(repo, main_tex, outdir):
     pdf = outdir / Path(main_tex).with_suffix(".pdf").name
+    pdf.with_suffix(".fls").write_text(f"INPUT {main_tex}\n")
     pdf.write_bytes(b"%PDF known good")
     return latex.CompileResult(True, pdf, [], "")
 
@@ -384,7 +385,7 @@ def test_patch_rolls_back_if_destination_verification_raises(client, paper_repo,
     original = "original\n"
     path.write_text(original)
     request = _patch(client, path.name)
-    parent_fd = files._parent_fd
+    parent_fd = files.pinned_parent
     stamp = revision.stamp
     denied = False
 
@@ -402,7 +403,7 @@ def test_patch_rolls_back_if_destination_verification_raises(client, paper_repo,
             raise error("current revision unavailable")
         return stamp(repo)
 
-    monkeypatch.setattr(files, "_parent_fd", fail_after_exchange)
+    monkeypatch.setattr(files, "pinned_parent", fail_after_exchange)
     monkeypatch.setattr(revision, "stamp", stamp_if_accessible)
     if issubclass(error, OSError):
         response = client.post("/api/files/patch", json=request)

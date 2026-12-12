@@ -243,11 +243,28 @@ function TerminalView({
     let warned = false
     let retry = 0
 
-    const connect = () => {
+    const reconnect = (attached: boolean) => {
+      if (gone) return
+      if (over) return onEnded(id)
+      if (attached) term.write('\r\n\x1b[2m[connection lost; the shell is still running. reconnecting…]\x1b[0m\r\n')
+      else if (!warned) term.write('\x1b[2m[no shell could be opened here yet. trying again…]\x1b[0m\r\n')
+      warned = true
+      retry = window.setTimeout(connect, wait)
+      wait = Math.min(wait * 2, 8000)
+    }
+
+    const connect = async () => {
+      let ticket: string
+      try {
+        ticket = await api.terminalTicket()
+      } catch {
+        return reconnect(false)
+      }
+      if (gone) return
       if (el.clientWidth > 0 && el.clientHeight > 0) fit.fit()
       const scheme = location.protocol === 'https:' ? 'wss://' : 'ws://'
       const query = `id=${encodeURIComponent(id)}&cols=${term.cols}&rows=${term.rows}`
-      const ws = new WebSocket(`${scheme}${location.host}${at('/api/terminal')}?${query}`)
+      const ws = new WebSocket(`${scheme}${location.host}${at('/api/terminal')}?${query}`, ticket)
       ws.binaryType = 'arraybuffer'
       let attached = false
       ws.onopen = () => {
@@ -269,12 +286,7 @@ function TerminalView({
       ws.onclose = () => {
         if (gone || socket !== ws) return
         socket = null
-        if (over) return onEnded(id)
-        if (attached) term.write('\r\n\x1b[2m[connection lost; the shell is still running. reconnecting…]\x1b[0m\r\n')
-        else if (!warned) term.write('\x1b[2m[no shell could be opened here yet. trying again…]\x1b[0m\r\n')
-        warned = true
-        retry = window.setTimeout(connect, wait)
-        wait = Math.min(wait * 2, 8000)
+        reconnect(attached)
       }
       socket = ws
     }
@@ -304,7 +316,7 @@ function TerminalView({
     const watcher = new ResizeObserver(() => refit.current())
     watcher.observe(el)
 
-    connect()
+    void connect()
     return () => {
       gone = true
       window.clearTimeout(retry)

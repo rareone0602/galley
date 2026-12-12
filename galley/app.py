@@ -63,11 +63,17 @@ class Compress:
             await self.app(scope, receive, send)
 
 
+def create_dev_app() -> FastAPI:
+    """The explicit --reload entry point used by dev.sh and its Vite proxy."""
+    return create_app(dev_mode=True)
+
+
 def create_app(
     cfg: Config | None = None,
     *,
     action_runner: ActionRunner | None = None,
     registry_fetcher: RegistryFetcher | None = None,
+    dev_mode: bool = False,
 ) -> FastAPI:
     cfg = cfg or load(create_state=False)
     checked_main_tex(cfg.paths.paper_repo, cfg.paper.main_tex)
@@ -97,7 +103,7 @@ def create_app(
     register_all(app, deps)
     app.add_middleware(Compress)
     # A wildcard bind does not make an arbitrary Host trustworthy.
-    app.add_middleware(LoopbackOnly, also=frozenset({cfg.server.bind}) - LOOPBACK)
+    app.add_middleware(LoopbackOnly, also=frozenset({cfg.server.bind}) - LOOPBACK, dev_mode=dev_mode)
 
     # The UI is mounted last: it claims "/", which would otherwise shadow the
     # API routes registered above it.

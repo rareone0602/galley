@@ -368,8 +368,8 @@ def child_env() -> dict[str, str]:
     return env
 
 
-# asyncio.to_thread copies the calling context. Cancelling its task alone
-# cannot interrupt a worker thread blocked inside communicate().
+# A cancelled task cannot interrupt a worker thread inside communicate().
+# Each build worker sets its own event in the child command's context.
 child_cancel: ContextVar[threading.Event | None] = ContextVar("child_cancel", default=None)
 
 
@@ -393,6 +393,8 @@ def run_child(
                 remaining = deadline - time.monotonic()
                 try:
                     stdout, stderr = proc.communicate(timeout=remaining if cancel is None else min(0.2, remaining))
+                    if cancel is not None and cancel.is_set():
+                        raise subprocess.SubprocessError("build cancelled")
                     break
                 except subprocess.TimeoutExpired as exc:
                     if cancel is None or time.monotonic() >= deadline:
@@ -409,5 +411,13 @@ def run_child(
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
+            # Grandchildren can still be exiting after the leader is reaped.
+            # Collect any adopted members and wait for init to reap the rest.
+            with contextlib.suppress(ProcessLookupError):
+                while True:
+                    with contextlib.suppress(ChildProcessError):
+                        os.waitpid(-proc.pid, os.WNOHANG)
+                    os.killpg(proc.pid, 0)
+                    time.sleep(0.01)
             raise
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)

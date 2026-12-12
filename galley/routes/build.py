@@ -3,21 +3,35 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from starlette.types import Receive, Scope, Send
 
-from ..config import child_cancel
 from ..services import latex, revision
-from ..services.source import Source, build_tree
+from ..services.files import open_regular
+from ..services.source import Source, build_tree, built_in
 from ..services.work import WorkState
 from .deps import Deps
 
 NO_LATEX = "this project has no {main_tex}, so there is nothing to compile. Set [paper] main_tex to the root file."
+
+
+class _PinnedPDF(FileResponse):
+    """Keep range requests on the validated inode through the last byte."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        with ExitStack() as stack:
+            try:
+                handle = stack.enter_context(open_regular(Path(self.path)))
+            except (OSError, ValueError) as exc:
+                raise HTTPException(404, "build PDF no longer available") from exc
+            self.path = f"/dev/fd/{handle.fileno()}"
+            await super().__call__(scope, receive, send)
 
 
 class CompileRequest(BaseModel):
@@ -60,10 +74,11 @@ def register(app: FastAPI, d: Deps) -> None:
         target = source.slug if source else "accepted"
         return f"{'review' if review else 'compile'}:{target}"
 
-    def dependency_root(source: Source | None, review: bool) -> Path | None:
-        # A detached build is already pinned to the entire commit. Marked
-        # reviews take graphics and data from the accepted checkout.
-        return repo if source is None or review else source.live
+    def dependency_roots(source: Source | None, review: bool) -> tuple[Path, Path]:
+        # Detached snapshots still have recorder inputs. Marked reviews use
+        # accepted graphics, and a branch may also name the paper explicitly.
+        checkout = repo if source is None or review else source.live or built_in(d.cfg, source)
+        return checkout, repo
 
     def status(
         source: Source | None, review: bool, attempt: latex.BuildAttempt | None = None
@@ -74,13 +89,14 @@ def register(app: FastAPI, d: Deps) -> None:
         if attempt is None:
             attempt = store.read()
         current = stamp(source, review)
-        root = dependency_root(source, review)
-        if root is not None:
-            current = revision.build_stamp(current, revision.fingerprints(root, attempt.inputs))
+        deps = attempt.dependencies
+        if deps is not None:
+            current = deps.current(*dependency_roots(source, review)).stamp(current)
         return BuildStatus(
             state=state, elapsed_seconds=elapsed,
             source_rev=current, pdf_rev=attempt.pdf_rev,
-            stale=attempt.ok is False or state == "failed" or current != attempt.pdf_rev,
+            stale=(attempt.ok is False or state == "failed" or current != attempt.pdf_rev
+                   or deps is None or deps.version != revision.INPUT_VERSION),
             problems=attempt.problems, ok=attempt.ok,
             pdf=str(store.path(attempt)) if attempt.pdf else None,
             log_tail=attempt.log_tail,
@@ -136,9 +152,9 @@ def register(app: FastAPI, d: Deps) -> None:
                 result = latex.compile_pdf(prepared, main_tex, directory)
                 tree = prepared
                 output = directory
-            if result.ok and tree is not None and dependency_root(source, review) is not None:
+            if result.ok and tree is not None:
                 recorder = output / (Path(main_tex).stem + ".fls")
-                result.inputs = revision.recorded_inputs(tree, recorder, main_tex)
+                result.dependencies = revision.recorded_inputs(tree, recorder, *dependency_roots(source, review))
             return result
 
         def blockers() -> list[str]:
@@ -155,7 +171,7 @@ def register(app: FastAPI, d: Deps) -> None:
         result = store.run(
             current, compile_in, lambda: stamp(source, review), blockers,
             copy_beside=(lambda pdf: latex.place_beside(pdf, repo, main_tex)) if source is None else None,
-            dependency_root=dependency_root(source, review),
+            dependency_roots=dependency_roots(source, review),
         )
         d.note("compile.run", {
             "mode": "review" if review else "branch" if source else "accepted",
@@ -165,24 +181,7 @@ def register(app: FastAPI, d: Deps) -> None:
         return result
 
     def start(source: Source | None, review: bool, auto: bool) -> None:
-        name = key(source, review)
-        if d.work.state(name).state == "running":
-            return
-        cancelled = threading.Event()
-        token = child_cancel.set(cancelled)
-        try:
-            d.work.start(name, lambda: run(source, review, auto))
-        finally:
-            child_cancel.reset(token)
-        slot = d.work.state(name)
-
-        def finished(task: asyncio.Task[None]) -> None:
-            if task.cancelled():
-                cancelled.set()
-                slot.state, slot.error, slot.task = "failed", "build cancelled", None
-
-        if slot.task is not None:
-            slot.task.add_done_callback(finished)
+        d.work.start(key(source, review), lambda: run(source, review, auto))
 
     def require_latex(source: Source | None) -> None:
         exists = d.cfg.builds_a_pdf if source is None else source.has(main_tex)
@@ -239,7 +238,7 @@ def register(app: FastAPI, d: Deps) -> None:
         state = status(source, review, attempt)
         if not attempt.pdf:
             raise HTTPException(404, "no PDF yet; compile first")
-        return FileResponse(store.path(attempt), media_type="application/pdf", headers={
+        return _PinnedPDF(store.path(attempt), media_type="application/pdf", headers={
             "X-Galley-Pdf-Rev": state.pdf_rev or "",
             "X-Galley-Pdf-Stale": str(state.stale).lower(),
             "Cache-Control": "no-cache",

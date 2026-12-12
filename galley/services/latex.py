@@ -7,7 +7,6 @@ that got quietly strengthened while every individual sentence looked fine.
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
@@ -17,17 +16,17 @@ from collections.abc import Callable
 from typing import Literal
 
 from pydantic import BaseModel, Field, computed_field
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 # The compile log records the paths of the files it read exactly the way the
 # synctex file does, so the same rule turns them back into files of yours. One
 # owner for it, or the log and the PDF could disagree about which file a line
 # is in.
-from ..config import checked_main_tex, project_relative, run_child
+from ..config import checked_main_tex, child_cancel, project_relative, run_child
 from . import revision
 from .synctex import project_path
-from .files import atomic_write, editable_path
+from .files import atomic_write, editable_path, open_regular, pinned_parent
 
 
 @dataclass(frozen=True)
@@ -60,7 +59,7 @@ class CompileResult:
     pdf: Path | None
     problems: list[Problem]
     log_tail: str
-    inputs: dict[str, str] = field(default_factory=dict[str, str])
+    dependencies: revision.Dependencies | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -145,7 +144,8 @@ def place_beside(pdf: Path, repo: Path, main_tex: str) -> Path:
     editable_path(repo, target.relative_to(repo.resolve()).as_posix())
     if target.is_symlink():
         raise ValueError("refusing to publish through a PDF symlink")
-    atomic_write(target, pdf.read_bytes())
+    with open_regular(pdf) as handle:
+        atomic_write(target, handle.read())
     return target
 
 
@@ -579,7 +579,7 @@ class BuildProblem(BaseModel):
 class BuildAttempt(BaseModel):
     pdf: str | None = None
     pdf_rev: str | None = None
-    inputs: dict[str, str] = Field(default_factory=dict)
+    dependencies: revision.Dependencies | None = None
     ok: bool | None = None
     problems: list[BuildProblem] = Field(default_factory=lambda: [])
     log_tail: str | None = None
@@ -589,20 +589,20 @@ class BuildAttempt(BaseModel):
 class BuildStore:
     """Publish a completed PDF and its revision together through one manifest."""
 
-    def __init__(self, legacy_pdf: Path) -> None:
+    def __init__(self, legacy_pdf: Path, *, state_dir: Path) -> None:
+        project_relative(legacy_pdf.relative_to(state_dir).as_posix())
         self.legacy_pdf = legacy_pdf
         self.directory = legacy_pdf.parent
         self.manifest = self.directory / "last-build.json"
         self.generations = self.directory / "generations"
 
     def read(self) -> BuildAttempt:
-        if self.manifest.is_symlink() or self.directory.is_symlink():
-            return BuildAttempt(ok=False, error="Invalid build manifest path")
         try:
-            attempt = BuildAttempt.model_validate_json(self.manifest.read_bytes())
+            with open_regular(self.manifest) as handle:
+                attempt = BuildAttempt.model_validate_json(handle.read())
         except FileNotFoundError:
             return BuildAttempt()
-        except ValueError:
+        except (OSError, ValueError):
             return BuildAttempt(ok=False, error="Invalid build manifest")
         if attempt.pdf is not None and not self._valid_pdf(attempt.pdf):
             return BuildAttempt(ok=False, error="Invalid or missing build PDF")
@@ -620,8 +620,10 @@ class BuildStore:
                 allowed.add((".galley", "latexdiff.pdf"))
             if parts[2:] not in allowed:
                 return False
-            path = self.directory.resolve() / name
-            return path.resolve(strict=True) == path and path.is_file()
+            # Never resolve the directory first. Pin every ancestor, including
+            # state_dir and build/ or review/, before opening the generation.
+            with open_regular(self.directory / name):
+                return True
         except (ValueError, RuntimeError, OSError):
             return False
 
@@ -636,15 +638,22 @@ class BuildStore:
         blockers: Callable[[], list[str]],
         *,
         copy_beside: Callable[[Path], Path] | None = None,
-        dependency_root: Path | None = None,
+        dependency_roots: tuple[Path, Path],
     ) -> BuildAttempt:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            return self._run(source_rev, compile_in, current_rev, blockers, copy_beside, dependency_root)
-        finally:
-            os.close(descriptor)
+        with pinned_parent(self.manifest, create=True) as descriptor:
+            cancel = child_cancel.get()
+            if cancel is None:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            else:
+                while not cancel.is_set():
+                    try:
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        cancel.wait(0.1)
+                else:
+                    raise subprocess.SubprocessError("build cancelled")
+            return self._run(source_rev, compile_in, current_rev, blockers, copy_beside, dependency_roots)
 
     def _run(
         self,
@@ -653,14 +662,14 @@ class BuildStore:
         current_rev: Callable[[], str],
         blockers: Callable[[], list[str]],
         copy_beside: Callable[[Path], Path] | None,
-        dependency_root: Path | None,
+        dependency_roots: tuple[Path, Path],
     ) -> BuildAttempt:
         previous = self.read()
         directory: Path | None = None
         published = False
         try:
             problems = self._citation_problems(blockers())
-            attempt = BuildAttempt(pdf=previous.pdf, pdf_rev=previous.pdf_rev, inputs=previous.inputs, ok=False)
+            attempt = BuildAttempt(pdf=previous.pdf, pdf_rev=previous.pdf_rev, dependencies=previous.dependencies, ok=False)
             if not problems:
                 if self.generations.is_symlink():
                     raise ValueError("invalid generations directory")
@@ -676,30 +685,32 @@ class BuildStore:
                     for problem in built.problems
                 )
                 problems.extend(self._citation_problems(blockers()))
-                if current_rev() != source_rev or (
-                    dependency_root is not None and built.inputs != revision.fingerprints(dependency_root, built.inputs)
-                ):
+                deps = built.dependencies
+                if current_rev() != source_rev or (deps is not None and deps != deps.current(*dependency_roots)):
                     problems.append(BuildProblem(
                         kind="source_changed", message="Paper inputs changed during the build. Compile again.",
                     ))
                 if built.ok and built.pdf and built.pdf.is_file() and not any(
                     problem.severity == "error" for problem in problems
                 ):
+                    cancel = child_cancel.get()
+                    if cancel is not None and cancel.is_set():
+                        raise subprocess.SubprocessError("build cancelled")
                     name = str(built.pdf.relative_to(self.directory))
                     if not built.pdf.is_relative_to(directory) or not self._valid_pdf(name):
                         raise ValueError("invalid build PDF path")
                     if copy_beside is not None:
                         copy_beside(built.pdf)
                     attempt.pdf = name
-                    attempt.inputs = built.inputs
-                    attempt.pdf_rev = revision.build_stamp(source_rev, built.inputs)
+                    attempt.dependencies = deps
+                    attempt.pdf_rev = deps.stamp(source_rev) if deps else source_rev
                     attempt.ok = True
                 elif not any(problem.severity == "error" for problem in problems):
                     problems.append(BuildProblem(kind="build_error", message="The build did not produce a usable PDF."))
             attempt.problems = problems
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             attempt = BuildAttempt(
-                pdf=previous.pdf, pdf_rev=previous.pdf_rev, inputs=previous.inputs, ok=False, error=str(exc),
+                pdf=previous.pdf, pdf_rev=previous.pdf_rev, dependencies=previous.dependencies, ok=False, error=str(exc),
                 problems=[BuildProblem(kind="build_error", message=str(exc))],
             )
         try:
