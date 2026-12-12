@@ -720,6 +720,8 @@ export interface components {
             canonical_bib?: string | null;
             /** Claims */
             claims?: components["schemas"]["ClaimLink"][];
+            /** Record Fingerprint */
+            record_fingerprint?: string | null;
             /**
              * Record Verified
              * @default false
@@ -856,6 +858,8 @@ export interface components {
             page_or_section: string;
             /** Passage Quote */
             passage_quote: string;
+            /** Record Fingerprint */
+            record_fingerprint: string;
             /**
              * Registry
              * @enum {string}

@@ -44,6 +44,7 @@ class CitationEvidence(BaseModel):
     bib_key: str
     source_origin: SourceOrigin = "author"
     record_verified: bool = False
+    record_fingerprint: str | None = None
     registry: Registry | None = None
     resolved_id: str | None = None
     canonical_bib: str | None = None
@@ -99,6 +100,7 @@ class ConfirmApplicabilityRequest(BaseModel):
     version_label: str
     registry: Registry
     resolved_id: str
+    record_fingerprint: str
     claim_text: str | None = Field(default=None, min_length=1)
     confirmed: bool = True
 
@@ -358,6 +360,15 @@ def _bib_fingerprint(records: list[BibEntry]) -> str:
     return hashlib.sha256(json.dumps(normalized).encode()).hexdigest()
 
 
+def _record_fingerprint(entry: _StoredEvidence) -> str:
+    """A manual ID and version can be reused for different source material."""
+    record = [
+        entry.bib_key, entry.bib_fingerprint, entry.registry, entry.resolved_id,
+        entry.version_label, entry.canonical_bib,
+    ]
+    return hashlib.sha256(json.dumps(record).encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class CitedSpan:
     id: str
@@ -500,7 +511,9 @@ def _reopen(link: ClaimLink) -> None:
 
 def _invalidate(entry: CitationEvidence) -> None:
     entry.record_verified = False
+    entry.record_fingerprint = None
     for link in entry.claims:
+        link.passage_located = False
         _reopen(link)
 
 
@@ -543,11 +556,19 @@ class EvidenceLedger:
                 entry.source_origin = "ai"
                 changed = True
             records = bib.get(key, [])
-            if entry.record_verified and (
+            if not entry.record_verified:
+                continue
+            fingerprint = _record_fingerprint(entry)
+            if (
                 entry.bib_fingerprint != _bib_fingerprint(records)
                 or _record_mismatch(entry, records) is not None
+                or entry.record_fingerprint not in (None, fingerprint)
             ):
                 _invalidate(entry)
+                changed = True
+            elif entry.record_fingerprint is None:
+                # Older ledgers stored both inputs to the fingerprint separately.
+                entry.record_fingerprint = fingerprint
                 changed = True
         return changed
 
@@ -673,11 +694,6 @@ class EvidenceLedger:
                 raise EvidenceConflict("The bibliography entry changed during verification. Reload and verify again.")
             if entry.source_origin == "ai" and registry == "manual":
                 raise EvidenceConflict("AI-introduced entries require external registry verification")
-            identity_changed = entry.registry is not None and (entry.registry, entry.resolved_id) != (registry, identifier)
-            for link in entry.claims:
-                if identity_changed or link.version_label != version:
-                    link.passage_located = False
-                    _reopen(link)
             verified = entry.model_copy(update={
                 "registry": registry, "resolved_id": identifier, "version_label": version,
                 "canonical_bib": canonical, "record_verified": True, "bib_fingerprint": fingerprint,
@@ -687,6 +703,11 @@ class EvidenceLedger:
                 _invalidate(entry)
                 self._save(entries)
                 raise EvidenceConflict(mismatch)
+            verified.record_fingerprint = _record_fingerprint(verified)
+            for link in verified.claims:
+                if verified.record_fingerprint != entry.record_fingerprint or link.version_label != version:
+                    link.passage_located = False
+                    _reopen(link)
             entries[key] = verified
             self._save(entries)
             return verified
@@ -751,6 +772,7 @@ class EvidenceLedger:
                 or request.version_label != entry.version_label
                 or request.registry != entry.registry
                 or request.resolved_id != entry.resolved_id
+                or request.record_fingerprint != entry.record_fingerprint
             ):
                 raise EvidenceConflict("The claim, passage or source changed. Refresh and review it again.")
             if not request.confirmed:

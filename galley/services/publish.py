@@ -271,7 +271,7 @@ def _stage_resolved(repo: Path) -> list[str]:
             status == "UU" and base == ours == theirs == working
             and working in ("100644", "100755") and _resolved_text(repo, rel, [a, b, c])
         ):
-            git.run(repo, "--literal-pathspecs", "add", "--", rel)
+            git.run(repo, "add", "--", rel)
         else:
             remaining.append(rel)
     return remaining

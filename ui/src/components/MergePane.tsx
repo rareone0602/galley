@@ -20,17 +20,14 @@ import {
 /** One step you can take back: what you did, and the answers you did it to. */
 type Step = { says: string; decisions: Decisions }
 
-/** Answers given so far, per branch, kept while the pane is not on screen.
- *
- * The pane is unmounted whenever you leave the Review tab, and its answers
- * went with it: thirty sentences decided, one click on the Editor tab, and
- * nothing to Save. They come back only onto the very diff they were given
- * against — the same branch state and the same fingerprint of every file of
- * yours — because an answer is keyed by the position of a change, and a
- * different diff would put it on a different sentence. */
+/** Answers and undo history are positional. Resume only on identical ops.
+ * JSON preserves boundaries even when paths or prose contain delimiters. */
 const kept = new Map<string, { at: string; decisions: Decisions; past: Step[] }>()
-const fingerprintOf = (state: string, files: FileDiff[]) =>
-  [state, ...files.map((f) => `${f.path}:${f.sha}`)].join('|')
+export const fingerprintOf = (state: string, files: FileDiff[]) =>
+  JSON.stringify([
+    state,
+    files.map((f) => [f.path, f.sha, f.ops.map((op) => [op.id, op.type, op.old, op.new])]),
+  ])
 
 /**
  * Review a branch's draft the way Diffchecker shows a comparison: your text on

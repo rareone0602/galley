@@ -427,7 +427,7 @@ function RecordFact({
 /** Capture the rendered ledger values, never an unsaved passage form or a later fetch. */
 export function confirmationFor(entry: CitationEvidence, claim: ClaimLink) {
   if (
-    !entry.record_verified || !entry.registry || !entry.resolved_id ||
+    !entry.record_verified || !entry.registry || !entry.resolved_id || !entry.record_fingerprint ||
     !claim.passage_located || !claim.claim_text.trim() || claim.version_label !== entry.version_label
   ) return null
   return {
@@ -439,6 +439,7 @@ export function confirmationFor(entry: CitationEvidence, claim: ClaimLink) {
     version_label: claim.version_label,
     registry: entry.registry,
     resolved_id: entry.resolved_id,
+    record_fingerprint: entry.record_fingerprint,
   }
 }
 
