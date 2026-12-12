@@ -3,21 +3,169 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
+import stat
+import subprocess
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
+from typing import BinaryIO, TypedDict
 
-from ..config import Config
+from ..config import Config, child_env
 from ..db import LegacyBranch
-from . import git, revision, worktree
+from . import files, git, revision, worktree
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 class UnknownBranch(LookupError):
     """Asked to review a branch that is not there."""
+
+
+class ReadOnly(ValueError):
+    """The complete file cannot safely round-trip through the editor."""
+
+
+def git_bytes(repo: Path, *args: str) -> bytes:
+    """Checked Git output without locale decoding or universal-newline translation."""
+    if repo.resolve() != repo.absolute():
+        raise git.GitError(list(args), 1, "the checkout moved")
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True, timeout=120, env=child_env(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise git.GitError(list(args), -1, "Git read timed out") from exc
+    if result.returncode:
+        raise git.GitError(list(args), result.returncode, result.stderr.decode(errors="backslashreplace"))
+    return result.stdout
+
+
+@contextmanager
+def _parent(path: Path, *, create: bool = False) -> Generator[int, None, None]:
+    """Pin the directory without following any links installed since resolution."""
+    parts = path.absolute().parts
+    if len(parts) < 2 or ".." in parts:
+        raise ReadOnly("invalid source path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(parts[0], flags)
+    try:
+        for name in parts[1:-1]:
+            try:
+                child = os.open(name, flags, dir_fd=parent)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(name, dir_fd=parent)
+                child = os.open(name, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        yield parent
+    finally:
+        os.close(parent)
+
+
+@contextmanager
+def _open_regular(path: Path) -> Generator[BinaryIO, None, None]:
+    with _parent(path) as parent:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ReadOnly("source is not a regular file")
+    with os.fdopen(fd, "rb") as handle:
+        yield handle
+
+
+@contextmanager
+def open_source(root: Path, rel: str) -> Generator[BinaryIO, None, None]:
+    try:
+        target = files.editable_path(root, rel)
+        target.relative_to(root.absolute())
+    except (ValueError, RuntimeError) as exc:
+        raise ReadOnly("path escapes the project or names a protected file") from exc
+    with _open_regular(target) as handle:
+        yield handle
+
+
+def editable_text(rel: str, data: bytes) -> str:
+    if files.kind_of(rel) in ("image", "figure") or b"\0" in data:
+        raise ReadOnly("binary file or figure")
+    if len(data) > files.MAX_TEXT_BYTES:
+        raise ReadOnly("file is too large to edit")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ReadOnly("file is not UTF-8") from exc
+
+
+def read_source(root: Path, rel: str) -> str:
+    with open_source(root, rel) as handle:
+        before = os.fstat(handle.fileno())
+        data = handle.read(files.MAX_TEXT_BYTES + 1)
+        after = os.fstat(handle.fileno())
+        if before.st_ctime_ns != after.st_ctime_ns or len(data) != min(before.st_size, files.MAX_TEXT_BYTES + 1):
+            raise OSError("file changed during review")
+        return editable_text(rel, data)
+
+
+def _tree_entry(repo: Path, commit: str, rel: str) -> tuple[str, str, str] | None:
+    """Only a successful literal lookup with no record establishes absence."""
+    record = git_bytes(repo, "--literal-pathspecs", "ls-tree", "-lz", commit, "--", rel)
+    if not record:
+        return None
+    info, _, path = record.partition(b"\t")
+    if path != os.fsencode(rel) + b"\0":
+        raise git.GitError(["ls-tree"], 1, "unexpected tree entry")
+    mode, _, oid, size = info.decode("ascii").split()
+    return mode, oid, size
+
+
+def _committed_text(repo: Path, commit: str, rel: str, *, missing_ok: bool = False) -> str:
+    entry = _tree_entry(repo, commit, rel)
+    if entry is None:
+        if missing_ok:
+            return ""
+        raise FileNotFoundError(rel)
+    mode, oid, size = entry
+    if mode not in ("100644", "100755"):
+        raise ReadOnly("source is not a regular file")
+    if not size.isdecimal():
+        raise git.GitError(["ls-tree"], 1, "cannot read blob size")
+    if int(size) > files.MAX_TEXT_BYTES:
+        raise ReadOnly("file is too large to edit")
+    data = git_bytes(repo, "cat-file", "blob", oid)
+    if len(data) != int(size):
+        raise git.GitError(["cat-file"], 1, "incomplete blob")
+    return editable_text(rel, data)
+
+
+def _live_changes(root: Path, base: str) -> list[git.FileChange]:
+    """Count untracked files only through the same pinned reader as the diff."""
+    changes: dict[str, git.FileChange] = {}
+    for row in git_bytes(root, "diff", "--no-renames", "--numstat", "-z", base).split(b"\0"):
+        if row:
+            added, removed, name = row.decode().split("\t", 2)
+            changes[name] = {
+                "path": name, "binary": added == "-",
+                "added": None if added == "-" else int(added),
+                "removed": None if removed == "-" else int(removed),
+            }
+    names = git_bytes(root, "ls-files", "--others", "--exclude-standard", "-z")
+    for name in names.decode().split("\0"):
+        if not name or name in changes or name.split("/")[0] in files.HIDDEN:
+            continue
+        try:
+            count = len(read_source(root, name).splitlines())
+        except FileNotFoundError:
+            continue
+        except ReadOnly:
+            # Leave the decision and the reason to the per-file diff reader.
+            count = None
+        changes[name] = {"path": name, "added": count, "removed": 0, "binary": False}
+    return [changes[name] for name in sorted(changes)]
 
 
 def slug(branch: str) -> str:
@@ -56,6 +204,8 @@ class Source:
     label: str
     #: The commit it forked from. Every change is measured from here.
     base: str
+    #: Pin enumeration, reads, checkout and the response fingerprint together.
+    tip: str
     #: A checkout Galley did not make, read as it stands — work in flight and
     #: all. None when the branch has no checkout, or has one Galley made.
     live: Path | None
@@ -86,36 +236,39 @@ class Source:
         worth naming and cannot be reviewed as sentences.
         """
         entries = (
-            git.changed_against(self.live, self.base)
+            _live_changes(self.live, self.base)
             if self.live is not None
-            else git.changed_files(self.repo, self.base, self.branch)
+            else git.changed_files(self.repo, self.base, self.tip)
         )
         out: list[SourceChange] = []
         for entry in entries:
-            gone = not self.has(entry["path"])
+            try:
+                gone = not self.has(entry["path"])
+            except ReadOnly:
+                out.append({**entry, "added": None, "removed": None, "gone": False, "editable": False})
+                continue
             out.append({**entry, "gone": gone, "editable": not entry["binary"] and not gone})
         return out
 
     def has(self, rel: str) -> bool:
         """Does this source have this file at all?"""
         if self.live is not None:
-            return (self.live / rel).is_file()
-        listed = git.run(self.repo, "ls-tree", "--name-only", self.branch, "--", rel, check=False)
-        return bool(listed.strip())
+            try:
+                with open_source(self.live, rel):
+                    return True
+            except FileNotFoundError:
+                return False
+        return _tree_entry(self.repo, self.tip, rel) is not None
 
     def read(self, rel: str) -> str:
-        """One file as this source has it, empty if it does not have it."""
+        """A listed proposal must still exist when read."""
         if self.live is not None:
-            path = self.live / rel
-            # The encoding is named for the same reason `Deps.read_working`
-            # names it: a paper is full of non-ASCII, and the process locale is
-            # not a property of the file.
-            return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-        return git.show(self.repo, self.branch, rel)
+            return read_source(self.live, rel)
+        return _committed_text(self.repo, self.tip, rel)
 
     def at_base(self, rel: str) -> str:
         """The file as it was when this source forked, for telling who moved."""
-        return git.show(self.repo, self.base, rel)
+        return _committed_text(self.repo, self.base, rel, missing_ok=True)
 
     def conflicts(self) -> list[str]:
         """Files in the middle of a merge, which are not sentences yet."""
@@ -129,12 +282,15 @@ class Source:
         document. Comparing this with the one the diff was read at is how the
         pane knows to say so. It happened once while this was being written.
         """
-        parts = [git.head_sha(self.repo, self.branch)]
+        parts = [self.tip]
         if self.live is not None:
             for entry in self.changed():
-                path = self.live / entry["path"]
-                stat = path.stat() if path.is_file() else None
-                parts.append(f"{entry['path']}:{stat.st_mtime_ns if stat else 0}")
+                try:
+                    with open_source(self.live, entry["path"]) as handle:
+                        modified = os.fstat(handle.fileno()).st_mtime_ns
+                except (FileNotFoundError, ReadOnly):
+                    modified = 0
+                parts.append(f"{entry['path']}:{modified}")
         return hashlib.sha1("\n".join(parts).encode()).hexdigest()[:16]
 
     def as_dict(self) -> SourceInfo:
@@ -187,32 +343,86 @@ def built_in(cfg: Config, source: Source) -> Path:
     return cfg.paths.state_dir / "checkouts" / source.slug
 
 
+def _require_checkout(repo: Path, path: Path, *, branch: str | None = None) -> None:
+    """Verify both directions of the linked worktree registration."""
+    refusal = git.GitError(["worktree"], 1, "refusing to change an unverified or locked worktree")
+    if path.resolve() != path.absolute() or (path / ".git").is_symlink():
+        raise refusal
+    entry = next((t for t in worktree.trees(repo) if Path(t["path"]) == path), None)
+    if not entry or entry.get("locked"):
+        raise refusal
+    if branch is None and not entry.get("detached"):
+        raise refusal
+    if branch is not None and entry.get("branch") != branch:
+        raise refusal
+    common = Path(git.run(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    owner = Path(git.run(path, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    admin = Path(git.run(path, "rev-parse", "--absolute-git-dir").strip())
+    if git.toplevel(path).resolve() != path or owner.resolve() != common.resolve():
+        raise refusal
+    if admin.resolve().parent != common.resolve() / "worktrees":
+        raise refusal
+    try:
+        with _open_regular(admin / "gitdir") as backlink:
+            pointer = os.fsdecode(backlink.read(8192).rstrip(b"\n"))
+            if (admin / pointer).resolve() != path / ".git":
+                raise refusal
+    except (OSError, ReadOnly) as exc:
+        raise refusal from exc
+
+
+def _mirror_live(live: Path, checkout: Path, tip: str) -> None:
+    """Carry work in flight and ignored TeX inputs through pinned file descriptors."""
+    names = git_bytes(live, "diff", "--name-only", "--no-renames", "-z", tip)
+    names += git_bytes(live, "ls-files", "--others", "--exclude-standard", "-z")
+    paths = set(names.decode().split("\0")) - {""}
+    for item in revision.input_paths(live):
+        rel = item.relative_to(live).as_posix()
+        if git.run(live, "check-ignore", "--", "./" + rel, check=False):
+            paths.add(rel)
+    for rel in sorted(paths):
+        if rel.split("/")[0] in files.HIDDEN:
+            continue
+        item, target = live / rel, checkout / rel
+        if item.parent.resolve() != item.parent:
+            raise ReadOnly("source directory replaced by a link")
+        with _parent(target, create=True) as parent:
+            # The checkout can itself contain a symlink or a hard link. Drop
+            # only this name and create the replacement exclusively.
+            try:
+                os.unlink(target.name, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+            if item.is_symlink():
+                resolved = revision.contained_path(live, item)
+                if resolved is not None:
+                    destination = checkout / resolved.relative_to(live)
+                    os.symlink(os.path.relpath(destination, target.parent), target.name, dir_fd=parent)
+            elif item.exists():
+                with open_source(live, rel) as src:
+                    fd = os.open(target.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=parent)
+                    with os.fdopen(fd, "wb") as dest:
+                        shutil.copyfileobj(src, dest)
+
+
 def build_tree(cfg: Config, source: Source, *, review: bool = False) -> Path:
     """Materialize the branch in a disposable checkout for TeX."""
     path = cfg.paths.state_dir / ("review-checkouts" if review else "checkouts") / source.slug
+    if path.resolve() != path.absolute():
+        raise ValueError("refusing to follow a link to a build checkout")
     if not (path / ".git").exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         # A checkout removed from underneath us leaves a registration behind,
         # and `worktree add` then refuses a path git still believes in.
-        git.run(source.repo, "worktree", "prune", check=False)
-        git.run(source.repo, "worktree", "add", "--detach", str(path), source.branch)
+        git.run(source.repo, "worktree", "prune")
+        git.run(source.repo, "worktree", "add", "--detach", str(path), source.tip)
     else:
-        git.run(path, "checkout", "--detach", "--force", source.branch)
+        _require_checkout(source.repo, path)
+        git.run(path, "checkout", "--detach", "--force", source.tip)
+        _require_checkout(source.repo, path)
         git.run(path, "clean", "-fdx")
     if source.live is not None:
-        worktree.mirror(source.live, path)
-        for item in revision.input_paths(source.live):
-            rel = item.relative_to(source.live.resolve())
-            if git.run(source.live, "check-ignore", "--", str(rel), check=False):
-                target = path / rel
-                if revision.contained_path(path.resolve(), target.parent) is None:
-                    raise ValueError(f"{rel} is outside the build checkout")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.unlink(missing_ok=True)
-                if item.is_symlink():
-                    target.symlink_to(item.readlink())
-                else:
-                    shutil.copyfile(item, target)
+        _mirror_live(source.live, path, source.tip)
     return path
 
 
@@ -227,17 +437,22 @@ def delete(source: Source) -> None:
     """
     own = _checkout(source.repo, source.branch, ours=True)
     if own is not None:
-        worktree.remove(source.repo, own.name)
-    git.run(source.repo, "branch", "-D", source.branch)
+        _require_checkout(source.repo, own, branch=source.branch)
+        git.run(source.repo, "worktree", "remove", str(own))
+    git.run(source.repo, "branch", "-D", "--", source.branch)
 
 
 def _build(cfg: Config, repo: Path, branch: str, row: LegacyBranch | None, ts: int) -> Source:
+    tip = git.head_sha(repo, f"refs/heads/{branch}")
     live = _checkout(repo, branch, ours=False)
+    if live is not None and (live.resolve() != live or git.toplevel(live).resolve() != live):
+        raise git.GitError(["worktree"], 1, "the source checkout moved")
     return Source(
         repo=repo,
         branch=branch,
         label=(row.label if row else branch),
-        base=_base_of(cfg, repo, branch, row),
+        base=_base_of(cfg, repo, tip, row),
+        tip=tip,
         live=live,
         made_here=row is not None or _checkout(repo, branch, ours=True) is not None,
         uncommitted=len(git.status(live)) if live is not None else 0,
@@ -245,7 +460,7 @@ def _build(cfg: Config, repo: Path, branch: str, row: LegacyBranch | None, ts: i
     )
 
 
-def _base_of(cfg: Config, repo: Path, branch: str, row: LegacyBranch | None) -> str:
+def _base_of(cfg: Config, repo: Path, tip: str, row: LegacyBranch | None) -> str:
     """The commit a source forked from.
 
     A session's base is the seed commit that carried your uncommitted work into
@@ -258,13 +473,15 @@ def _base_of(cfg: Config, repo: Path, branch: str, row: LegacyBranch | None) -> 
     is where it and your main branch last agreed.
     """
     if row and row.base:
-        return row.base
+        return git.run(repo, "rev-parse", "--verify", "--end-of-options", f"{row.base}^{{commit}}").strip()
     try:
-        return git.merge_base(repo, cfg.paper.main_branch, branch)
-    except git.GitError:
+        return git.merge_base(repo, cfg.paper.main_branch, tip)
+    except git.GitError as exc:
+        if exc.returncode != 1:
+            raise
         # Unrelated histories. The whole branch is then the change, which is
         # true and readable, rather than an error where a review should be.
-        return git.run(repo, "rev-list", "--max-parents=0", branch).splitlines()[-1].strip()
+        return git.run(repo, "rev-list", "--max-parents=0", tip).splitlines()[-1].strip()
 
 
 def _checkout(repo: Path, branch: str, ours: bool) -> Path | None:

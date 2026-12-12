@@ -93,8 +93,13 @@ class LocatePassageRequest(BaseModel):
 class ConfirmApplicabilityRequest(BaseModel):
     bib_key: NonEmpty
     claim_span_id: NonEmpty
+    claim_hash: str
+    passage_quote: str
+    page_or_section: str
+    version_label: str
+    registry: Registry
+    resolved_id: str
     claim_text: str | None = Field(default=None, min_length=1)
-    version_label: NonEmpty | None = None
     confirmed: bool = True
 
 
@@ -723,7 +728,9 @@ class EvidenceLedger:
 
     def confirm(self, request: ConfirmApplicabilityRequest) -> CitationEvidence:
         with edit_lock(self.repo):
-            entries = self._entries(_bibliography(self.repo))
+            # Reread source spans under the same lock as the comparison and
+            # write. Another tab may already have refreshed the stored hash.
+            entries = self._entries(_bibliography(self.repo), refresh_claims=True)
             entry = entries.get(request.bib_key)
             if entry is None:
                 raise EvidenceConflict("Locate a passage before confirming applicability")
@@ -733,23 +740,27 @@ class EvidenceLedger:
             )
             if link is None:
                 raise EvidenceConflict("Locate a passage before confirming applicability")
-            claim_text = self._claim_text(request.claim_span_id, request.claim_text, link.claim_text)
-            claim_hash = _claim_hash(claim_text)
-            version = request.version_label or link.version_label
-            if link.claim_hash != claim_hash or link.version_label != version:
-                _reopen(link)
-                if link.version_label != version:
-                    link.passage_located = False
-                link.claim_text, link.claim_hash = claim_text, claim_hash
-                link.version_label = version
-            elif not request.confirmed:
+            if (
+                not link.claim_text.strip()
+                or request.claim_hash != link.claim_hash
+                or request.claim_hash != _claim_hash(link.claim_text)
+                or (request.claim_text is not None and request.claim_text != link.claim_text)
+                or request.passage_quote != link.passage_quote
+                or request.page_or_section != link.page_or_section
+                or request.version_label != link.version_label
+                or request.version_label != entry.version_label
+                or request.registry != entry.registry
+                or request.resolved_id != entry.resolved_id
+            ):
+                raise EvidenceConflict("The claim, passage or source changed. Refresh and review it again.")
+            if not request.confirmed:
                 link.author_confirmed = False
                 link.confirmed_version = None
             else:
-                if not entry.record_verified or not link.passage_located or entry.version_label != version:
+                if not entry.record_verified or not link.passage_located:
                     raise EvidenceConflict("Verify the record and locate a passage in that version before confirming")
                 link.author_confirmed = True
-                link.confirmed_version = version
+                link.confirmed_version = link.version_label
                 link.reopened = False
             self._save(entries)
             return entry

@@ -73,7 +73,8 @@ def diff_segments(old: list[Segment], new: list[Segment]) -> list[DiffOp]:
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         old_segs, new_segs = old[i1:i2], new[j1:j2]
         if tag == "equal":
-            # Keep the *new* side's text: same sentences, possibly rewrapped.
+            # Alignment may ignore prose reflow. Keep both byte sequences so
+            # the default assembly can preserve the working copy exactly.
             ops.append(
                 DiffOp(
                     id=next_id,
@@ -174,6 +175,6 @@ def apply_ops(
     return "".join(
         edited[op.id]
         if op.id in edited
-        else (op.new if (op.type == "equal" or op.id in accepted) else op.old)
+        else (op.new if op.id in accepted else op.old)
         for op in ops
     )
