@@ -139,8 +139,10 @@ def _scratch_copy(
             os.close(fd)
 
 
-def snapshot_source(repo: Path, directory: Path, state_dir: Path) -> Path:
-    """Copy inputs verbatim for validation before confining links and starting TeX."""
+def snapshot_source(
+    repo: Path, directory: Path, state_dir: Path, *, verify_copy: Callable[[Path], None] | None = None,
+) -> Path:
+    """Validate the verbatim copy before confining links on the same pinned tree."""
     tree = directory / ".galley" / "source"
     repo, state_dir = repo.resolve(), state_dir.resolve()
 
@@ -154,7 +156,11 @@ def snapshot_source(repo: Path, directory: Path, state_dir: Path) -> Path:
             or ((root / name).is_dir() and (root / name / ".git").exists())
         }
 
-    with _scratch_copy(repo, tree, ignored):
+    with _scratch_copy(repo, tree, ignored) as (tree_fd, check):
+        if verify_copy is not None:
+            verify_copy(tree)
+            check()
+        revision.confine_source_links(tree_fd, repo)
         return tree
 
 
@@ -543,7 +549,8 @@ def _compile_review(
     timeout: float, allow_compile: Callable[[Path], bool] | None, tree_fd: int, check: Callable[[], None],
 ) -> CompileResult:
     outdir = tree.parent
-    revision.confine_source_links(tree, accepted_repo)
+    revision.confine_source_links(tree_fd, accepted_repo)
+    check()
 
     failures: list[Problem] = []
     accepted_root, proposed_root = accepted_repo.resolve(), proposed_repo.resolve()

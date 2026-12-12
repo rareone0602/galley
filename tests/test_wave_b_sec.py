@@ -628,6 +628,53 @@ def test_review_preamble_cleanup_uses_original_directory_after_swap(tmp_path, mo
     assert not list((original / "tree").iterdir())
 
 
+@pytest.mark.parametrize("review", [False, True])
+def test_link_cleanup_cannot_follow_a_replaced_scratch_tree(paper_repo, tmp_path, monkeypatch, review):
+    out = tmp_path / "scratch"
+    tree = out / ("tree" if review else ".galley/source")
+    external = tmp_path / "outside"
+    (external / "nested").mkdir(parents=True)
+    links = {external / "alias": paper_repo / "main.tex", external / "nested/link": tmp_path / "other"}
+    for link, target in links.items():
+        link.symlink_to(target)
+        copied = paper_repo / link.relative_to(external)
+        copied.parent.mkdir(exist_ok=True)
+        copied.symlink_to(target)
+    before = {link: link.lstat().st_ino for link in links}
+    confine = latex.revision.confine_source_links
+
+    def swap(*args, **kwargs):
+        # _scratch_copy has just checked the directory it handed to the build.
+        tree.rename(out / "original")
+        tree.symlink_to(external, target_is_directory=True)
+        confine(*args, **kwargs)
+
+    monkeypatch.setattr(latex, "latexdiff_available", lambda: True)
+    monkeypatch.setattr(latex.revision, "confine_source_links", swap)
+    monkeypatch.setattr(latex, "run_child", lambda *a, **kw: pytest.fail("must stop before latexdiff"))
+    monkeypatch.setattr(latex, "compile_pdf", lambda *a, **kw: pytest.fail("swapped tree must not compile"))
+    with pytest.raises((ValueError, OSError)):
+        if review:
+            latex.latexdiff_pdf(paper_repo, paper_repo, "main.tex", out, ["main.tex"])
+        else:
+            latex.snapshot_source(paper_repo, out, tmp_path / "state")
+    assert tree.is_symlink()
+    assert {link: link.readlink() for link in links} == links
+    assert {link: link.lstat().st_ino for link in links} == before
+
+
+def test_scratch_links_expand_aliases_before_parent_components(paper_repo, tmp_path):
+    (paper_repo / "data/sub").mkdir(parents=True)
+    (paper_repo / "data/numbers.csv").write_text("copied")
+    (paper_repo / "alias").symlink_to(paper_repo / "data/sub")
+    (paper_repo / "data/latest").symlink_to(paper_repo / "alias/../numbers.csv")
+    (paper_repo / "data/sub/up").symlink_to("..")
+    (paper_repo / "escape").symlink_to("data/sub/up/../../outside")
+    tree = latex.snapshot_source(paper_repo, tmp_path / "scratch", tmp_path / "state")
+    assert (tree / "data/latest").resolve() == tree / "data/numbers.csv"
+    assert not (tree / "escape").is_symlink()
+
+
 @pytest.mark.parametrize("existing", [False, True])
 def test_review_tree_swap_after_check_cannot_redirect_markup(paper_repo, tmp_path, monkeypatch, existing):
     out = tmp_path / "scratch"
@@ -1470,11 +1517,12 @@ def test_branch_worker_rechecks_pinned_checkout(
     assert client.get("/api/pdf?branch=draft").status_code == 404
 
 
-@pytest.mark.parametrize("change", ["modified", "created", "deleted", "unrelated"])
+@pytest.mark.parametrize("change", ["modified", "created", "deleted", "root-entry", "unrelated"])
 def test_detached_build_uses_precompile_accepted_baseline(client, paper_repo, git_helper, monkeypatch, change):
     git_helper(paper_repo, "branch", "draft")
     data = paper_repo / "results.unusual"
     (paper_repo / ".gitignore").write_text("*.unusual\n")
+    (paper_repo / "other").mkdir()
     data.write_bytes(b"old")
     first = True
 
@@ -1488,8 +1536,10 @@ def test_detached_build_uses_precompile_accepted_baseline(client, paper_repo, gi
                 data.write_bytes(b"new")
             elif change == "deleted":
                 data.unlink()
-            elif change == "unrelated":
+            elif change == "root-entry":
                 (paper_repo / "other.unusual").write_text("unrelated")
+            elif change == "unrelated":
+                (paper_repo / "other/new.unusual").write_text("unrelated")
         (out / "main.fls").write_text(f"INPUT main.tex\nINPUT {data}\n")
         return latex.CompileResult(True, pdf, [], "")
 
@@ -1600,6 +1650,60 @@ def test_input_cannot_leave_checkout_and_reenter(client, paper_repo, tmp_path, m
     monkeypatch.setattr(latex, "compile_pdf", compile)
     status = _compile(client)
     assert status["stale"] and not status["ok"] and status["pdf"] is None
+
+
+@pytest.mark.parametrize("when", ["compiling", "publishing"])
+@pytest.mark.parametrize("change", ["swap", "parent-entry", "root-entry"])
+def test_absolute_directory_swap_cannot_publish_a_fresh_pdf(
+    client, paper_repo, tmp_path, monkeypatch, change, when,
+):
+    data = paper_repo / "data"
+    data.mkdir()
+    source = data / "numbers.csv"
+    source.write_bytes(b"A")
+    other, saved = tmp_path / "other", tmp_path / "saved"
+    other.mkdir()
+    (other / source.name).write_bytes(b"B")
+    observed = []
+
+    def transient():
+        before = source.stat()
+        time.sleep(0.01)
+        if change != "swap":
+            # Exercise each ancestor in isolation, leaving the other untouched.
+            sibling = (paper_repo if change == "root-entry" else data) / "transient"
+            sibling.mkdir()
+            sibling.rmdir()
+        else:
+            data.rename(saved)
+            other.rename(data)
+            observed.append(source.read_bytes())
+            data.rename(other)
+            saved.rename(data)
+        assert source.read_bytes() == b"A" and source.stat().st_ctime_ns == before.st_ctime_ns
+
+    def compile(tree, main, out):
+        if when == "compiling":
+            transient()
+        pdf = out / "main.pdf"
+        pdf.write_bytes(observed[0] if observed else source.read_bytes())
+        (out / "main.fls").write_text(f"INPUT main.tex\nINPUT {source}\n")
+        return latex.CompileResult(True, pdf, [], "")
+
+    record = latex.revision.recorded_inputs
+
+    def recorded(*args, **kwargs):
+        result = record(*args, **kwargs)
+        if when == "publishing":
+            transient()
+        return result
+
+    monkeypatch.setattr(latex, "compile_pdf", compile)
+    monkeypatch.setattr(latex.revision, "recorded_inputs", recorded)
+    status = _compile(client)
+    assert observed == ([b"B"] if change == "swap" else [])
+    assert status["stale"] and not status["ok"] and status["pdf"] is None
+    assert status["problems"][0]["kind"] == "source_changed"
 
 
 @pytest.mark.parametrize("swap", ["overwrite", "rename", "link", "directory-link", "scratch-link"])

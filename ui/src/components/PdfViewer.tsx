@@ -44,10 +44,10 @@ export default function PdfViewer({
   const [note, setNote] = useState<string | null>(null)
   const [atPage, setAtPage] = useState(1)
 
-  // -- load, and keep your place across a recompile ---------------------
+  // PdfPane remounts this viewer with each generation, so its first render
+  // clears all previous canvases in the same commit as the new badge.
   useEffect(() => {
     let stale = false
-    const keepAt = scroller.current?.scrollTop ?? 0
     const task = pdfjs.getDocument({ url: src, cMapPacked: true })
 
     task.promise
@@ -55,10 +55,6 @@ export default function PdfViewer({
         if (stale) return
         setDoc(d)
         setError(null)
-        // A recompile replaces the file; you should not lose your place.
-        requestAnimationFrame(() => {
-          if (scroller.current) scroller.current.scrollTop = keepAt
-        })
       })
       .catch((e) => !stale && setError(String(e)))
 
@@ -68,16 +64,25 @@ export default function PdfViewer({
     }
   }, [src])
 
+  const pageFailed = useCallback((number: number, cause: unknown) => {
+    setError(`Could not display page ${number}. ${String(cause)}`)
+    setDoc(null)
+  }, [])
+
   // -- fit to width, and follow the divider -----------------------------
   useEffect(() => {
     const el = scroller.current
     if (!el || !doc) return
     let cancelled = false
     const measure = async () => {
-      const page = await doc.getPage(1)
-      if (cancelled) return
-      const width = page.getViewport({ scale: 1 }).width
-      setFitScale(Math.max(0.2, (el.clientWidth - 26) / width))
+      try {
+        const page = await doc.getPage(1)
+        if (cancelled) return
+        const width = page.getViewport({ scale: 1 }).width
+        setFitScale(Math.max(0.2, (el.clientWidth - 26) / width))
+      } catch (e) {
+        if (!cancelled) pageFailed(1, e)
+      }
     }
     void measure()
     const observer = new ResizeObserver(() => void measure())
@@ -86,7 +91,7 @@ export default function PdfViewer({
       cancelled = true
       observer.disconnect()
     }
-  }, [doc])
+  }, [doc, pageFailed])
 
   const zoom = scale === 'fit' ? fitScale : scale
 
@@ -148,7 +153,7 @@ export default function PdfViewer({
     [onJump, branch, review],
   )
 
-  if (error) return <div className="notice bad">{error}</div>
+  if (error) return <div className="notice bad" role="alert">{error}</div>
   if (!doc) return <div className="empty small">opening the PDF…</div>
 
   return (
@@ -180,6 +185,7 @@ export default function PdfViewer({
             number={i + 1}
             scale={zoom}
             onPick={jump}
+            onError={pageFailed}
             mark={mark ?? null}
           />
         ))}
@@ -194,12 +200,14 @@ function Page({
   number,
   scale,
   onPick,
+  onError,
   mark,
 }: {
   doc: PDFDocumentProxy
   number: number
   scale: number
   onPick: (page: number, x: number, y: number) => void
+  onError: (page: number, cause: unknown) => void
   mark: Mark | null
 }) {
   const holder = useRef<HTMLDivElement>(null)
@@ -221,7 +229,8 @@ function Page({
   useEffect(() => {
     let cancelled = false
     let task: { cancel: () => void } | null = null
-    doc.getPage(number).then((page) => {
+    const draw = async () => {
+      const page = await doc.getPage(number)
       if (cancelled) return
       const viewport = page.getViewport({ scale })
       setSize({ w: viewport.width, h: viewport.height })
@@ -235,18 +244,20 @@ function Page({
       target.width = Math.floor(bitmap.width)
       target.height = Math.floor(bitmap.height)
       const context = target.getContext('2d')
-      if (!context) return
+      if (!context) throw new Error('Canvas unavailable.')
       const render = page.render({ canvasContext: context, viewport: bitmap })
       task = render
-      // Scrolling or zooming cancels a render in flight. PDF.js rejects the
-      // promise when that happens, which is expected, not a failure.
-      render.promise.catch(() => undefined)
+      await render.promise
+    }
+    void draw().catch((e) => {
+      // Cleanup cancels in-flight renders on zoom or generation changes.
+      if (!cancelled) onError(number, e)
     })
     return () => {
       cancelled = true
       task?.cancel()
     }
-  }, [doc, number, scale, near])
+  }, [doc, number, scale, near, onError])
 
   // The rectangle is in big points at scale 1, and the page is laid out at
   // `scale`, which is the same conversion a double-click makes in reverse.

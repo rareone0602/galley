@@ -138,6 +138,7 @@ def register(app: FastAPI, d: Deps) -> None:
             tree = review_tree or prepared
             if tree is not None and snapshot != revision.fingerprints(tree, snapshot, identity=True):
                 raise revision.InputChanged("Build snapshot changed during compilation. Compile again.")
+            revision.verify_directories(directories)
             return value
 
         verify_checkout()
@@ -148,6 +149,9 @@ def register(app: FastAPI, d: Deps) -> None:
         # Scratch inodes live only for this build. Recheck them at publication,
         # then keep only checkout identities and content in the manifest.
         snapshot: dict[str, str] = {}
+        # Publishing the PDF beside its source changes the parent ctime itself.
+        # Ancestors guard the compilation window only, never later status reads.
+        directories: dict[Path, str] = {}
 
         def snapshot_inputs(tree: Path) -> None:
             baseline[tree] = revision.paper_baseline(tree, d.cfg.paths.state_dir)
@@ -168,15 +172,15 @@ def register(app: FastAPI, d: Deps) -> None:
                 # the checkout directly, without modifying it or its index.
                 checkout = source.live or build_tree(d.cfg, source, review=review)
             verify_checkout()
-            prepared = latex.snapshot_source(checkout, directory, d.cfg.paths.state_dir)
-            verify_checkout()
-            if source is not None and source.live is None:
-                prepared_rev = revision.detached_stamp(repo, source.tip, prepared)
-                revision.confine_source_links(prepared, checkout)
-            else:
-                revision.confine_source_links(prepared, checkout)
-                prepared_rev = revision.stamp(checkout, content_root=prepared)
-            if prepared_rev != branch_rev:
+            detached_tip = source.tip if source is not None and source.live is None else None
+
+            def verify_copy(tree: Path) -> None:
+                verify_checkout()
+                if detached_tip is not None and revision.detached_stamp(repo, detached_tip, tree) != branch_rev:
+                    raise ValueError("The build checkout changed while preparing it.")
+
+            prepared = latex.snapshot_source(checkout, directory, d.cfg.paths.state_dir, verify_copy=verify_copy)
+            if detached_tip is None and revision.stamp(checkout, content_root=prepared) != branch_rev:
                 return latex.CompileResult(
                     False, None, [latex.Problem("error", "The build checkout changed while preparing it.")], "",
                 )
@@ -205,7 +209,7 @@ def register(app: FastAPI, d: Deps) -> None:
             if result.ok and tree is not None:
                 recorder = output / (Path(main_tex).stem + ".fls")
                 result.dependencies = revision.recorded_inputs(
-                    tree, recorder, *roots, baseline=baseline, snapshot=snapshot,
+                    tree, recorder, *roots, baseline=baseline, snapshot=snapshot, directories=directories,
                 )
             return result
 

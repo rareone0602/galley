@@ -42,7 +42,7 @@ def input_paths(repo: Path) -> list[Path]:
     return sorted(paths)
 
 
-INPUT_VERSION = 4
+INPUT_VERSION = 5
 # TeX records its installation and the generated auxiliary files alongside
 # document inputs. Only these system trees are installation dependencies.
 _TEX_ROOTS = tuple(map(Path, (
@@ -110,13 +110,32 @@ def _protected(name: str) -> bool:
     return name in PROJECT_INTERNAL or name == ".env" or name.startswith(".env.")
 
 
+def _directory_identity(info: os.stat_result) -> str:
+    return f"dir:{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}"
+
+
+def verify_directories(directories: dict[Path, str]) -> None:
+    """Recheck recorded ancestors before publication, while their ctimes still matter."""
+    from .files import pinned_parent
+
+    try:
+        for path, expected in directories.items():
+            with pinned_parent(path / "entry") as directory:
+                if _directory_identity(os.fstat(directory)) != expected:
+                    raise InputChanged("TeX input directory changed")
+    except (OSError, ValueError) as exc:
+        raise InputChanged("Paper inputs changed during the build. Compile again.") from exc
+
+
 def paper_baseline(paper: Path, state: Path) -> dict[str, str]:
-    """Record physical files and links separately, without following directory aliases."""
+    """Record physical directories, files and links without following aliases."""
     from .files import pinned_parent
 
     result: dict[str, str] = {}
     for directory, children, names in os.walk(paper):
         root = Path(directory)
+        with pinned_parent(root / "entry") as parent:
+            result[root.relative_to(paper).as_posix()] = _directory_identity(os.fstat(parent))
         names.extend(name for name in children if (root / name).is_symlink())
         children[:] = [
             name for name in children
@@ -143,6 +162,7 @@ def paper_baseline(paper: Path, state: Path) -> dict[str, str]:
 
 def _input(
     root: Path, rel: str, baseline: dict[str, str] | None = None,
+    directories: dict[Path, str] | None = None,
 ) -> tuple[str, str, bool]:
     """Walk links before processing parent components, exactly as a file open does.
 
@@ -164,6 +184,13 @@ def _input(
             raise InputChanged("Paper inputs changed during the build. Compile again.")
         identity.update(os.fsencode(name) + b"\0" + value.encode() + b"\0")
 
+    def ancestor(path: Path, info: os.stat_result) -> None:
+        value = _directory_identity(info)
+        if baseline is not None and baseline.get(path.relative_to(root).as_posix()) != value:
+            raise InputChanged("TeX input directory changed")
+        if directories is not None:
+            directories[path] = value
+
     while pending:
         name = pending.pop()
         if name == "..":
@@ -176,6 +203,8 @@ def _input(
         candidate = current / name
         physical = candidate.relative_to(root).as_posix()
         with pinned_parent(candidate) as parent:
+            if baseline is not None:
+                ancestor(current, os.fstat(parent))
             info = os.stat(name, dir_fd=parent, follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode):
                 links += 1
@@ -189,8 +218,8 @@ def _input(
                 pending.extend(reversed(target.parts))
                 continue
             if stat.S_ISDIR(info.st_mode):
-                if baseline is not None and physical in baseline:
-                    raise InputChanged("TeX input link replaced by a directory")
+                if baseline is not None:
+                    ancestor(candidate, info)
                 current = candidate
                 continue
             if pending or not stat.S_ISREG(info.st_mode):
@@ -204,6 +233,7 @@ def _input(
 def recorded_inputs(
     tree: Path, recorder: Path, checkout: Path, paper: Path, *, baseline: dict[Path, dict[str, str]],
     snapshot: dict[str, str] | None = None,
+    directories: dict[Path, str] | None = None,
 ) -> Dependencies | None:
     """Keep scratch and original-checkout inputs relative to their own roots."""
     from .files import open_regular
@@ -246,12 +276,12 @@ def recorded_inputs(
         return None
 
     def verified(root: Path, names: set[str]) -> dict[str, str]:
-        return {name: _input(root, name, baseline[root])[1] for name in names}
+        return {name: _input(root, name, baseline[root], directories)[1] for name in names}
 
     inputs: dict[str, str] = {}
     try:
         for name in relative:
-            digest, signature, linked = _input(tree, name, baseline.get(tree))
+            digest, signature, linked = _input(tree, name, baseline[tree], directories)
             if snapshot is not None:
                 snapshot[name] = signature
             # Source bytes are covered by revision.stamp. In a marked review
@@ -289,27 +319,66 @@ def build_stamp(source: str, inputs: dict[str, str]) -> str:
     return f"{prefix}+{combined.hexdigest()}"
 
 
-def confine_source_links(tree: Path, *originals: Path) -> None:
-    """Keep links within the inputs copied into a scratch tree."""
-    tree = tree.resolve()
-    roots = [original.resolve() for original in originals]
-    links: list[Path] = []
-    for directory, children, names in os.walk(tree):
-        for name in (*children, *names):
-            link = Path(directory) / name
-            if not link.is_symlink():
+def confine_source_links(tree_fd: int, original: Path) -> None:
+    """Inspect and rewrite copied links without reopening the scratch tree by name."""
+    from .files import pinned_parent
+
+    root = original.resolve()
+    links: dict[Path, Path] = {}
+
+    def collect(directory: int, relative: Path) -> None:
+        for name in os.listdir(directory):
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                links[relative / name] = _link(directory, name, info)[0]
+            elif stat.S_ISDIR(info.st_mode):
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                try:
+                    collect(child, relative / name)
+                finally:
+                    os.close(child)
+
+    def contained(link: Path) -> bool:
+        # Resolve against the copied links only. Expand aliases before ".."
+        # and reject the first step outside, even if a later step comes back.
+        current = Path()
+        pending = list(reversed(link.parts))
+        hops = 0
+        while pending:
+            name = pending.pop()
+            if name == "..":
+                if current == Path():
+                    return False
+                current = current.parent
                 continue
-            links.append(link)
-            target = link.readlink()
-            for root in roots:
-                if target.is_relative_to(root):
-                    link.unlink()
-                    link.symlink_to(tree / target.relative_to(root))
-                    break
-    # Resolve after rewriting absolute links, including chains of links.
-    for link in links:
-        if contained_path(tree, link) is None:
-            link.unlink()
+            target = links.get(current / name)
+            if target is None:
+                current /= name
+                continue
+            hops += 1
+            if hops > 40:
+                return False
+            if target.is_absolute():
+                if not target.is_relative_to(root):
+                    return False
+                current = Path()
+                target = target.relative_to(root)
+            pending.extend(reversed(target.parts))
+        return True
+
+    collect(tree_fd, Path())
+    for link, target in links.items():
+        keep = contained(link)
+        with pinned_parent(link, root_fd=tree_fd) as parent:
+            if Path(os.readlink(link.name, dir_fd=parent)) != target:
+                raise InputChanged("Scratch link changed during preparation")
+            if keep and not target.is_absolute():
+                continue
+            os.unlink(link.name, dir_fd=parent)
+            if keep:
+                # Do not normalize away parent components in the original target.
+                relative = Path("../" * len(link.parent.parts)) / target.relative_to(root)
+                os.symlink(relative, link.name, dir_fd=parent)
 
 
 def head(repo: Path, ref: str = "HEAD") -> str:

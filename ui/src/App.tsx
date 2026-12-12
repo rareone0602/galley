@@ -96,7 +96,7 @@ export default function App() {
   /** Files whose text could not be written. */
   const [stuck, setStuck] = useState<Set<string>>(new Set())
   const [saveNow, setSaveNow] = useState(0)
-  /* TeX's recorder can name files of any type. Count even same-millisecond saves. */
+  /* TeX's recorder can name files of any type. Count every save and tree mutation. */
   const [savedAt, setSavedAt] = useState(0)
   const [treeKey, setTreeKey] = useState(0)
   const [fileKey, setFileKey] = useState(0)
@@ -380,6 +380,7 @@ export default function App() {
                   onOpen={openFile}
                   reloadKey={treeKey}
                   dirty={stuck}
+                  onMutated={() => setSavedAt((n) => n + 1)}
                   onRenamed={(from, to) => {
                     if (openPath === from) setOpenPath(to)
                     else if (openPath?.startsWith(from + '/')) setOpenPath(to + openPath.slice(from.length))

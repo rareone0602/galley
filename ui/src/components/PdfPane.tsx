@@ -84,7 +84,7 @@ export default function PdfPane({
   buildsPdf: boolean
   /** A source line to go to, from the editor. The nonce is the gesture. */
   showInPdf?: { path: string; line: number; nonce: number } | null
-  /** Sequence number of the last saved file, including recorded data inputs. */
+  /** Sequence number of the last save or file-tree change, including data inputs. */
   savedAt?: number
   /** Your paper built: the PDF beside its source has just been rewritten. */
   onBuilt?: () => void
@@ -593,6 +593,7 @@ export default function PdfPane({
 
         {shown ? (
           <PdfViewer
+            key={shown.generation}
             src={api.pdfUrl(shownBranch(shown), shown.mode === 'review', shown.generation)}
             branch={shownBranch(shown)}
             review={shown.mode === 'review'}

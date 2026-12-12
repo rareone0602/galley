@@ -26,6 +26,7 @@ export default function FileTree({
   onOpen,
   reloadKey,
   dirty,
+  onMutated,
   onRenamed,
   onDeleted,
 }: {
@@ -33,6 +34,7 @@ export default function FileTree({
   onOpen: (path: string) => void
   reloadKey: number
   dirty: Set<string>
+  onMutated: () => void
   /** The editor has to follow a file that moved out from under it. */
   onRenamed?: (from: string, to: string) => void
   /** ...and let go of one that is no longer there. */
@@ -139,6 +141,7 @@ export default function FileTree({
     setBusy(true)
     try {
       const done = await work()
+      onMutated()
       setError(null)
       refresh()
       return done
@@ -161,6 +164,7 @@ export default function FileTree({
     for (const file of list) {
       try {
         await api.uploadFile(parent, file, replace)
+        onMutated()
       } catch (e) {
         failed.push(e instanceof Error ? e.message : String(e))
       }
