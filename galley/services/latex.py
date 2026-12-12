@@ -15,8 +15,7 @@ import secrets
 import shutil
 import stat
 import subprocess
-import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from typing import Literal
 
 from pydantic import BaseModel, Field, computed_field
@@ -115,8 +114,33 @@ def compile_pdf(repo: Path, main_tex: str, outdir: Path, timeout: float = 600) -
     )
 
 
-def snapshot_source(repo: Path, directory: Path, state_dir: Path, *, mirrored_from: Path | None = None) -> Path:
-    """Copy the build inputs before TeX starts so a save cannot mix revisions."""
+@contextlib.contextmanager
+def _scratch_copy(
+    repo: Path, tree: Path, ignored: Callable[[str, list[str]], set[str]],
+) -> Generator[Callable[[], None], None, None]:
+    """Both source and marked trees are single-use children of this generation."""
+    with pinned_parent(tree, create=True) as scratch:
+        os.mkdir(tree.name, mode=0o700, dir_fd=scratch)
+        fd = os.open(tree.name, _DIRECTORY, dir_fd=scratch)
+
+        def check() -> None:
+            with pinned_parent(tree / "entry") as current:
+                if not os.path.samestat(os.fstat(fd), os.fstat(current)):
+                    raise ValueError("the build scratch directory moved")
+
+        try:
+            # Even a rename during copy cannot redirect writes through a new
+            # .galley or tree link. BuildStore discards failed generations by fd.
+            shutil.copytree(repo, Path(f"/dev/fd/{fd}"), symlinks=True, ignore=ignored, dirs_exist_ok=True)
+            check()
+            yield check
+            check()
+        finally:
+            os.close(fd)
+
+
+def snapshot_source(repo: Path, directory: Path, state_dir: Path) -> Path:
+    """Copy inputs verbatim for validation before confining links and starting TeX."""
     tree = directory / ".galley" / "source"
     repo, state_dir = repo.resolve(), state_dir.resolve()
 
@@ -130,9 +154,8 @@ def snapshot_source(repo: Path, directory: Path, state_dir: Path, *, mirrored_fr
             or ((root / name).is_dir() and (root / name / ".git").exists())
         }
 
-    shutil.copytree(repo, tree, symlinks=True, ignore=ignored)
-    revision.confine_source_links(tree, repo, mirrored_from or repo)
-    return tree
+    with _scratch_copy(repo, tree, ignored):
+        return tree
 
 
 def place_beside(pdf: Path, repo: Path, main_tex: str) -> Path:
@@ -409,11 +432,16 @@ def _dif_preamble(workdir: Path, timeout: float = 60) -> str:
     Galley diffs section files, which carry no preamble, so the block has to be
     fetched once and put into the paper's main file by hand.
     """
-    with tempfile.TemporaryDirectory(dir=workdir) as directory:
-        a, b = Path(directory) / "old.tex", Path(directory) / "new.tex"
-        a.write_text("\\documentclass{article}\n\\begin{document}\nold\n\\end{document}\n")
-        b.write_text("\\documentclass{article}\n\\begin{document}\nnew\n\\end{document}\n")
-        proc = run_child(["latexdiff", str(a), str(b)], timeout=timeout)
+    directory = workdir / ("preamble-" + secrets.token_hex(8))
+    with pinned_parent(directory) as parent:
+        os.mkdir(directory.name, mode=0o700, dir_fd=parent)
+        try:
+            a, b = directory / "old.tex", directory / "new.tex"
+            atomic_write(a, b"\\documentclass{article}\n\\begin{document}\nold\n\\end{document}\n")
+            atomic_write(b, b"\\documentclass{article}\n\\begin{document}\nnew\n\\end{document}\n")
+            proc = run_child(["latexdiff", str(a), str(b)], timeout=timeout)
+        finally:
+            _discard_tree(parent, directory.name)
     match = _PREAMBLE_BLOCK.search(proc.stdout)
     if proc.returncode or not match:
         raise RuntimeError("latexdiff failed to generate its markup preamble")
@@ -490,10 +518,7 @@ def latexdiff_pdf(
             log_tail="",
         )
 
-    outdir.mkdir(parents=True, exist_ok=True)
-    tree = outdir.resolve() / "tree"
-    if tree.exists():
-        shutil.rmtree(tree)
+    tree = outdir.absolute() / "tree"
 
     def ignored(directory: str, names: list[str]) -> set[str]:
         current = Path(directory)
@@ -501,15 +526,24 @@ def latexdiff_pdf(
             name for name in names
             if name in (".git", ".worktrees", ".galley")
             or name == ".env" or name.startswith(".env.")
-            or (current / name).resolve() == outdir.resolve()
+            or (current / name).resolve() == tree.parent
         }
 
-    shutil.copytree(accepted_repo, tree, symlinks=True, ignore=ignored)
+    with _scratch_copy(accepted_repo, tree, ignored) as check:
+        return _compile_review(accepted_repo, proposed_repo, main_tex, tree, changed, timeout, allow_compile, check)
+
+
+def _compile_review(
+    accepted_repo: Path, proposed_repo: Path, main_tex: str, tree: Path, changed: list[str],
+    timeout: float, allow_compile: Callable[[Path], bool] | None, check: Callable[[], None],
+) -> CompileResult:
+    outdir = tree.parent
     revision.confine_source_links(tree, accepted_repo)
 
     failures: list[Problem] = []
     accepted_root, proposed_root = accepted_repo.resolve(), proposed_repo.resolve()
     for rel in changed:
+        check()
         try:
             if not rel.lower().endswith(".tex"):
                 raise ValueError("expected a TeX source file")
@@ -550,17 +584,22 @@ def latexdiff_pdf(
         match = _DOCUMENTCLASS.search(source)
         assert match is not None  # find_documentclass only returns files that match
         source = source[: match.end()] + "\n" + preamble + source[match.end() :]
-        driver.unlink(missing_ok=True)
-        driver.write_text(source)
+        check()
+        atomic_write(driver, source.encode())
 
     if allow_compile is not None and not allow_compile(tree):
         return CompileResult(False, None, [], "")
+    check()
     result = compile_pdf(tree, main_tex, outdir, timeout=timeout)
+    check()
     # The UI fetches this under a fixed name.
     if result.ok and result.pdf and result.pdf.exists():
         target = outdir / "latexdiff.pdf"
         if result.pdf != target:
-            shutil.copy2(result.pdf, target)
+            with open_regular(result.pdf) as src, pinned_parent(target) as parent:
+                fd = os.open(target.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=parent)
+                with os.fdopen(fd, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
         return CompileResult(True, target, result.problems, result.log_tail)
     return result
 
@@ -724,7 +763,7 @@ class BuildStore:
                 )
                 problems.extend(self._citation_problems(blockers()))
                 deps = built.dependencies
-                if (deps is not None and deps != deps.current(*dependency_roots)) or current_rev() != source_rev:
+                if current_rev() != source_rev or (deps is not None and deps != deps.current(*dependency_roots)):
                     problems.append(BuildProblem(
                         kind="source_changed", message="Paper inputs changed during the build. Compile again.",
                     ))
@@ -749,7 +788,10 @@ class BuildStore:
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             attempt = BuildAttempt(
                 pdf=previous.pdf, pdf_rev=previous.pdf_rev, dependencies=previous.dependencies, ok=False, error=str(exc),
-                problems=[BuildProblem(kind="build_error", message=str(exc))],
+                problems=[BuildProblem(
+                    kind="source_changed" if isinstance(exc, revision.InputChanged) else "build_error",
+                    message=str(exc),
+                )],
             )
         try:
             self._check_generations(generations)

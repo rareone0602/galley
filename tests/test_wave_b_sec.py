@@ -100,7 +100,7 @@ def test_staging_a_replaced_file_never_enters_its_directory(paper_repo, monkeypa
         return result
 
     def race(repo, *args, **kwargs):
-        if when == "staged" and args[0] == "commit":
+        if when == "staged" and args[0] == "commit-tree":
             swap()
         result = run(repo, *args, **kwargs)
         if when == "hashed" and args[0] == "hash-object":
@@ -136,6 +136,92 @@ def test_commit_verifies_private_index_before_touching_real_index(paper_repo, mo
     with pytest.raises(git.GitError, match="do not match"):
         git.commit(paper_repo, "one", ["main.tex"])
     assert git.head_sha(paper_repo) == head and not git.run(paper_repo, "diff", "--cached")
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_selected_commit_loses_ref_race_without_touching_index_or_files(
+    paper_repo, git_helper, monkeypatch, overlap,
+):
+    # Two siblings from the same parent. A separate writer can publish via
+    # update-ref even while another process holds this checkout's index lock.
+    base = git.head_sha(paper_repo)
+    git_helper(paper_repo, "checkout", "-qb", "sibling")
+    other = "main.tex" if overlap else "unrelated.tex"
+    (paper_repo / other).write_text("other commit")
+    git_helper(paper_repo, "add", other)
+    git_helper(paper_repo, "commit", "-qm", "other author")
+    sibling = git.head_sha(paper_repo)
+    git_helper(paper_repo, "checkout", "-q", "main")
+    (paper_repo / "main.tex").write_text("selected work")
+    (paper_repo / "notes").write_text("staged")
+    git_helper(paper_repo, "add", "notes")
+    (paper_repo / "notes").write_text("unstaged")
+    index = paper_repo / ".git/index"
+    before = index.read_bytes()
+    run = git.run
+    advanced = False
+
+    def race(repo, *args, **kwargs):
+        nonlocal advanced
+        if args[0] in ("commit", "update-ref"):
+            assert not advanced
+            git_helper(repo, "update-ref", "refs/heads/main", sibling, base)
+            advanced = True
+        return run(repo, *args, **kwargs)
+
+    monkeypatch.setattr(git, "run", race)
+    with pytest.raises(git.GitError, match="HEAD changed"):
+        git.commit(paper_repo, "mine", ["main.tex"])
+    assert advanced and git.head_sha(paper_repo) == sibling
+    assert git.show(paper_repo, "HEAD", other) == "other commit"
+    assert index.read_bytes() == before and not index.with_suffix(".lock").exists()
+    assert (paper_repo / "main.tex").read_text() == "selected work"
+    assert (paper_repo / "notes").read_text() == "unstaged"
+    assert not (paper_repo / "unrelated.tex").exists()
+
+
+def test_real_external_commit_after_tree_validation_keeps_its_index(paper_repo, git_helper, monkeypatch):
+    (paper_repo / "main.tex").write_text("my selection")
+    (paper_repo / "topic.tex").write_text("other writer")
+    git_helper(paper_repo, "add", "topic.tex")
+    run = git.run
+    writer = {}
+
+    def race(repo, *args, **kwargs):
+        if args[0] in ("commit-tree", "commit"):
+            git_helper(repo, "commit", "-qm", "external", "--", "topic.tex")
+            writer["index"] = (repo / ".git/index").read_bytes()
+            writer["head"] = git_helper(repo, "rev-parse", "HEAD").strip()
+        return run(repo, *args, **kwargs)
+
+    monkeypatch.setattr(git, "run", race)
+    with pytest.raises(git.GitError, match="HEAD changed"):
+        git.commit(paper_repo, "mine", ["main.tex"])
+    assert git.head_sha(paper_repo) == writer["head"]
+    assert (paper_repo / ".git/index").read_bytes() == writer["index"]
+    assert git_helper(paper_repo, "status", "--porcelain") == " M main.tex\n"
+    assert git.show(paper_repo, "HEAD", "topic.tex") == "other writer"
+
+
+@pytest.mark.parametrize("state", ["branch", "detached", "unborn"])
+def test_selected_commit_syncs_only_committed_entries(paper_repo, git_helper, state):
+    if state == "unborn":
+        git_helper(paper_repo, "checkout", "--orphan", "new")
+    elif state == "detached":
+        git_helper(paper_repo, "checkout", "--detach")
+    parent = git.head_sha(paper_repo) if state != "unborn" else None
+    (paper_repo / "notes").write_text("staged")
+    (paper_repo / "main.tex").write_text("earlier draft")
+    git_helper(paper_repo, "add", "notes", "main.tex")
+    (paper_repo / "notes").write_text("unstaged")
+    (paper_repo / "main.tex").write_text("selected")
+    result = git.commit(paper_repo, "mine", ["main.tex"])
+    assert git.head_sha(paper_repo) == result
+    assert git_helper(paper_repo, "log", "-1", "--format=%P").strip() == (parent or "")
+    assert git_helper(paper_repo, "status", "--porcelain") == "AM notes\n"
+    assert git_helper(paper_repo, "show", ":notes") == "staged"
+    assert git.show(paper_repo, result, "main.tex") == "selected"
+    assert not git.show(paper_repo, result, "notes")
 
 
 def test_exact_index_handles_modes_links_ignored_files_and_deletions(paper_repo):
@@ -420,6 +506,68 @@ def test_partial_review_fails_and_scratch_is_an_independent_copy(paper_repo, tmp
     assert not scratch.samefile(paper_repo / "figure.png")
     scratch.write_bytes(b"tool rewrote the figure")
     assert (paper_repo / "figure.png").read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("swap", ["scratch", "tree", "occupied"])
+def test_review_never_reuses_or_removes_an_existing_tree(
+    config, paper_repo, tmp_path, monkeypatch, swap,
+):
+    state = config.paths.state_dir
+    store = latex.BuildStore(state / "review/latexdiff.pdf", state_dir=state)
+    external = tmp_path / "external"
+    (external / "tree").mkdir(parents=True)
+    sentinel = external / "tree/sentinel"
+    sentinel.write_bytes(b"keep")
+    monkeypatch.setattr(latex, "latexdiff_available", lambda: True)
+    calls = []
+
+    def unexpected(*args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 1, "")
+
+    def compile(directory):
+        proposed = latex.snapshot_source(paper_repo, directory, state)
+        scratch = directory / ".galley"
+        if swap == "scratch":
+            scratch.rename(directory / "saved")
+            scratch.symlink_to(external)
+        elif swap == "tree":
+            (scratch / "tree").symlink_to(external / "tree")
+        else:
+            (scratch / "tree").mkdir()
+        return latex.latexdiff_pdf(paper_repo, proposed, "main.tex", scratch, ["main.tex"])
+
+    monkeypatch.setattr(latex, "run_child", unexpected)
+    result = store.run("v", compile, lambda: "v", list, dependency_roots=(paper_repo, paper_repo))
+    assert not result.ok and not result.pdf
+    assert sentinel.read_bytes() == b"keep" and list(external.iterdir()) == [sentinel.parent]
+    assert not calls and not list(store.generations.iterdir())
+
+
+def test_review_preamble_cleanup_uses_original_directory_after_swap(tmp_path, monkeypatch):
+    scratch = tmp_path / ".galley"
+    original = tmp_path / "original"
+    tree = scratch / "tree"
+    tree.mkdir(parents=True)
+    external = tmp_path / "external"
+    external.mkdir()
+    sentinels = []
+
+    def swap(argv, **kwargs):
+        scratch.rename(original)
+        scratch.symlink_to(external)
+        # Even an identically named temporary directory belongs to someone else.
+        sentinel = Path(argv[1]).parent / "private"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_bytes(b"keep")
+        sentinels.append(sentinel)
+        return subprocess.CompletedProcess(argv, 1, "")
+
+    monkeypatch.setattr(latex, "run_child", swap)
+    with pytest.raises(RuntimeError, match="preamble"):
+        latex._dif_preamble(tree)
+    assert sentinels[0].read_bytes() == b"keep"
+    assert not list((original / "tree").iterdir())
 
 
 def _compile(client, branch=None):
@@ -874,6 +1022,56 @@ def test_timeout_terminates_tool_and_term_resistant_helper(tmp_path, paper_repo,
     _assert_group_stopped(stamp)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires the Linux compiler supervisor")
+def test_timeout_directly_kills_compiler_when_supervisor_is_stopped(tmp_path, monkeypatch):
+    tool = tmp_path / "latexmk"
+    stamp = tmp_path / "pids"
+    tool.write_text(f"""#!{sys.executable}
+import os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+supervisor = os.getppid()
+os.kill(supervisor, signal.SIGSTOP)
+Path({str(stamp)!r}).write_text(f"{{supervisor}} {{os.getpid()}}")
+time.sleep(12)
+""")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    killpg = os.killpg
+    signals = []
+
+    def signal_group(pid, sig):
+        signals.append((pid, sig))
+        killpg(pid, sig)
+
+    monkeypatch.setattr(os, "killpg", signal_group)
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            settings.run_child(["latexmk"], timeout=0.6)
+        supervisor, compiler = map(int, stamp.read_text().split())
+        assert (compiler, signal.SIGKILL) in signals
+        assert not Path(f"/proc/{supervisor}").exists()
+        assert not Path(f"/proc/{compiler}").exists()
+        with pytest.raises(ProcessLookupError):
+            os.killpg(compiler, 0)
+    finally:
+        # Even the unfixed implementation must not leave a test tool running.
+        if stamp.exists():
+            supervisor, compiler = map(int, stamp.read_text().split())
+            for pid, sig in ((compiler, signal.SIGKILL), (supervisor, signal.SIGCONT)):
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+
+
+def test_compiler_fallback_does_not_signal_a_reused_group(monkeypatch):
+    group = settings._CompilerGroup(88888, 123)
+    monkeypatch.setattr(settings._CompilerGroup, "identify", staticmethod(lambda pid: settings._CompilerGroup(pid, 124)))
+    monkeypatch.setattr(os, "killpg", lambda *_: pytest.fail("stale start token"))
+    group.kill()
+
+
 def test_cancelling_background_compile_reaps_group_before_discarding_generation(
     client, config, tmp_path, monkeypatch,
 ):
@@ -1129,6 +1327,119 @@ def test_detached_build_uses_precompile_accepted_baseline(client, paper_repo, gi
         assert not status["ok"] and status["stale"]
         assert status["pdf_rev"] == good["pdf_rev"]
         assert client.get("/api/pdf?branch=draft").content == b"good"
+
+
+@pytest.mark.parametrize("change", ["branch-and-bytes", "tip", "backlink", "during-copy", "bytes-only"])
+def test_disposable_checkout_and_snapshot_must_both_match_the_pinned_commit(
+    client, paper_repo, git_helper, monkeypatch, change,
+):
+    from galley.routes import build
+
+    git_helper(paper_repo, "branch", "draft")
+    build_tree, snapshot = build.build_tree, latex.snapshot_source
+    actions = []
+
+    def create(*args, **kwargs):
+        path = build_tree(*args, **kwargs)
+        actions.append("checkout")
+        if change == "branch-and-bytes":
+            git_helper(path, "checkout", "-qb", "different")
+            (path / "main.tex").write_text("wrong document")
+        elif change == "tip":
+            git_helper(path, "commit", "--allow-empty", "-qm", "different tip")
+        elif change == "backlink":
+            admin = Path(git_helper(path, "rev-parse", "--absolute-git-dir").strip())
+            (admin / "gitdir").write_text(str(path.parent / "other/.git") + "\n")
+        return path
+
+    def copy(path, *args, **kwargs):
+        actions.append("copy")
+        if change == "during-copy":
+            git_helper(path, "checkout", "-qb", "different")
+        if change == "bytes-only":
+            (path / "main.tex").write_text("wrong document")
+        tree = snapshot(path, *args, **kwargs)
+        if change == "bytes-only":
+            # Rechecking the checkout after copying cannot see these bytes.
+            git_helper(path, "restore", "main.tex")
+        return tree
+
+    def compile(tree, main, out):
+        actions.append("compile")
+        (out / "main.fls").write_text("INPUT main.tex\n")
+        pdf = out / "main.pdf"
+        pdf.write_bytes((tree / main).read_bytes())
+        return latex.CompileResult(True, pdf, [], "")
+
+    monkeypatch.setattr(build, "build_tree", create)
+    monkeypatch.setattr(latex, "snapshot_source", copy)
+    monkeypatch.setattr(latex, "compile_pdf", compile)
+    status = _compile(client, "draft")
+    assert not status["ok"] and status["stale"] and status["pdf"] is None
+    assert actions == (["checkout", "copy"] if change in ("during-copy", "bytes-only") else ["checkout"])
+
+
+@pytest.mark.parametrize("change", [
+    "retarget", "replace-inode", "link-to-system", "restore-after-recorder", "at-publication", "after-build",
+])
+def test_absolute_dependency_keeps_original_file_identity(
+    client, paper_repo, git_helper, monkeypatch, change,
+):
+    git_helper(paper_repo, "branch", "draft")
+    (paper_repo / "sections").mkdir()
+    (paper_repo / "old.csv").write_text("old")
+    (paper_repo / "new.csv").write_text("new")
+    latest = paper_repo / "latest.csv"
+    if change == "retarget":
+        latest.symlink_to("old.csv")
+    else:
+        latest.write_text("old")
+
+    def replace():
+        replacement = paper_repo / "replacement"
+        replacement.write_text("old")
+        replacement.replace(latest)
+
+    recorded_inputs = latex.revision.recorded_inputs
+    saved = paper_repo / "saved"
+
+    def record(*args, **kwargs):
+        try:
+            deps = recorded_inputs(*args, **kwargs)
+            if change == "at-publication":
+                replace()
+            return deps
+        finally:
+            if change == "restore-after-recorder":
+                saved.rename(latest)
+
+    def compile(tree, main, out):
+        path = paper_repo / "sections/../latest.csv" if change == "retarget" else latest
+        pdf = out / "main.pdf"
+        pdf.write_bytes(path.read_bytes())
+        if change == "retarget":
+            latest.unlink()
+            latest.symlink_to("new.csv")
+        elif change == "link-to-system":
+            latest.unlink()
+            latest.symlink_to("/usr/share/texlive/texmf-dist/tex/latex/base/article.cls")
+        elif change == "replace-inode":
+            replace()
+        elif change == "restore-after-recorder":
+            latest.rename(saved)
+            replace()
+        (out / "main.fls").write_text(f"INPUT main.tex\nINPUT {path}\n")
+        return latex.CompileResult(True, pdf, [], "")
+
+    monkeypatch.setattr(latex, "compile_pdf", compile)
+    monkeypatch.setattr(latex.revision, "recorded_inputs", record)
+    status = _compile(client, "draft")
+    if change == "after-build":
+        assert status["ok"] and not status["stale"]
+        replace()
+        assert client.get("/api/build/status?branch=draft").json()["stale"]
+    else:
+        assert not status["ok"] and status["stale"] and status["pdf"] is None
 
 
 def test_stuck_child_stop_leaves_other_projects_free_and_preserves_retry(

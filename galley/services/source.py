@@ -289,14 +289,16 @@ class Source:
     def slug(self) -> str:
         return slug(self.branch)
 
-    def verify(self) -> None:
+    def verify(self, *, disposable: Path | None = None) -> None:
         """Recheck the live checkout against the branch and tip pinned at resolution.
 
         A queued build must check again before copying and before publication.
         A revision digest alone cannot detect switching branches at the same SHA.
         """
         if self.live is not None:
-            _require_checkout(self.repo, self.live, branch=self.branch, live_tip=self.tip)
+            _require_checkout(self.repo, self.live, branch=self.branch, tip=self.tip)
+        elif disposable is not None:
+            _require_checkout(self.repo, disposable, tip=self.tip)
 
     def changed(self) -> list[SourceChange]:
         """What this source holds that its base does not, file by file.
@@ -429,14 +431,14 @@ def built_in(cfg: Config, source: Source) -> Path:
 
 
 def _require_checkout(
-    repo: Path, path: Path, *, branch: str | None = None, live_tip: str | None = None,
+    repo: Path, path: Path, *, branch: str | None = None, tip: str | None = None,
 ) -> None:
     """Verify both directions of registration. A locked tree can still be read."""
     refusal = git.GitError(["worktree"], 1, "unverified or locked worktree")
     if path.resolve() != path.absolute() or (path / ".git").is_symlink():
         raise refusal
     entry = next((t for t in worktree.trees(repo) if Path(t["path"]) == path), None)
-    if not entry or (live_tip is None and entry.get("locked")):
+    if not entry or (entry.get("locked") and (branch is None or tip is None)):
         raise refusal
     if branch is None and not entry.get("detached"):
         raise refusal
@@ -447,15 +449,18 @@ def _require_checkout(
     admin = Path(git.run(path, "rev-parse", "--absolute-git-dir").strip())
     if git.toplevel(path).resolve() != path or owner.resolve() != common.resolve():
         raise refusal
-    if live_tip is not None:
-        if (
-            entry.get("HEAD") != live_tip
-            or git.run(path, "symbolic-ref", "HEAD").strip() != f"refs/heads/{branch}"
-            or git.head_sha(path) != live_tip
-        ):
+    if tip is not None:
+        if entry.get("HEAD") != tip or git.head_sha(path) != tip:
+            raise refusal
+        if branch is None:
+            # The registration and the worktree's own HEAD must both be
+            # detached, even when a different branch points at the same tip.
+            if git.run(path, "rev-parse", "--abbrev-ref", "HEAD").strip() != "HEAD":
+                raise refusal
+        elif git.run(path, "symbolic-ref", "HEAD").strip() != f"refs/heads/{branch}":
             raise refusal
         # The primary checkout has an actual .git directory and no backlink.
-        if admin == path / ".git" and admin == common and admin.is_dir():
+        if branch is not None and admin == path / ".git" and admin == common and admin.is_dir():
             return
     if admin.resolve().parent != common.resolve() / "worktrees":
         raise refusal
@@ -546,7 +551,7 @@ def _build(cfg: Config, repo: Path, branch: str, row: LegacyBranch | None, ts: i
     tip = git.head_sha(repo, f"refs/heads/{branch}")
     live = _checkout(repo, branch, ours=False)
     if live is not None:
-        _require_checkout(repo, live, branch=branch, live_tip=tip)
+        _require_checkout(repo, live, branch=branch, tip=tip)
     return Source(
         repo=repo,
         branch=branch,

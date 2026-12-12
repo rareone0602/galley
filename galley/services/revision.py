@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import PROJECT_INTERNAL
@@ -41,7 +41,7 @@ def input_paths(repo: Path) -> list[Path]:
     return sorted(paths)
 
 
-INPUT_VERSION = 2
+INPUT_VERSION = 3
 # TeX records its installation and the generated auxiliary files alongside
 # document inputs. Only these system trees are installation dependencies.
 _TEX_ROOTS = tuple(map(Path, (
@@ -50,19 +50,31 @@ _TEX_ROOTS = tuple(map(Path, (
 )))
 
 
+class InputChanged(ValueError):
+    """An input bypassed the scratch tree and changed during compilation."""
+
+
 @dataclass(frozen=True)
 class Dependencies:
     version: int
+    # Snapshot bytes are compared across copies. Direct reads must also
+    # identify the very same file in the original checkout.
     inputs: dict[str, str]
     paper_inputs: dict[str, str]
+    direct_inputs: dict[str, str] = field(default_factory=dict[str, str])
 
     def current(self, checkout: Path, paper: Path) -> Dependencies:
-        return Dependencies(self.version, fingerprints(checkout, self.inputs), fingerprints(paper, self.paper_inputs))
+        return Dependencies(
+            self.version, fingerprints(checkout, self.inputs),
+            fingerprints(paper, self.paper_inputs, identity=True),
+            fingerprints(checkout, self.direct_inputs, identity=True),
+        )
 
     def stamp(self, source: str) -> str:
         # Keep two files with the same name in different trees distinct.
         names = {"checkout/" + name: digest for name, digest in self.inputs.items()}
         names.update({"paper/" + name: digest for name, digest in self.paper_inputs.items()})
+        names.update({"direct/" + name: digest for name, digest in self.direct_inputs.items()})
         return build_stamp(source, names)
 
 
@@ -78,18 +90,14 @@ def paper_baseline(paper: Path, state: Path) -> dict[str, str]:
         ]
         for name in names:
             path = root / name
-            target = contained_path(paper, path)
-            if target is None or target.is_relative_to(state) or not target.is_file():
-                continue
-            parts = path.relative_to(paper).parts + target.relative_to(paper).parts
-            if PROJECT_INTERNAL.intersection(parts) or any(p == ".env" or p.startswith(".env.") for p in parts):
+            if path.is_symlink() or not path.is_file():
                 continue
             candidates.append(path.relative_to(paper).as_posix())
-    return fingerprints(paper, candidates)
+    return fingerprints(paper, candidates, identity=True)
 
 
 def recorded_inputs(
-    tree: Path, recorder: Path, checkout: Path, paper: Path, *, baseline: dict[str, str],
+    tree: Path, recorder: Path, checkout: Path, paper: Path, *, baseline: dict[Path, dict[str, str]],
 ) -> Dependencies | None:
     """Keep scratch and original-checkout inputs relative to their own roots."""
     from .files import open_regular
@@ -104,28 +112,28 @@ def recorded_inputs(
     original: set[str] = set()
     accepted: set[str] = set()
     recorded = False
-    outputs = {(tree / line[7:]).resolve() for line in lines if line.startswith("OUTPUT ")}
+    outputs = {tree / line[7:] for line in lines if line.startswith("OUTPUT ")}
     for line in lines:
         if not line.startswith("INPUT "):
             continue
         path = tree / line[6:]
-        resolved = path.resolve()
-        if resolved.parent == recorder.parent and (
-            resolved in outputs or resolved.suffix in (".aux", ".bbl", ".toc", ".out", ".lof", ".lot")
+        if path.parent == recorder.parent and (
+            path in outputs or path.suffix in (".aux", ".bbl", ".toc", ".out", ".lof", ".lot")
         ):
             continue
-        if any(resolved.is_relative_to(root) for root in _TEX_ROOTS):
+        # Never substitute a post-build target for the name TeX recorded.
+        # In particular a new link into a system tree is still a project input.
+        if (any(path.is_relative_to(root) for root in _TEX_ROOTS)
+                and any(path.resolve().is_relative_to(root) for root in _TEX_ROOTS)):
             continue
         # The snapshot and detached checkout may themselves be below the
         # paper's .galley directory. Match the most specific root first.
         for root, names in ((tree, relative), (checkout, original), (paper, accepted)):
-            if not resolved.is_relative_to(root):
+            if not path.is_relative_to(root):
                 continue
-            # Preserve a symlink's input name so retargeting it invalidates the build.
-            within = path if path.is_relative_to(root) and ".." not in path.parts else resolved
-            rel = within.relative_to(root)
-            if PROJECT_INTERNAL.intersection(rel.parts + resolved.relative_to(root).parts):
-                raise ValueError("protected TeX input")
+            rel = path.relative_to(root)
+            if ".." in rel.parts or PROJECT_INTERNAL.intersection(rel.parts) or path.resolve() != path:
+                raise ValueError("ambiguous or protected TeX input")
             recorded = True
             # Source files in the snapshot are covered by revision.stamp.
             # In a marked review these contain generated markup.
@@ -136,32 +144,37 @@ def recorded_inputs(
             raise ValueError("TeX input outside the build snapshot and paper checkout")
     if not recorded:
         return None
-    # Absolute data paths may bypass the scratch copy. Use its pre-compile
-    # bytes as the baseline so publication also catches a mid-build edit.
-    # Marked reviews rewrite the source files, so compare those separately.
-    sources = {name for name in original if Path(name).suffix.lower() in _INPUT_SUFFIXES}
-    inputs = fingerprints(tree, relative | (original - sources))
-    inputs.update(fingerprints(checkout, sources))
-    # An absolute path into the accepted checkout bypasses the branch
-    # snapshot. Never assign it a digest first observed after TeX ran.
-    paper_inputs = {name: baseline.get(name, "missing") for name in accepted}
-    if "missing" in inputs.values() or "missing" in paper_inputs.values():
+    def verified(root: Path, names: set[str]) -> dict[str, str]:
+        # Check the named file here and again at publication. Restoring the
+        # original between those checks must not rescue a mismatched build.
+        before = {name: baseline[root].get(name, "missing") for name in names}
+        if "missing" in before.values() or before != fingerprints(root, names, identity=True):
+            raise InputChanged("Paper inputs changed during the build. Compile again.")
+        return before
+
+    inputs = fingerprints(tree, relative)
+    if "missing" in inputs.values():
         raise ValueError("a recorded input is unavailable")
-    return Dependencies(INPUT_VERSION, inputs, paper_inputs)
+    return Dependencies(INPUT_VERSION, inputs, verified(paper, accepted), verified(checkout, original))
 
 
-def fingerprints(root: Path, paths: Iterable[str]) -> dict[str, str]:
-    """Recheck manifest paths against this checkout before opening any file."""
-    from .source import open_source
+def fingerprints(root: Path, paths: Iterable[str], *, identity: bool = False) -> dict[str, str]:
+    """Read through no-follow descriptors, including on manifest rechecks."""
+    from .files import open_regular, refuse_plumbing
 
     result: dict[str, str] = {}
     for rel in paths:
         try:
-            with open_source(root, rel) as handle:
+            refuse_plumbing(rel)
+            if any(p == ".env" or p.startswith(".env.") for p in Path(rel).parts):
+                raise ValueError("protected input")
+            with open_regular(root / rel) as handle:
+                info = os.fstat(handle.fileno())
                 digest = hashlib.sha256()
                 while chunk := handle.read(1024 * 1024):
                     digest.update(chunk)
-                result[rel] = digest.hexdigest()
+                prefix = f"{info.st_dev}:{info.st_ino}:" if identity else ""
+                result[rel] = prefix + digest.hexdigest()
         except (ValueError, OSError):
             result[rel] = "missing"
     return result
@@ -203,6 +216,51 @@ def confine_source_links(tree: Path, *originals: Path) -> None:
 
 def head(repo: Path, ref: str = "HEAD") -> str:
     return git.run(repo, "rev-parse", "--verify", "--quiet", ref, check=False).strip()
+
+
+def detached_stamp(repo: Path, tip: str, tree: Path) -> str:
+    """Only give a disposable copy the clean stamp if it contains the pinned blobs.
+
+    Compare before confining links, while their text is still byte-for-byte
+    comparable. A clean index or a later checkout read says nothing about the
+    bytes already copied, including data and sources with unusual extensions.
+    """
+    from .files import open_regular
+    from .source import git_bytes
+
+    expected: dict[str, tuple[bool, str]] = {}
+    for row in git_bytes(repo, "ls-tree", "-r", "-z", tip).split(b"\0"):
+        if not row:
+            continue
+        info, _, name = row.partition(b"\t")
+        mode, kind, oid = info.decode("ascii").split()
+        rel = os.fsdecode(name)
+        parts = Path(rel).parts
+        if (kind == "blob" and not PROJECT_INTERNAL.intersection(parts)
+                and not any(part == ".env" or part.startswith(".env.") for part in parts)):
+            expected[rel] = (mode == "120000", oid)
+
+    algorithm = "sha256" if len(tip) == 64 else "sha1"
+    for directory, children, names in os.walk(tree):
+        root = Path(directory)
+        for name in [*names, *(child for child in children if (root / child).is_symlink())]:
+            path = root / name
+            rel = path.relative_to(tree).as_posix()
+            link = path.is_symlink()
+            digest = hashlib.new(algorithm)
+            if link:
+                data = os.fsencode(os.readlink(path))
+                digest.update(f"blob {len(data)}\0".encode() + data)
+            else:
+                with open_regular(path) as handle:
+                    digest.update(f"blob {os.fstat(handle.fileno()).st_size}\0".encode())
+                    while chunk := handle.read(1024 * 1024):
+                        digest.update(chunk)
+            if expected.pop(rel, None) != (link, digest.hexdigest()):
+                raise ValueError("The build snapshot differs from the branch commit.")
+    if expected:
+        raise ValueError("The build snapshot is missing files from the branch commit.")
+    return stamp(repo, ref=tip, working=False)
 
 
 def stamp(

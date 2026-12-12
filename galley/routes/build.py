@@ -113,6 +113,7 @@ def register(app: FastAPI, d: Deps) -> None:
         start = time.monotonic()
         store = d.build_store(source, review)
         roots = dependency_roots(source, review)
+        checkout = repo
 
         def verify_checkout() -> None:
             if source is None:
@@ -121,8 +122,8 @@ def register(app: FastAPI, d: Deps) -> None:
             # common dir, registration backlink, symbolic HEAD, and pinned tip
             # all match the queued build identity.
             try:
-                source.verify()
                 fresh = find(d.cfg, {}, source.branch)
+                source.verify(disposable=checkout if checkout != repo else None)
             except UnknownBranch as exc:
                 raise ValueError("The build branch no longer exists.") from exc
             except git.GitError as exc:
@@ -138,7 +139,6 @@ def register(app: FastAPI, d: Deps) -> None:
         verify_checkout()
         current = stamp(source, review)
         prepared: Path | None = None
-        branch_ledger: Path | None = None
         review_tree: Path | None = None
 
         def allow_review_compile(tree: Path) -> bool:
@@ -147,20 +147,21 @@ def register(app: FastAPI, d: Deps) -> None:
             return not blockers()
 
         def compile_in(directory: Path) -> latex.CompileResult:
-            nonlocal prepared, branch_ledger
+            nonlocal prepared, checkout
             branch_rev = current.split("~", 1)[0]
-            if source is None:
-                prepared = latex.snapshot_source(repo, directory, d.cfg.paths.state_dir)
-                prepared_rev = revision.stamp(repo, content_root=prepared)
-            else:
+            if source is not None:
                 # Include ignored figures and data in live builds too. Snapshot
                 # the checkout directly, without modifying it or its index.
                 checkout = source.live or build_tree(d.cfg, source, review=review)
-                branch_ledger = source.live or checkout
-                verify_checkout()
-                prepared = latex.snapshot_source(checkout, directory, d.cfg.paths.state_dir, mirrored_from=source.live)
-                verify_checkout()
-                prepared_rev = revision.stamp(checkout, working=source.live is not None, content_root=prepared)
+            verify_checkout()
+            prepared = latex.snapshot_source(checkout, directory, d.cfg.paths.state_dir)
+            verify_checkout()
+            if source is not None and source.live is None:
+                prepared_rev = revision.detached_stamp(repo, source.tip, prepared)
+                revision.confine_source_links(prepared, checkout)
+            else:
+                revision.confine_source_links(prepared, checkout)
+                prepared_rev = revision.stamp(checkout, content_root=prepared)
             if prepared_rev != branch_rev:
                 return latex.CompileResult(
                     False, None, [latex.Problem("error", "The build checkout changed while preparing it.")], "",
@@ -168,7 +169,7 @@ def register(app: FastAPI, d: Deps) -> None:
             # Check the actual copy handed to TeX as well as its original checkout.
             if blockers():
                 return latex.CompileResult(False, None, [], "")
-            baseline = revision.paper_baseline(repo, d.cfg.paths.state_dir) if roots[0] != repo else {}
+            baseline = {root: revision.paper_baseline(root, d.cfg.paths.state_dir) for root in set(roots)}
             if source is not None and review:
                 changed = [entry["path"] for entry in source.changed() if entry["path"].lower().endswith(".tex")]
                 output = directory / ".galley"
@@ -194,7 +195,7 @@ def register(app: FastAPI, d: Deps) -> None:
             # Check both sides of a review because latexdiff builds from the accepted bibliography.
             keys: set[str] = set(d.evidence.draft_blockers(repo)) if source is None or review else set()
             if prepared is not None:
-                keys.update(d.evidence.draft_blockers(prepared, ledger_tree=branch_ledger or repo))
+                keys.update(d.evidence.draft_blockers(prepared, ledger_tree=checkout))
             if review_tree is not None:
                 keys.update(d.evidence.draft_blockers(review_tree, ledger_tree=repo))
             if source is not None and source.live is not None:

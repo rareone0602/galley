@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import contextlib
 import os
+import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -391,14 +393,52 @@ child_cancel: ContextVar[threading.Event | None] = ContextVar("child_cancel", de
 
 _REAP_SECONDS = 1.0
 COMPILERS = ("latexmk", "latexdiff")
+_COMPILER_FD = "GALLEY_COMPILER_FD"
 
 
-def _stop_group(proc: subprocess.Popen[bytes] | subprocess.Popen[str], *, grace: float = 0.25) -> None:
+@dataclass(frozen=True)
+class _CompilerGroup:
+    pid: int
+    start: int
+
+    @classmethod
+    def identify(cls, pid: int, owner: int | None = None) -> _CompilerGroup | None:
+        try:
+            # comm can contain spaces and closing parentheses. Fields after it
+            # start at 3 (state). Check parent, group, session and starttime.
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+            if (pid <= 1 or int(fields[2]) != pid or int(fields[3]) != pid
+                    or (owner is not None and int(fields[1]) != owner)):
+                return None
+            return cls(pid, int(fields[19]))
+        except (OSError, IndexError, ValueError):
+            return None
+
+    def kill(self) -> None:
+        if self == self.identify(self.pid):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.pid, signal.SIGKILL)
+
+
+def _stop_group(
+    proc: subprocess.Popen[bytes] | subprocess.Popen[str], *, grace: float = 0.25,
+    compiler: _CompilerGroup | None = None,
+) -> None:
     """Bound both the leader wait and collection of adopted group members."""
     with contextlib.suppress(ProcessLookupError):
         os.killpg(proc.pid, signal.SIGTERM)
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=grace)
+    if compiler is not None:
+        # A stopped supervisor cannot forward TERM. Kill the independently
+        # verified session first, then let the supervisor reap its children.
+        compiler.kill()
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, subprocess.TimeoutExpired):
+                proc.send_signal(signal.SIGCONT)
+                proc.wait(timeout=_REAP_SECONDS)
+        if proc.poll() is not None:
+            return
     # A helper can ignore TERM, even after the leader has exited.
     with contextlib.suppress(ProcessLookupError):
         os.killpg(proc.pid, signal.SIGKILL)
@@ -435,8 +475,19 @@ def _supervise_compiler(owner: int, argv: list[str]) -> int:
     signal.signal(signal.SIGTERM, stop)
     if os.getppid() != owner or stopping:
         return 1
-    proc = subprocess.Popen(argv, start_new_session=True)
+    # The wrapper keeps its PID across exec and cannot start TeX until the
+    # project has independently verified and acknowledged this group.
+    fd = int(os.environ.pop(_COMPILER_FD))
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-S", __file__, "--start-compiler", str(fd), *argv],
+        start_new_session=True, pass_fds=(fd,),
+    )
     try:
+        group = _CompilerGroup.identify(proc.pid, os.getpid())
+        if group is None:
+            raise RuntimeError("cannot identify compiler group")
+        os.write(fd, f"{group.pid} {group.start}".encode())
+        os.close(fd)
         while not stopping and os.getppid() == owner:
             try:
                 return proc.wait(timeout=0.1)
@@ -466,16 +517,48 @@ def run_child(
         raise subprocess.SubprocessError("build cancelled")
     supervised = sys.platform == "linux" and argv[0] in COMPILERS
     command = [*compiler_supervisor(os.getpid()), *argv] if supervised else argv
-    proc = subprocess.Popen(
-        command, cwd=cwd, env=env, start_new_session=True, stdin=stdin,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    # Popen.__exit__ performs an unbounded wait even after a timed wait
-    # fails. Close the pipes explicitly and keep every wait bounded.
-    assert proc.stdout is not None and proc.stderr is not None
-    with proc.stdout, proc.stderr:
+    compiler: _CompilerGroup | None = None
+    with contextlib.ExitStack() as stack:
+        channel = report = None
+        if supervised:
+            channel, report = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            stack.enter_context(channel)
+            stack.enter_context(report)
+            env[_COMPILER_FD] = str(report.fileno())
+        proc = subprocess.Popen(
+            command, cwd=cwd, env=env, start_new_session=True, stdin=stdin,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            pass_fds=(report.fileno(),) if report is not None else (),
+        )
+        # Popen.__exit__ performs an unbounded wait even after a timed wait
+        # fails. Close the pipes explicitly and keep every wait bounded.
+        assert proc.stdout is not None and proc.stderr is not None
+        stack.enter_context(proc.stdout)
+        stack.enter_context(proc.stderr)
         try:
             deadline = time.monotonic() + timeout
+            if channel is not None and report is not None:
+                report.close()
+                ready = select.poll()
+                ready.register(channel, select.POLLIN)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if cancel is not None and cancel.is_set():
+                        raise subprocess.SubprocessError("build cancelled")
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    if ready.poll(max(1, int(min(remaining, 0.2) * 1000))):
+                        break
+                packet = channel.recv(128).split()
+                if len(packet) != 2 or not all(part.isdigit() for part in packet):
+                    raise subprocess.SubprocessError("compiler supervisor did not report its group")
+                pid, start = map(int, packet)
+                group = _CompilerGroup(pid, start)
+                if group != _CompilerGroup.identify(pid, proc.pid):
+                    raise subprocess.SubprocessError("compiler process identity changed")
+                compiler = group
+                channel.sendall(b"1")
+                channel.close()
             while True:
                 remaining = deadline - time.monotonic()
                 try:
@@ -489,10 +572,17 @@ def run_child(
                     if cancel.is_set():
                         raise subprocess.SubprocessError("build cancelled") from None
         except BaseException:
-            _stop_group(proc, grace=2.0 if supervised else 0.25)
+            _stop_group(proc, grace=2.0 if supervised else 0.25, compiler=compiler)
             raise
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--compiler"]:
     sys.exit(_supervise_compiler(int(sys.argv[2]), sys.argv[3:]))
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--start-compiler"]:
+    control = int(sys.argv[2])
+    if os.read(control, 1) != b"1":
+        sys.exit(1)
+    os.close(control)
+    os.execvp(sys.argv[3], sys.argv[3:])

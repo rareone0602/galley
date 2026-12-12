@@ -10,7 +10,7 @@ type Mode = 'accepted' | 'branch' | 'review'
 /** The build on screen, as against the one you last asked for. They come apart
  *  while latexmk runs, and stay apart if it fails: the paper you were reading
  *  is better company than an empty pane. */
-type Shown = { mode: Mode; stamp: number; branch: string | null }
+type Shown = { mode: Mode; stamp: number; branch: string | null; status: BuildStatus }
 
 /** What the stamped build status said, or why it could not be read. A
  *  backend without the route says so on screen, rather than the pane guessing
@@ -21,12 +21,17 @@ type StatusRead =
   | { kind: 'unsupported' }
   | { kind: 'error'; message: string }
 
-/** Branch and marked-up builds report their own revision through the compile poll. */
-export function pdfStamp(mode: Mode, accepted: StatusRead, work: BuildStatus | null, building: boolean) {
-  const read: StatusRead =
-    mode === 'accepted' ? accepted : work ? { kind: 'ok', status: work } : { kind: 'loading' }
+/** A status refresh can discover a newer generation while the old PDF is
+ *  still open. Only a viewer reload can advance its PDF revision. */
+function refreshed(view: Shown, status: BuildStatus): Shown {
+  const same = view.status.pdf === status.pdf && view.status.pdf_rev === status.pdf_rev
+  return { ...view, status: same ? status : { ...view.status, source_rev: status.source_rev, stale: true } }
+}
+
+export function pdfStamp(shown: Shown | null, empty: StatusRead, rebuilding: boolean) {
+  const read: StatusRead = shown ? { kind: 'ok', status: shown.status } : empty
   const status = read.kind === 'ok' ? read.status : null
-  return { read, status, stale: status?.stale === true && !building }
+  return { read, status, stale: status?.stale === true && !rebuilding }
 }
 
 /** The problem kind the backend uses for a citation an AI suggested and
@@ -115,11 +120,31 @@ export default function PdfPane({
   const modeNow = useRef(mode)
   modeNow.current = mode
 
-  /** Put a retained PDF on screen when nothing is there yet. A failed build
-   *  keeps the last good PDF, and a pane opened after the failure should show
-   *  it, stamped stale, rather than say there is none. */
-  function showRetained(which: Mode, built: string | null) {
-    setShown((prev) => prev ?? { mode: which, stamp: Date.now(), branch: built })
+  /** A failed build can fill an empty pane, or update the status of the
+   *  same PDF. It cannot replace a different document's badge. */
+  function showResult(which: Mode, built: string | null, result: BuildStatus, replace = false) {
+    const stamp = Date.now()
+    const requested = modeNow.current === which
+    setShown((prev) => {
+      if (result.pdf !== null && (replace || (!prev && requested))) {
+        return { mode: which, stamp, branch: built, status: result }
+      }
+      return prev?.mode === which && prev.branch === built ? refreshed(prev, result) : prev
+    })
+  }
+
+  async function refreshDisplayed(view: Shown) {
+    if (view.branch === null) return
+    // A save invalidates the last freshness check. Each save gets a new
+    // object so a slow reply cannot overwrite a later save or viewer reload.
+    const pending = { ...view, status: { ...view.status, stale: true } }
+    setShown((prev) => (prev === view ? pending : prev))
+    try {
+      const next = await (view.mode === 'review' ? api.reviewStatus(view.branch) : api.compileStatus(view.branch))
+      setShown((prev) => (prev === pending ? refreshed(view, next) : prev))
+    } catch {
+      // Keep the PDF stale if the branch can no longer be queried.
+    }
   }
 
   function stopPolling() {
@@ -144,7 +169,7 @@ export default function PdfPane({
       if (mine !== statusGeneration.current) return
       setStatusRead({ kind: 'ok', status })
       onStatusNow.current(status)
-      if (status.pdf !== null && modeNow.current === 'accepted') showRetained('accepted', null)
+      showResult('accepted', null, status)
     } catch (e) {
       if (mine !== statusGeneration.current || e instanceof Unreachable) return
       if (e instanceof HttpError && (e.status === 404 || e.status === 405)) {
@@ -179,12 +204,9 @@ export default function PdfPane({
       setWork(result)
       // Only a build that produced a PDF replaces the one on screen; a failed
       // one that kept the last good PDF fills an empty pane with it.
-      if (result.state === 'done' && result.ok) {
-        setShown({ mode: which, stamp: Date.now(), branch: built })
-        if (which === 'accepted') onBuiltNow.current?.()
-      } else if (result.pdf !== null) {
-        showRetained(which, built)
-      }
+      const succeeded = result.state === 'done' && result.ok === true
+      showResult(which, built, result, succeeded)
+      if (succeeded && which === 'accepted') onBuiltNow.current?.()
       if (which === 'accepted') void readStatus()
       /* A save that landed while this build was running is not in it, so it
        * is built now, or the PDF would sit a version behind. */
@@ -257,7 +279,10 @@ export default function PdfPane({
   const firstError = listed.find((p) => p.severity === 'error' && p.file)
   /** Amber is for a PDF that needs attention: the build failed, or the source
    *  moved and nothing is rebuilding it. Never for a routine rebuild. */
-  const { read, status: stamped, stale } = pdfStamp(mode, statusRead, work, building)
+  const sameTarget = !shown || (shown.mode === mode && shown.branch === (mode === 'accepted' ? null : branch))
+  const { read, status: stamped, stale } = pdfStamp(
+    shown, mode === 'accepted' ? statusRead : { kind: 'loading' }, building && sameTarget,
+  )
   /** The revision a review link is pinned to: the build's own source stamp.
    *  A marked-up review's line numbers belong to latexdiff's generated files,
    *  which nobody can open, so it offers no links. */
@@ -297,14 +322,14 @@ export default function PdfPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showInPdf?.nonce])
 
-  /* Save is Recompile, for your paper only: a save cannot change a branch.
-   * While another version is on screen, the status is read again instead, so
-   * coming back to your paper finds the stamp already true. */
+  /* Accepted inputs can also feed a marked review or a branch's absolute
+   * dependencies. Refresh the visible PDF even if a different build failed. */
   const lastSaved = useRef(savedAt)
   useEffect(() => {
     if (savedAt === undefined || savedAt === lastSaved.current) return
     lastSaved.current = savedAt
     if (!buildsPdf) return
+    if (shown?.branch) void refreshDisplayed(shown)
     if (mode !== 'accepted') {
       void readStatus()
       return
@@ -436,12 +461,12 @@ export default function PdfPane({
                 ? 'The last build failed.'
                 : 'It has not been rebuilt since.'}
             </span>
-            {firstError && (
+            {sameTarget && firstError && (
               <button className="tiny" onClick={() => jumpTo(firstError)} title="Open the source at the first error">
                 first error
               </button>
             )}
-            {firstError && linkFor(firstError)}
+            {sameTarget && firstError && linkFor(firstError)}
           </div>
         )}
 

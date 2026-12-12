@@ -8,6 +8,7 @@ what Galley sees is what your terminal sees.
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -73,7 +74,7 @@ class FileStatus:
 _MUTATING = {
     "add", "branch", "checkout", "clean", "commit", "config", "fetch", "merge", "mv",
     "pull", "push", "rebase", "reset", "restore", "rm", "switch", "update-ref", "worktree",
-    "hash-object", "read-tree", "update-index", "write-tree",
+    "hash-object", "read-tree", "update-index", "write-tree", "commit-tree",
 }
 
 
@@ -364,6 +365,58 @@ def _cache_entry(repo: Path, rel: str, mode: int) -> str:
     return f"{kind},{oid.strip()},{rel}"
 
 
+def _head_ref(repo: Path) -> str:
+    try:
+        return run(repo, "symbolic-ref", "--quiet", "HEAD").strip()
+    except GitError as exc:
+        if exc.returncode != 1:
+            raise
+        return "HEAD"  # detached
+
+
+def _check_commit_state(repo: Path, admin: Path) -> None:
+    from .source import git_bytes
+
+    if (any((admin / ref).exists() for ref in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"))
+            or git_bytes(repo, "ls-files", "-u", "-z")):
+        raise ValueError("finish the current Git operation before committing selected files")
+
+
+def _publish_commit(
+    repo: Path, admin: Path, scratch: Path, update: list[str], ref: str, head: str | None, oid: str,
+) -> None:
+    """Prepare the author's index under Git's lock, installing it only after CAS."""
+    from .files import open_regular, pinned_parent
+
+    # Start from the current index, including unrelated partial staging. Hold
+    # its normal lock across the ref update so checkout/add cannot interleave.
+    index = admin / "index"
+    pending = scratch / "pending"
+    with pinned_parent(index) as parent:
+        lock = os.open("index.lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666, dir_fd=parent)
+        try:
+            with os.fdopen(lock, "wb") as output:
+                _check_commit_state(repo, admin)
+                if index.exists():
+                    with open_regular(index) as original, pending.open("xb") as copy:
+                        shutil.copyfileobj(original, copy)
+                run(repo, *update, git_index=pending)
+                with pending.open("rb") as ready:
+                    shutil.copyfileobj(ready, output)
+            if _head_ref(repo) != ref:
+                raise ValueError("HEAD changed during staging. Refresh and try again.")
+            try:
+                run(repo, "update-ref", "--no-deref", ref, oid, head or "0" * len(oid))
+            except GitError as exc:
+                if run(repo, "rev-parse", "--verify", "--quiet", ref, check=False).strip() != (head or ""):
+                    raise ValueError("HEAD changed during staging. Refresh and try again.") from exc
+                raise
+            os.replace("index.lock", "index", src_dir_fd=parent, dst_dir_fd=parent)
+        except BaseException:
+            os.unlink("index.lock", dir_fd=parent)
+            raise
+
+
 def commit(repo: Path, message: str, paths: list[str]) -> str:
     """Commit a private index so Git never re-reads a recursive pathspec."""
     from .source import git_bytes
@@ -375,10 +428,9 @@ def commit(repo: Path, message: str, paths: list[str]) -> str:
         # A private index must never hide conflicts or finalize an in-progress
         # merge with just the selected files. The old partial commit refused it.
         admin = Path(run(repo, "rev-parse", "--absolute-git-dir").rstrip("\n"))
-        if (any((admin / ref).exists() for ref in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"))
-                or git_bytes(repo, "ls-files", "-u", "-z")):
-            raise ValueError("finish the current Git operation before committing selected files")
-        head = head_sha(repo) if has_commits(repo) else None
+        _check_commit_state(repo, admin)
+        ref = _head_ref(repo)
+        head = run(repo, "rev-parse", "--verify", "--quiet", ref, check=False).strip() or None
         selected = _stage_paths(repo, paths)
         update = ["update-index", "--add"]
         removed: list[str] = []
@@ -401,13 +453,10 @@ def commit(repo: Path, message: str, paths: list[str]) -> str:
             )
             if {os.fsdecode(row) for row in rows.split(b"\0") if row} != set(selected):
                 raise ValueError("staged changes do not match the selected files")
-            if (head_sha(repo) if has_commits(repo) else None) != head:
-                raise ValueError("HEAD changed during staging")
-            # Apply exactly the same blobs/deletions to the author's index,
-            # leaving any other staged work out of this commit.
-            run(repo, *update)
-            run(repo, "commit", "-m", message, git_index=index)
-        return head_sha(repo)
+            parent = ["-p", head] if head else []
+            oid = run(repo, "commit-tree", tree, *parent, "-m", message).strip()
+            _publish_commit(repo, admin, Path(scratch), update, ref, head, oid)
+        return oid
     except GitError:
         raise
     except (ValueError, OSError, RuntimeError) as exc:
