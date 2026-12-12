@@ -20,6 +20,9 @@ export const diffApi = {
  * Three ways a change can end up: your wording (the default), theirs
  * (accepted), or something you typed yourself, which beats both.
  *
+ * The tokenizer attaches the separator before an insertion to the preceding
+ * context. Accept that separator with the insertion, preserving other reflow.
+ *
  * This is the client half of a pair — `galley.segment.diff.apply_ops` is the
  * server half, and `tests/test_diff.py` pins them against each other.
  */
@@ -29,10 +32,25 @@ export function applyOps(
   edits: Record<number, string> = {},
 ): string {
   return ops
-    .map((op) => {
+    .map((op, i) => {
       if (op.id in edits) return edits[op.id]
-      // Equal context may have been rewrapped without an approval.
-      return accepted.has(op.id) ? op.new : op.old
+      if (accepted.has(op.id)) return op.new
+      const next = ops[i + 1]
+      if (op.type === 'equal' && next && insertsAsWritten(next, accepted, edits)) {
+        return op.old.slice(0, trailingBreakStart(op.old)) + op.new.slice(trailingBreakStart(op.new))
+      }
+      return op.old
     })
     .join('')
+}
+
+function insertsAsWritten(op: DiffOp, accepted: Set<number>, edits: Record<number, string>): boolean {
+  return op.type === 'change' && op.old === '' && op.new !== '' && accepted.has(op.id) && !(op.id in edits)
+}
+
+/** Scan backward in linear time using the same characters as apply_ops. */
+function trailingBreakStart(text: string): number {
+  let at = text.length
+  while (at > 0 && ' \t\r\n'.includes(text.charAt(at - 1))) at -= 1
+  return at
 }

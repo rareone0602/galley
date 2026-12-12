@@ -28,6 +28,24 @@ def test_inline_literal_whitespace_is_reviewable():
     assert diff_text(r"See \verb|a  b|.", r"See \verb|a b|.")[0].type == "change"
 
 
+@pytest.mark.parametrize(("old", "proposal", "expected"), [
+    ("% note", "% note\nNew assertion.", "% note\nNew assertion."),
+    ("% note   ", "% note\r\nNext.", "% note\r\nNext."),
+    ("Result.", "Result. Next.", "Result. Next."),
+    ("Result.\n", "Result.\n\nNext.", "Result.\n\nNext."),
+    ("First  line.\r\nResult.", "First line. Result. Next.", "First  line.\r\nResult. Next."),
+    ("First  line. Result. More  text.", "First line. Result.\nNext. More text.",
+     "First  line. Result.\nNext. More  text."),
+])
+def test_accepted_insertion_takes_only_its_separator(old, proposal, expected):
+    ops = diff_text(old, proposal)
+    insertion, = [op for op in ops if op.type == "change"]
+    assert not insertion.old
+    assert apply_ops(ops, {insertion.id}) == expected
+    assert apply_ops(ops, set()) == old
+    assert apply_ops(ops, {op.id for op in ops}) == proposal
+
+
 @pytest.fixture
 def live(paper_repo, tmp_path, git_helper):
     tree = tmp_path / "other"
@@ -37,6 +55,48 @@ def live(paper_repo, tmp_path, git_helper):
 
 def _diff(client, branch="other", **params):
     return client.get("/api/diff", params={"branch": branch, **params})
+
+
+@pytest.mark.parametrize("impostor", ["other-repo", "wrong-branch", "wrong-backlink", "moved-tip"])
+def test_live_source_requires_its_registered_checkout_and_pinned_tip(
+    config, live, paper_repo, tmp_path, git_helper, monkeypatch, impostor,
+):
+    if impostor == "other-repo":
+        # Even the same branch and commit in a clone cannot stand in for the checkout.
+        live.rename(tmp_path / "displaced")
+        git_helper(paper_repo, "clone", "-q", "-b", "other", str(paper_repo), str(live))
+    elif impostor == "wrong-branch":
+        # A branch switch after Git reported the registration can keep the same HEAD.
+        registered = worktree.trees(paper_repo)
+        git_helper(live, "switch", "-c", "different")
+        monkeypatch.setattr(worktree, "trees", lambda _: registered)
+    elif impostor == "wrong-backlink":
+        second = tmp_path / "second"
+        git_helper(paper_repo, "worktree", "add", "-qb", "second", str(second))
+        git_helper(second, "switch", "--ignore-other-worktrees", "other")
+        (live / ".git").write_bytes((second / ".git").read_bytes())
+    else:
+        checkout = source._checkout
+
+        def advance_after_pinning(repo, branch, ours):
+            if not ours:
+                git_helper(live, "commit", "--allow-empty", "-qm", "new tip")
+            return checkout(repo, branch, ours)
+
+        monkeypatch.setattr(source, "_checkout", advance_after_pinning)
+
+    def refuse_status(_):
+        pytest.fail("status read before worktree identity was verified")
+
+    monkeypatch.setattr(git, "status", refuse_status)
+    with pytest.raises(git.GitError):
+        source.find(config, {}, "other")
+
+
+def test_locked_live_checkout_is_still_readable(client, live, paper_repo, git_helper):
+    git_helper(paper_repo, "worktree", "lock", str(live))
+    (live / "main.tex").write_text("A proposal.")
+    assert _diff(client).json()["files"][0]["ops"][0]["new"] == "A proposal."
 
 
 @pytest.mark.parametrize("tracked", [True, False])
@@ -142,6 +202,27 @@ def _commit_and_detach(repo, live, git_helper):
     git_helper(repo, "worktree", "remove", str(live))
 
 
+@pytest.mark.parametrize("committed", [False, True])
+def test_numstat_paths_preserve_tabs_and_newlines(client, paper_repo, live, git_helper, committed):
+    rel = "main.tex\tsection\tone\nsecond.tex"
+    (live / rel).write_bytes(b"Proposal.\r\n")
+    git_helper(live, "add", "--", rel)
+    if committed:
+        _commit_and_detach(paper_repo, live, git_helper)
+    entry, = _diff(client).json()["files"]
+    assert entry["path"] == rel and entry["added"] == 1 and entry["removed"] == 0
+    assert entry["editable"] and entry["ops"][0]["new"] == "Proposal.\r\n"
+    assert _diff(client, path="main.tex").status_code == 404
+
+
+def test_committed_rename_uses_whole_destination_path(client, paper_repo, live, git_helper):
+    rel = "destination\tchapter.tex"
+    git_helper(live, "mv", "main.tex", rel)
+    _commit_and_detach(paper_repo, live, git_helper)
+    entry, = _diff(client).json()["files"]
+    assert entry["path"] == rel and entry["editable"] and not entry["deleted"]
+
+
 def test_diff_reads_a_single_commit_even_when_the_branch_moves(
     client, paper_repo, live, git_helper, monkeypatch,
 ):
@@ -159,6 +240,65 @@ def test_diff_reads_a_single_commit_even_when_the_branch_moves(
     entry, = result["files"]
     assert "".join(op["new"] for op in entry["ops"]) == "Proposed.\r\n"
     assert result["state"] != _diff(client).json()["state"]
+
+
+@pytest.mark.parametrize("rel", ["main.tex", "untracked.tex"])
+def test_live_review_state_hashes_exact_text_even_with_restored_mtime(client, live, monkeypatch, rel):
+    file = live / rel
+    file.write_bytes(b"First.\r\n")
+    original = file.stat()
+    (live / "extra.tex").write_text("Also changed.\n")
+    before = _diff(client, path=rel).json()
+    assert before["state"] == _diff(client).json()["state"]
+    assert before["state"] == client.get("/api/branches").json()[0]["state"]
+    file.write_bytes(b"Other.\r\n")
+    os.utime(file, ns=(original.st_atime_ns, original.st_mtime_ns))
+    current = client.get("/api/branches").json()[0]["state"]
+    assert before["state"] != current
+
+    def later_state(_):
+        pytest.fail("a later state read can label a diff with different proposal bytes")
+
+    monkeypatch.setattr(source.Source, "state", later_state)
+    after = _diff(client, path=rel).json()
+    assert after["state"] == current
+    assert "".join(op["new"] for op in after["files"][0]["ops"]) == "Other.\r\n"
+
+
+@pytest.mark.parametrize("when", ["listed", "read", "added", "removed", "tip"])
+def test_live_review_rejects_changes_during_enumeration_and_reading(
+    client, live, monkeypatch, git_helper, when,
+):
+    main = live / "main.tex"
+    main.write_bytes(b"First.\n")
+    other = live / "extra.tex"
+    other.write_text("Another.\n")
+    original = main.stat()
+    method = "changed" if when == "listed" else "read"
+    real = getattr(source.Source, method)
+    changed = False
+
+    def move(src, *args):
+        nonlocal changed
+        result = real(src, *args)
+        if not changed and (not args or args[0] == main.name):
+            changed = True
+            if when == "added":
+                (live / "late.tex").write_text("Appeared.\n")
+            elif when == "removed":
+                other.unlink()
+            elif when == "tip":
+                git_helper(live, "commit", "--allow-empty", "-qm", "Moved")
+            else:
+                main.write_bytes(b"Other.\n")
+                os.utime(main, ns=(original.st_atime_ns, original.st_mtime_ns))
+        return result
+
+    monkeypatch.setattr(source.Source, method, move)
+    response = _diff(client, path="main.tex")
+    assert changed and "files" not in response.json()
+    assert response.status_code == (500 if when == "tip" else 409)
+    assert _diff(client, path="main.tex").status_code == 200
 
 
 @pytest.mark.parametrize("side", ["base", "proposal"])
@@ -222,8 +362,9 @@ def test_strict_diff_preserves_working_bytes_and_fingerprint(client, paper_repo,
 @pytest.mark.parametrize("kind", [
     "binary", "add-add-binary", "modify-delete", "delete-modify", "symlink", "mode",
     "latin1-stage", "binary-driver", "binary-default", "latin1-working", "nul-working", "marker", "text",
+    "unverified",
 ])
-def test_continue_stages_only_resolved_text(config, paper_repo, git_helper, kind):
+def test_continue_stages_only_resolved_text(config, paper_repo, git_helper, kind, monkeypatch):
     repo = paper_repo
     target = repo / "conflict [1].tex"
 
@@ -260,7 +401,7 @@ def test_continue_stages_only_resolved_text(config, paper_repo, git_helper, kind
         git.run(repo, "rebase", "upstream")
     before = git_helper(repo, "ls-files", "-u", "-z")
     assert before and target.name in before
-    if kind in ("text", "mode", "latin1-stage", "binary"):
+    if kind in ("text", "mode", "latin1-stage", "binary", "unverified"):
         target.write_bytes("Resolved π.\n".encode())
     elif kind == "latin1-working":
         target.write_bytes(b"r\xe9solu\n")
@@ -268,6 +409,13 @@ def test_continue_stages_only_resolved_text(config, paper_repo, git_helper, kind
         target.write_bytes(b"resolved\0\n")
     elif kind == "marker":
         target.write_text("First.\n||||||| base\nLast.\n")
+
+    if kind == "unverified":
+        def refuse_checkout(path):
+            assert path == repo
+            raise git.GitError(["rev-parse"], 1, "checkout displaced")
+
+        monkeypatch.setattr(git, "verify_checkout", refuse_checkout)
 
     result = publish.continue_rebase(config)
     if kind == "text":
@@ -294,7 +442,8 @@ def _evidence_setup(client, opaque=False):
     link, = entry["claims"]
     confirmation = {
         **locator, "claim_hash": link["claim_hash"], "registry": entry["registry"],
-        "resolved_id": entry["resolved_id"], "confirmed": True,
+        "resolved_id": entry["resolved_id"], "record_fingerprint": entry["record_fingerprint"],
+        "confirmed": True,
     }
     return record, locator, confirmation
 
@@ -322,22 +471,57 @@ def test_confirmation_cannot_follow_a_mutated_claim_or_passage(client, paper_rep
         client.post("/api/evidence/passage", json=locator).raise_for_status()
     result = client.post("/api/evidence/confirm", json=stale)
     assert result.status_code == 409 and "Refresh" in result.json()["detail"]
-    current = client.get("/api/evidence").json()["entries"][0]["claims"][0]
+    entry = client.get("/api/evidence").json()["entries"][0]
+    current = entry["claims"][0]
     assert not current["author_confirmed"]
     if change in ("live", "refresh"):
         assert "four benchmarks" in current["claim_text"]
     if change == "opaque":
         assert current["claim_text"] == "A different claim."
-    fresh = {**stale, **locator, "claim_hash": current["claim_hash"], "resolved_id": record["resolved_id"]}
+    fresh = {**stale, **locator, "claim_hash": current["claim_hash"], "resolved_id": record["resolved_id"],
+             "record_fingerprint": entry["record_fingerprint"]}
     assert client.post("/api/evidence/confirm", json=fresh).json()["claims"][0]["author_confirmed"]
     stale["confirmed"] = False
     assert client.post("/api/evidence/confirm", json=stale).status_code == 409
     assert client.get("/api/evidence").json()["entries"][0]["claims"][0]["author_confirmed"]
 
 
+@pytest.mark.parametrize("changed", ["canonical", "bibliography"])
+def test_reverification_at_same_id_and_version_requires_a_new_passage_and_confirmation(
+    client, paper_repo, changed,
+):
+    bib = paper_repo / "references.bib"
+    bib.write_text("@book{result,title={A result},year={1997}}")
+    record, locator, stale = _evidence_setup(client)
+    assert client.post("/api/evidence/confirm", json=stale).json()["claims"][0]["author_confirmed"]
+    unchanged = client.post("/api/evidence/verify", json=record).json()
+    assert unchanged["record_fingerprint"] == stale["record_fingerprint"]
+    assert unchanged["claims"][0]["author_confirmed"]
+
+    if changed == "canonical":
+        record["canonical_bib"] = "@book{result,title={A different result}}"
+    else:
+        bib.write_text(bib.read_text().replace("1997", "1998"))
+    verified = client.post("/api/evidence/verify", json=record).json()
+    fingerprint = verified["record_fingerprint"]
+    assert fingerprint and fingerprint != stale["record_fingerprint"]
+    link, = verified["claims"]
+    assert link["reopened"] and not link["passage_located"] and not link["author_confirmed"]
+    fresh = {**stale, "record_fingerprint": fingerprint}
+    assert client.post("/api/evidence/confirm", json=stale).status_code == 409
+    assert client.post("/api/evidence/confirm", json=fresh).status_code == 409
+    # Re-locating identical text restores every other precondition.
+    assert client.post("/api/evidence/passage", json=locator).json()["record_fingerprint"] == fingerprint
+    assert client.get("/api/evidence").json()["entries"][0]["record_fingerprint"] == fingerprint
+    assert client.post("/api/evidence/confirm", json=stale).status_code == 409
+    assert client.post("/api/evidence/confirm", json=fresh).json()["claims"][0]["author_confirmed"]
+    assert client.post("/api/evidence/confirm", json={**stale, "confirmed": False}).status_code == 409
+
+
 def test_confirmation_requires_every_precondition(client):
     _, _, valid = _evidence_setup(client)
-    for field in ("claim_hash", "passage_quote", "page_or_section", "version_label", "registry", "resolved_id"):
+    for field in ("claim_hash", "passage_quote", "page_or_section", "version_label", "registry",
+                  "resolved_id", "record_fingerprint"):
         incomplete = {key: value for key, value in valid.items() if key != field}
         assert client.post("/api/evidence/confirm", json=incomplete).status_code == 422
     assert not client.get("/api/evidence").json()["entries"][0]["claims"][0]["author_confirmed"]

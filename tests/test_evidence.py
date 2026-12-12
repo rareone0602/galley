@@ -74,6 +74,7 @@ def _confirm(client, **overrides):
     claim = next(c for c in entry["claims"] if c["claim_span_id"] == request["claim_span_id"])
     return client.post("/api/evidence/confirm", json={
         **request, "registry": entry["registry"], "resolved_id": entry["resolved_id"],
+        "record_fingerprint": entry["record_fingerprint"],
         "claim_hash": claim["claim_hash"], "passage_quote": claim["passage_quote"],
         "page_or_section": claim["page_or_section"], "version_label": claim["version_label"],
     })
@@ -349,6 +350,28 @@ def test_the_stored_registry_title_is_checked_even_when_the_bib_fingerprint_matc
     assert client.get("/api/evidence").json()["entries"][0]["record_verified"] is False
     gate = _gate(client)
     assert not gate["draft_ok"] and gate["blocking_draft_keys"] == ["measured"]
+
+
+def test_legacy_record_gets_a_fingerprint_and_detects_later_canonical_changes(evidence, paper_repo):
+    client, _ = evidence
+    record = _verify(client).json()
+    _locate(client).raise_for_status()
+    _confirm(client).raise_for_status()
+    ledger = paper_repo / ".galley" / "evidence.json"
+    data = json.loads(ledger.read_text())
+    del data["entries"][0]["record_fingerprint"]
+    ledger.write_text(json.dumps(data))
+    restored, = client.get("/api/evidence").json()["entries"]
+    assert restored["record_fingerprint"] == record["record_fingerprint"]
+    assert restored["claims"][0]["author_confirmed"]
+
+    data = json.loads(ledger.read_text())
+    data["entries"][0]["canonical_bib"] = CROSSREF.replace("R. Author", "Another Author")
+    ledger.write_text(json.dumps(data))
+    changed, = client.get("/api/evidence").json()["entries"]
+    assert not changed["record_verified"] and changed["record_fingerprint"] is None
+    claim, = changed["claims"]
+    assert not claim["passage_located"] and not claim["author_confirmed"]
 
 
 def test_same_line_citations_of_one_key_require_separate_confirmations(evidence, paper_repo):

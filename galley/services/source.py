@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -29,6 +30,10 @@ class UnknownBranch(LookupError):
 
 class ReadOnly(ValueError):
     """The complete file cannot safely round-trip through the editor."""
+
+
+class ReviewChanged(OSError):
+    """A live checkout changed while a review was being prepared."""
 
 
 def git_bytes(repo: Path, *args: str) -> bytes:
@@ -114,14 +119,17 @@ def editable_text(rel: str, data: bytes) -> str:
         raise ReadOnly("file is not UTF-8") from exc
 
 
+def _read_text(handle: BinaryIO, rel: str, before: os.stat_result) -> str:
+    data = handle.read(files.MAX_TEXT_BYTES + 1)
+    after = os.fstat(handle.fileno())
+    if before.st_ctime_ns != after.st_ctime_ns or len(data) != min(before.st_size, files.MAX_TEXT_BYTES + 1):
+        raise ReviewChanged("file changed during review")
+    return editable_text(rel, data)
+
+
 def read_source(root: Path, rel: str) -> str:
     with open_source(root, rel) as handle:
-        before = os.fstat(handle.fileno())
-        data = handle.read(files.MAX_TEXT_BYTES + 1)
-        after = os.fstat(handle.fileno())
-        if before.st_ctime_ns != after.st_ctime_ns or len(data) != min(before.st_size, files.MAX_TEXT_BYTES + 1):
-            raise OSError("file changed during review")
-        return editable_text(rel, data)
+        return _read_text(handle, rel, os.fstat(handle.fileno()))
 
 
 def _tree_entry(repo: Path, commit: str, rel: str) -> tuple[str, str, str] | None:
@@ -155,30 +163,31 @@ def _committed_text(repo: Path, commit: str, rel: str, *, missing_ok: bool = Fal
     return editable_text(rel, data)
 
 
-def _live_changes(root: Path, base: str) -> list[git.FileChange]:
-    """Count untracked files only through the same pinned reader as the diff."""
-    changes: dict[str, git.FileChange] = {}
-    for row in git_bytes(root, "diff", "--no-renames", "--numstat", "-z", base).split(b"\0"):
-        if row:
-            added, removed, name = row.decode().split("\t", 2)
-            changes[name] = {
-                "path": name, "binary": added == "-",
-                "added": None if added == "-" else int(added),
-                "removed": None if removed == "-" else int(removed),
-            }
-    names = git_bytes(root, "ls-files", "--others", "--exclude-standard", "-z")
-    for name in names.decode().split("\0"):
-        if not name or name in changes or name.split("/")[0] in files.HIDDEN:
-            continue
-        try:
-            count = len(read_source(root, name).splitlines())
-        except FileNotFoundError:
-            continue
-        except ReadOnly:
-            # Leave the decision and the reason to the per-file diff reader.
-            count = None
-        changes[name] = {"path": name, "added": count, "removed": 0, "binary": False}
-    return [changes[name] for name in sorted(changes)]
+def _numstat(root: Path, *revisions: str) -> list[git.FileChange]:
+    """With -z only the two count separators are tabs. Paths are literal bytes."""
+    data = git_bytes(root, "diff", "--numstat", "-z", *revisions)
+    if data and not data.endswith(b"\0"):
+        raise git.GitError(["diff"], 1, "incomplete numstat record")
+    records = iter(data.split(b"\0"))
+    changes: list[git.FileChange] = []
+    try:
+        for row in records:
+            if not row:
+                continue
+            added, removed, name = row.split(b"\t", 2)
+            if not name:  # Renames and copies carry two separate path records.
+                next(records)
+                name = next(records)
+                if not name:
+                    raise ValueError("missing destination")
+            changes.append({
+                "path": name.decode(), "binary": added == b"-",
+                "added": None if added == b"-" else int(added),
+                "removed": None if removed == b"-" else int(removed),
+            })
+    except (ValueError, StopIteration) as exc:
+        raise git.GitError(["diff"], 1, "invalid numstat record") from exc
+    return changes
 
 
 def slug(branch: str) -> str:
@@ -195,6 +204,52 @@ def slug(branch: str) -> str:
 class SourceChange(git.FileChange):
     gone: bool
     editable: bool
+    # Compare identity and change time across enumeration and reading, even
+    # when an editor preserves the file size and modification time.
+    stamp: tuple[int, ...] | None
+
+
+def _live_changes(root: Path, base: str) -> list[SourceChange]:
+    changes = {entry["path"]: entry for entry in _numstat(root, "--no-renames", base)}
+    names = git_bytes(root, "ls-files", "--others", "--exclude-standard", "-z")
+    untracked = set(names.decode().split("\0")) - changes.keys() - {""}
+    for name in untracked:
+        if name.split("/")[0] not in files.HIDDEN:
+            changes[name] = {"path": name, "added": None, "removed": 0, "binary": False}
+
+    out: list[SourceChange] = []
+    for name, entry in sorted(changes.items()):
+        try:
+            with open_source(root, name) as handle:
+                info = os.fstat(handle.fileno())
+                if name in untracked:
+                    # Count from the same pinned file whose identity we record.
+                    # Let the proposal reader explain any read-only reason.
+                    with contextlib.suppress(ReadOnly):
+                        entry["added"] = len(_read_text(handle, name, info).splitlines())
+        except FileNotFoundError:
+            if name in untracked:
+                raise ReviewChanged("untracked file disappeared during enumeration") from None
+            out.append({**entry, "gone": True, "editable": False, "stamp": None})
+        except ReadOnly:
+            out.append({**entry, "added": None, "removed": None, "gone": False, "editable": False, "stamp": None})
+        else:
+            stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            out.append({**entry, "gone": False, "editable": not entry["binary"], "stamp": stamp})
+    return out
+
+
+@dataclass(frozen=True)
+class Proposal:
+    change: SourceChange
+    text: str | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class Review:
+    proposals: list[Proposal]
+    state: str
 
 
 class SourceInfo(TypedDict):
@@ -237,8 +292,7 @@ class Source:
     def changed(self) -> list[SourceChange]:
         """What this source holds that its base does not, file by file.
 
-        Two fields beyond the counts, and both exist to stop the merge pane
-        offering something it should not:
+        Two fields determine what the merge pane can offer.
 
         `gone` — the branch deleted this file. Without it the pane reads the
         deletion as "every sentence replaced by nothing", and taking that writes
@@ -248,19 +302,12 @@ class Source:
         `editable` — there is text here to compare. A figure that changed is
         worth naming and cannot be reviewed as sentences.
         """
-        entries = (
-            _live_changes(self.live, self.base)
-            if self.live is not None
-            else git.changed_files(self.repo, self.base, self.tip)
-        )
+        if self.live is not None:
+            return _live_changes(self.live, self.base)
         out: list[SourceChange] = []
-        for entry in entries:
-            try:
-                gone = not self.has(entry["path"])
-            except ReadOnly:
-                out.append({**entry, "added": None, "removed": None, "gone": False, "editable": False})
-                continue
-            out.append({**entry, "gone": gone, "editable": not entry["binary"] and not gone})
+        for entry in _numstat(self.repo, f"{self.base}...{self.tip}"):
+            gone = not self.has(entry["path"])
+            out.append({**entry, "gone": gone, "editable": not entry["binary"] and not gone, "stamp": None})
         return out
 
     def has(self, rel: str) -> bool:
@@ -287,24 +334,38 @@ class Source:
         """Files in the middle of a merge, which are not sentences yet."""
         return git.conflicted(self.live) if self.live is not None else []
 
-    def state(self) -> str:
-        """A fingerprint that moves when the source does.
-
-        The review holds a copy of the diff while you answer it, and the branch
-        underneath can move while you do — another agent is a process, not a
-        document. Comparing this with the one the diff was read at is how the
-        pane knows to say so. It happened once while this was being written.
-        """
-        parts = [self.tip]
-        if self.live is not None:
-            for entry in self.changed():
+    def review(self) -> Review:
+        """Hash the very strings handed to the diff, including their line endings."""
+        proposals: list[Proposal] = []
+        digest = hashlib.sha256()
+        digest.update(json.dumps([self.base, self.tip]).encode())
+        for entry in self.changed():
+            rel = entry["path"]
+            text = reason = None
+            if entry["editable"]:
                 try:
-                    with open_source(self.live, entry["path"]) as handle:
-                        modified = os.fstat(handle.fileno()).st_mtime_ns
-                except (FileNotFoundError, ReadOnly):
-                    modified = 0
-                parts.append(f"{entry['path']}:{modified}")
-        return hashlib.sha1("\n".join(parts).encode()).hexdigest()[:16]
+                    text = self.read(rel)
+                except ReadOnly as exc:
+                    reason = f"{rel} is read-only. {exc}"
+            elif not entry["gone"]:
+                reason = f"{rel} is read-only. Binary file or unsafe path."
+            proposals.append(Proposal(entry, text, reason))
+            # Opaque files have no positional decisions. Track their presence
+            # and metadata without loading arbitrarily large binary contents.
+            identity = hashlib.sha256(text.encode()).hexdigest() if text is not None else entry["stamp"]
+            digest.update(json.dumps([rel, entry["gone"], reason, identity]).encode())
+        return Review(proposals, digest.hexdigest())
+
+    def validate_review(self, review: Review) -> None:
+        """Detect replacements, additions and removals through the end of diffing."""
+        if self.live is None:
+            return
+        _require_checkout(self.repo, self.live, branch=self.branch, live_tip=self.tip)
+        if self.conflicts() or self.changed() != [p.change for p in review.proposals]:
+            raise ReviewChanged("proposal changed during review")
+
+    def state(self) -> str:
+        return self.review().state
 
     def as_dict(self) -> SourceInfo:
         return {
@@ -356,13 +417,15 @@ def built_in(cfg: Config, source: Source) -> Path:
     return cfg.paths.state_dir / "checkouts" / source.slug
 
 
-def _require_checkout(repo: Path, path: Path, *, branch: str | None = None) -> None:
-    """Verify both directions of the linked worktree registration."""
-    refusal = git.GitError(["worktree"], 1, "refusing to change an unverified or locked worktree")
+def _require_checkout(
+    repo: Path, path: Path, *, branch: str | None = None, live_tip: str | None = None,
+) -> None:
+    """Verify both directions of registration. A locked tree can still be read."""
+    refusal = git.GitError(["worktree"], 1, "unverified or locked worktree")
     if path.resolve() != path.absolute() or (path / ".git").is_symlink():
         raise refusal
     entry = next((t for t in worktree.trees(repo) if Path(t["path"]) == path), None)
-    if not entry or entry.get("locked"):
+    if not entry or (live_tip is None and entry.get("locked")):
         raise refusal
     if branch is None and not entry.get("detached"):
         raise refusal
@@ -373,6 +436,16 @@ def _require_checkout(repo: Path, path: Path, *, branch: str | None = None) -> N
     admin = Path(git.run(path, "rev-parse", "--absolute-git-dir").strip())
     if git.toplevel(path).resolve() != path or owner.resolve() != common.resolve():
         raise refusal
+    if live_tip is not None:
+        if (
+            entry.get("HEAD") != live_tip
+            or git.run(path, "symbolic-ref", "HEAD").strip() != f"refs/heads/{branch}"
+            or git.head_sha(path) != live_tip
+        ):
+            raise refusal
+        # The primary checkout has an actual .git directory and no backlink.
+        if admin == path / ".git" and admin == common and admin.is_dir():
+            return
     if admin.resolve().parent != common.resolve() / "worktrees":
         raise refusal
     try:
@@ -435,6 +508,7 @@ def build_tree(cfg: Config, source: Source, *, review: bool = False) -> Path:
         _require_checkout(source.repo, path)
         git.run(path, "clean", "-fdx")
     if source.live is not None:
+        _require_checkout(source.repo, source.live, branch=source.branch, live_tip=source.tip)
         _mirror_live(source.live, path, source.tip)
     return path
 
@@ -458,8 +532,8 @@ def delete(source: Source) -> None:
 def _build(cfg: Config, repo: Path, branch: str, row: LegacyBranch | None, ts: int) -> Source:
     tip = git.head_sha(repo, f"refs/heads/{branch}")
     live = _checkout(repo, branch, ours=False)
-    if live is not None and (live.resolve() != live or git.toplevel(live).resolve() != live):
-        raise git.GitError(["worktree"], 1, "the source checkout moved")
+    if live is not None:
+        _require_checkout(repo, live, branch=branch, live_tip=tip)
     return Source(
         repo=repo,
         branch=branch,

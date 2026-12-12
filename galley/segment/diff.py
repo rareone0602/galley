@@ -1,12 +1,8 @@
 """Sentence-granular diffs between two versions of a LaTeX file.
 
 The output is a flat list of *ops* covering the whole file in order. An `equal`
-op is text both sides agree on; a `change` op carries the old text and the new
-text side by side. The resulting buffer is then, exactly::
-
-    "".join(op.new if accepted[op.id] else op.old for op in ops)
-
-which is why Galley never applies a partial patch. The client decides which
+op aligns text both sides agree on, allowing for reflow. A `change` op carries
+the old text and the new text side by side. The client decides which
 changes it accepts, assembles the whole buffer, and the backend writes that
 buffer to the file. There is no patch offset to get wrong.
 """
@@ -172,9 +168,24 @@ def apply_ops(
     assert is the same arithmetic the merge pane does.
     """
     edited = edited or {}
-    return "".join(
-        edited[op.id]
-        if op.id in edited
-        else (op.new if op.id in accepted else op.old)
-        for op in ops
-    )
+    parts: list[str] = []
+    for i, op in enumerate(ops):
+        if op.id in edited:
+            parts.append(edited[op.id])
+        elif op.id in accepted:
+            parts.append(op.new)
+        elif op.type == "equal" and i + 1 < len(ops):
+            # The tokenizer attaches the separator *before* an insertion to
+            # the preceding sentence or comment. Take only that separator.
+            following = ops[i + 1]
+            if (
+                following.type == "change" and not following.old and following.new
+                and following.id in accepted and following.id not in edited
+            ):
+                gap = " \t\r\n"
+                parts.append(op.old.rstrip(gap) + op.new[len(op.new.rstrip(gap)):])
+            else:
+                parts.append(op.old)
+        else:
+            parts.append(op.old)
+    return "".join(parts)
