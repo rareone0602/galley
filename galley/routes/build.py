@@ -117,13 +117,16 @@ def register(app: FastAPI, d: Deps) -> None:
         def verify_checkout() -> None:
             if source is None:
                 return
-            # find checks the common directory, registration in both
-            # directions and symbolic HEAD. Compare with the queued identity
-            # too, including a live tree that has since become detached.
+            # Verify the live checkout directly and re-resolve through find so
+            # common dir, registration backlink, symbolic HEAD, and pinned tip
+            # all match the queued build identity.
             try:
+                source.verify()
                 fresh = find(d.cfg, {}, source.branch)
             except UnknownBranch as exc:
                 raise ValueError("The build branch no longer exists.") from exc
+            except git.GitError as exc:
+                raise ValueError("The build checkout changed. Compile again.") from exc
             if (fresh.live, fresh.tip) != (source.live, source.tip):
                 raise ValueError("The build checkout changed. Compile again.")
 
@@ -156,6 +159,7 @@ def register(app: FastAPI, d: Deps) -> None:
                 branch_ledger = source.live or checkout
                 verify_checkout()
                 prepared = latex.snapshot_source(checkout, directory, d.cfg.paths.state_dir, mirrored_from=source.live)
+                verify_checkout()
                 prepared_rev = revision.stamp(checkout, working=source.live is not None, content_root=prepared)
             if prepared_rev != branch_rev:
                 return latex.CompileResult(
