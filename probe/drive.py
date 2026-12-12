@@ -248,7 +248,7 @@ async def main():
     print(f"seeded a session to review: {REVIEW_TREE}")
     print(f"seeded another agent's branch:  {FOREIGN_TREE}")
     chrome = subprocess.Popen(
-        [CHROME, "--headless=new", f"--remote-debugging-port={PORT}", "--no-sandbox",
+        [CHROME, "--headless=new", "--password-store=basic", f"--remote-debugging-port={PORT}", "--no-sandbox",
          "--disable-gpu", "--window-size=1600,1000", f"--user-data-dir={HERE}/chrome", APP],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
