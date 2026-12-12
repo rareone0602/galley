@@ -31,16 +31,17 @@ def only(problems, severity):
 
 
 @needs_latexmk
-@pytest.mark.skipif(shutil.which("lualatex") is None, reason="LuaLaTeX is not installed")
-def test_the_project_can_select_lualatex(tmp_path) -> None:
-    (tmp_path / ".latexmkrc").write_text("$pdf_mode = 4;\n")
+def test_auto_build_ignores_executable_project_setup_and_disables_shell_escape(tmp_path) -> None:
+    (tmp_path / ".latexmkrc").write_text('die "project rc executed";\n')
     (tmp_path / "main.tex").write_text(
-        "\\documentclass{article}\n\\usepackage{fontspec}\n\\begin{document}\n"
-        "\\directlua{tex.sprint('Built with LuaLaTeX.')}\n\\end{document}\n"
+        "\\documentclass{article}\n\\begin{document}\n"
+        "\\ifnum\\pdfshellescape=0 Safe.\\else\\errmessage{Shell escape enabled}\\fi\n"
+        "\\end{document}\n"
     )
     result = latex.compile_pdf(tmp_path, "main.tex", tmp_path / "out")
     assert result.ok, result.log_tail
     assert result.pdf is not None and result.pdf.exists()
+    assert result.pdf.with_suffix(".fls").is_file()
 
 
 @needs_latexmk
@@ -193,7 +194,7 @@ def test_marked_review_cannot_insert_a_preamble_into_a_driver_outside_scratch(
     (accepted / "body.tex").write_text("Before.\n")
     (proposed / "body.tex").write_text("After.\n")
     monkeypatch.setattr(latex, "latexdiff_available", lambda: True)
-    monkeypatch.setattr(latex.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, "Markup\n"))
+    monkeypatch.setattr(latex, "run_child", lambda *a, **kw: subprocess.CompletedProcess(a, 0, "Markup\n"))
     monkeypatch.setattr(latex, "_dif_preamble", lambda *a, **kw: latex.DIF_PREAMBLE_MARK)
     monkeypatch.setattr(latex, "compile_pdf", lambda *a, **kw: pytest.fail("the driver must be inside scratch"))
 
@@ -212,7 +213,8 @@ def test_marked_review_temporary_preamble_cannot_overwrite_a_paper_file(tmp_path
     scratch_name = accepted / "_dif_a.tex"
     scratch_name.write_text("The author's own source.\n")
     monkeypatch.setattr(latex, "latexdiff_available", lambda: True)
-    monkeypatch.setattr(latex.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, "Markup\n"))
+    monkeypatch.setattr(latex, "run_child", lambda *a, **kw: subprocess.CompletedProcess(a, 0, "Markup\n"))
+    monkeypatch.setattr(latex, "_dif_preamble", lambda *a, **kw: latex.DIF_PREAMBLE_MARK)
     monkeypatch.setattr(latex, "compile_pdf", lambda *a, **kw: latex.CompileResult(True, None, [], ""))
 
     result = latex.latexdiff_pdf(accepted, proposed, "main.tex", tmp_path / "out", changed=["body.tex"])
@@ -243,9 +245,7 @@ def test_the_marked_up_build_finds_the_driver_and_compiles(tmp_path) -> None:
 
 
 @needs_latexmk
-def test_the_accepted_tree_is_never_written_through_its_hard_links(tmp_path) -> None:
-    """The scratch copy is hard-linked for speed; writing without unlinking
-    first would edit the paper itself."""
+def test_review_leaves_the_accepted_driver_and_sections_intact(tmp_path) -> None:
     accepted, proposed = tmp_path / "accepted", tmp_path / "proposed"
     for root, sentence in ((accepted, "Before."), (proposed, "After.")):
         (root / "sections").mkdir(parents=True)

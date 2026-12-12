@@ -17,17 +17,17 @@ from collections.abc import Callable
 from typing import Literal
 
 from pydantic import BaseModel, Field, computed_field
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # The compile log records the paths of the files it read exactly the way the
 # synctex file does, so the same rule turns them back into files of yours. One
 # owner for it, or the log and the PDF could disagree about which file a line
 # is in.
-from ..config import child_env
+from ..config import checked_main_tex, project_relative, run_child
 from . import revision
 from .synctex import project_path
-from .files import atomic_write
+from .files import atomic_write, editable_path
 
 
 @dataclass(frozen=True)
@@ -60,6 +60,7 @@ class CompileResult:
     pdf: Path | None
     problems: list[Problem]
     log_tail: str
+    inputs: dict[str, str] = field(default_factory=dict[str, str])
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -72,15 +73,14 @@ class CompileResult:
 
 def compile_pdf(repo: Path, main_tex: str, outdir: Path, timeout: float = 600) -> CompileResult:
     """Run latexmk and report only what a human has to act on."""
+    checked_main_tex(repo, main_tex)
     outdir.mkdir(parents=True, exist_ok=True)
-    # Keep the existing pdfTeX default for projects without local build setup.
-    # Where an rc file exists, let it choose LuaLaTeX or XeLaTeX instead.
-    local_setup = any((repo / name).is_file() for name in (".latexmkrc", "latexmkrc"))
-    mode = ["-e", "$pdf_mode = 1 unless $pdf_mode;"] if local_setup else ["-pdf"]
-    proc = subprocess.run(
+    # rc files are executable Perl. Even the first automatic build must
+    # ignore them and disable TeX's default restricted shell escape.
+    proc = run_child(
         [
             "latexmk",
-            *mode,
+            "-norc", "-pdf", "-no-shell-escape", "-recorder",
             # Recompile also retries a failed build after its setup changes.
             "-g",
             # Writes <stem>.synctex.gz beside the PDF: the map from a point on
@@ -93,10 +93,7 @@ def compile_pdf(repo: Path, main_tex: str, outdir: Path, timeout: float = 600) -
             main_tex,
         ],
         cwd=repo,
-        capture_output=True,
-        text=True,
         timeout=timeout,
-        env=child_env(),
     )
     stem = Path(main_tex).stem
     log_path = outdir / f"{stem}.log"
@@ -144,7 +141,10 @@ def place_beside(pdf: Path, repo: Path, main_tex: str) -> Path:
     quietly disagreed with the paper. Copied through a temporary file, so a
     viewer holding it open never reads half of one.
     """
-    target = repo / Path(main_tex).with_suffix(".pdf")
+    target = checked_main_tex(repo, main_tex).with_suffix(".pdf")
+    editable_path(repo, target.relative_to(repo.resolve()).as_posix())
+    if target.is_symlink():
+        raise ValueError("refusing to publish through a PDF symlink")
     atomic_write(target, pdf.read_bytes())
     return target
 
@@ -409,11 +409,11 @@ def _dif_preamble(workdir: Path, timeout: float = 60) -> str:
         a, b = Path(directory) / "old.tex", Path(directory) / "new.tex"
         a.write_text("\\documentclass{article}\n\\begin{document}\nold\n\\end{document}\n")
         b.write_text("\\documentclass{article}\n\\begin{document}\nnew\n\\end{document}\n")
-        proc = subprocess.run(
-            ["latexdiff", str(a), str(b)], capture_output=True, text=True, timeout=timeout, env=child_env(),
-        )
+        proc = run_child(["latexdiff", str(a), str(b)], timeout=timeout)
     match = _PREAMBLE_BLOCK.search(proc.stdout)
-    return match.group(0) if match else ""
+    if proc.returncode or not match:
+        raise RuntimeError("latexdiff failed to generate its markup preamble")
+    return match.group(0)
 
 
 def find_documentclass(tree: Path, main_tex: str, depth: int = 4) -> Path | None:
@@ -462,11 +462,9 @@ def latexdiff_pdf(
     CPU and produced nothing at all, while diffing the one changed section takes
     0.12 seconds. Same marked-up PDF, four orders of magnitude apart.
 
-    The accepted tree is hard-linked into a scratch copy so the compile has the
-    real figures, styles and bibliography without duplicating them; the diffed
-    files are unlinked before being written, so the originals are never touched.
+    The scratch copy has independent files, including unchanged inputs that
+    a build tool might open for writing.
     """
-    changed = [c for c in (changed or []) if c.endswith(".tex")]
     if not changed:
         return CompileResult(
             ok=False,
@@ -491,9 +489,8 @@ def latexdiff_pdf(
     outdir.mkdir(parents=True, exist_ok=True)
     tree = outdir.resolve() / "tree"
     if tree.exists():
-        shutil.rmtree(tree, ignore_errors=True)
-    # Hard links: near-instant, and cheap on disk. Every write below unlinks
-    # first, so the paper's own files can never be modified through them.
+        shutil.rmtree(tree)
+
     def ignored(directory: str, names: list[str]) -> set[str]:
         current = Path(directory)
         return {
@@ -503,45 +500,28 @@ def latexdiff_pdf(
             or (current / name).resolve() == outdir.resolve()
         }
 
-    def link_or_copy(src: str, dst: str) -> str:
-        try:
-            os.link(src, dst)
-            return dst
-        except OSError:
-            return shutil.copy2(src, dst)
-
-    shutil.copytree(accepted_repo, tree, symlinks=True, ignore=ignored, copy_function=link_or_copy)
+    shutil.copytree(accepted_repo, tree, symlinks=True, ignore=ignored)
     revision.confine_source_links(tree, accepted_repo)
 
-    marked = 0
+    failures: list[Problem] = []
     accepted_root, proposed_root = accepted_repo.resolve(), proposed_repo.resolve()
     for rel in changed:
-        accepted_file = revision.contained_path(accepted_root, accepted_root / rel)
-        proposed_file = revision.contained_path(proposed_root, proposed_root / rel)
-        target = revision.contained_path(tree, tree / rel)
-        if accepted_file is None or proposed_file is None or target is None or not proposed_file.is_file():
-            continue
-        proc = subprocess.run(
-            ["latexdiff", str(accepted_file), str(proposed_file)],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=child_env(),
-        )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.unlink(missing_ok=True)  # break the hard link, never write through it
-        target.write_text(proc.stdout)
-        marked += 1
-
-    if not marked:
-        return CompileResult(
-            ok=False,
-            pdf=None,
-            problems=[Problem("error", "latexdiff produced no markup for any changed file")],
-            log_tail="",
-        )
+        try:
+            if not rel.lower().endswith(".tex"):
+                raise ValueError("expected a TeX source file")
+            accepted_file = editable_path(accepted_root, rel)
+            proposed_file = editable_path(proposed_root, rel)
+            target = editable_path(tree, rel)
+            if not accepted_file.is_file() or not proposed_file.is_file():
+                raise ValueError("missing input")
+            proc = run_child(["latexdiff", str(accepted_file), str(proposed_file)], timeout=timeout)
+            if proc.returncode or not proc.stdout.strip():
+                raise ValueError(f"exit {proc.returncode}, no usable markup")
+            atomic_write(target, proc.stdout.encode())
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            failures.append(Problem("error", f"latexdiff failed for {rel}: {exc}", rel))
+    if failures:
+        return CompileResult(False, None, failures, "")
 
     driver = find_documentclass(tree, main_tex)
     if driver is None:
@@ -559,7 +539,10 @@ def latexdiff_pdf(
         )
     source = driver.read_text(errors="replace")
     if DIF_PREAMBLE_MARK not in source:
-        preamble = _dif_preamble(tree, timeout=60)
+        try:
+            preamble = _dif_preamble(tree, timeout=min(timeout, 60))
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            return CompileResult(False, None, [Problem("error", str(exc), main_tex)], "")
         match = _DOCUMENTCLASS.search(source)
         assert match is not None  # find_documentclass only returns files that match
         source = source[: match.end()] + "\n" + preamble + source[match.end() :]
@@ -596,6 +579,7 @@ class BuildProblem(BaseModel):
 class BuildAttempt(BaseModel):
     pdf: str | None = None
     pdf_rev: str | None = None
+    inputs: dict[str, str] = Field(default_factory=dict)
     ok: bool | None = None
     problems: list[BuildProblem] = Field(default_factory=lambda: [])
     log_tail: str | None = None
@@ -612,14 +596,34 @@ class BuildStore:
         self.generations = self.directory / "generations"
 
     def read(self) -> BuildAttempt:
+        if self.manifest.is_symlink() or self.directory.is_symlink():
+            return BuildAttempt(ok=False, error="Invalid build manifest path")
         try:
             attempt = BuildAttempt.model_validate_json(self.manifest.read_bytes())
         except FileNotFoundError:
-            return BuildAttempt(pdf=self.legacy_pdf.name if self.legacy_pdf.is_file() else None)
-        if attempt.pdf is not None and not (self.directory / attempt.pdf).is_file():
-            attempt.pdf = None
-            attempt.pdf_rev = None
+            return BuildAttempt()
+        except ValueError:
+            return BuildAttempt(ok=False, error="Invalid build manifest")
+        if attempt.pdf is not None and not self._valid_pdf(attempt.pdf):
+            return BuildAttempt(ok=False, error="Invalid or missing build PDF")
         return attempt
+
+    def _valid_pdf(self, name: str) -> bool:
+        try:
+            project_relative(name)
+            parts = Path(name).parts
+            if (len(parts) < 3 or parts[0] != self.generations.name
+                    or not re.fullmatch(r"build-[a-z0-9_]{8}", parts[1])):
+                return False
+            allowed: set[tuple[str, ...]] = {(self.legacy_pdf.name,)}
+            if self.legacy_pdf.name == "latexdiff.pdf":
+                allowed.add((".galley", "latexdiff.pdf"))
+            if parts[2:] not in allowed:
+                return False
+            path = self.directory.resolve() / name
+            return path.resolve(strict=True) == path and path.is_file()
+        except (ValueError, RuntimeError, OSError):
+            return False
 
     def path(self, attempt: BuildAttempt) -> Path:
         return self.directory / attempt.pdf if attempt.pdf else self.legacy_pdf
@@ -632,12 +636,13 @@ class BuildStore:
         blockers: Callable[[], list[str]],
         *,
         copy_beside: Callable[[Path], Path] | None = None,
+        dependency_root: Path | None = None,
     ) -> BuildAttempt:
         self.directory.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
-            return self._run(source_rev, compile_in, current_rev, blockers, copy_beside)
+            return self._run(source_rev, compile_in, current_rev, blockers, copy_beside, dependency_root)
         finally:
             os.close(descriptor)
 
@@ -648,14 +653,17 @@ class BuildStore:
         current_rev: Callable[[], str],
         blockers: Callable[[], list[str]],
         copy_beside: Callable[[Path], Path] | None,
+        dependency_root: Path | None,
     ) -> BuildAttempt:
         previous = self.read()
         directory: Path | None = None
         published = False
         try:
             problems = self._citation_problems(blockers())
-            attempt = BuildAttempt(pdf=previous.pdf, pdf_rev=previous.pdf_rev, ok=False)
+            attempt = BuildAttempt(pdf=previous.pdf, pdf_rev=previous.pdf_rev, inputs=previous.inputs, ok=False)
             if not problems:
+                if self.generations.is_symlink():
+                    raise ValueError("invalid generations directory")
                 self.generations.mkdir(exist_ok=True)
                 directory = Path(tempfile.mkdtemp(prefix="build-", dir=self.generations))
                 built = compile_in(directory)
@@ -667,25 +675,31 @@ class BuildStore:
                     )
                     for problem in built.problems
                 )
-                if current_rev() != source_rev:
+                problems.extend(self._citation_problems(blockers()))
+                if current_rev() != source_rev or (
+                    dependency_root is not None and built.inputs != revision.fingerprints(dependency_root, built.inputs)
+                ):
                     problems.append(BuildProblem(
                         kind="source_changed", message="Paper inputs changed during the build. Compile again.",
                     ))
-                problems.extend(self._citation_problems(blockers()))
                 if built.ok and built.pdf and built.pdf.is_file() and not any(
                     problem.severity == "error" for problem in problems
                 ):
+                    name = str(built.pdf.relative_to(self.directory))
+                    if not built.pdf.is_relative_to(directory) or not self._valid_pdf(name):
+                        raise ValueError("invalid build PDF path")
                     if copy_beside is not None:
                         copy_beside(built.pdf)
-                    attempt.pdf = str(built.pdf.relative_to(self.directory))
-                    attempt.pdf_rev = source_rev
+                    attempt.pdf = name
+                    attempt.inputs = built.inputs
+                    attempt.pdf_rev = revision.build_stamp(source_rev, built.inputs)
                     attempt.ok = True
                 elif not any(problem.severity == "error" for problem in problems):
                     problems.append(BuildProblem(kind="build_error", message="The build did not produce a usable PDF."))
             attempt.problems = problems
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             attempt = BuildAttempt(
-                pdf=previous.pdf, pdf_rev=previous.pdf_rev, ok=False, error=str(exc),
+                pdf=previous.pdf, pdf_rev=previous.pdf_rev, inputs=previous.inputs, ok=False, error=str(exc),
                 problems=[BuildProblem(kind="build_error", message=str(exc))],
             )
         try:

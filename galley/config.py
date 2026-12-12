@@ -12,13 +12,29 @@ paper repo that is not actually a git repository.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import signal
+import subprocess
+import threading
+import time
 import tomllib
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 CONFIG_NAME = "galley.local.toml"
+PROJECT_INTERNAL = frozenset({".git", ".worktrees", ".galley"})
+
+# A parent Git invocation (including a hook) can otherwise redirect a child
+# away from the repository selected by its working directory.
+GIT_ENV_VARS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX", "GIT_NAMESPACE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+)
 
 # If either of these is in the parent environment, the Agent SDK's child process
 # inherits it and bills per token instead of using the logged-in subscription.
@@ -51,6 +67,29 @@ SESSION_ENV_VARS = (
 
 class ConfigError(RuntimeError):
     """Raised for a configuration problem the user must fix before starting."""
+
+
+def project_relative(rel: str) -> None:
+    """Check the original spelling before pathlib can collapse components."""
+    if "\0" in rel or any(part in ("", ".", "..") for part in rel.split("/")):
+        raise ValueError("expected a canonical project-relative path")
+
+
+def checked_main_tex(repo: Path, name: object) -> Path:
+    """The root can be absent, but must always name a file in this checkout."""
+    try:
+        if not isinstance(name, str) or name.startswith("-") or "\\" in name:
+            raise ValueError
+        project_relative(name)
+        root = repo.resolve()
+        target = root / name
+        resolved = target.resolve().relative_to(root)
+        if (PROJECT_INTERNAL.intersection(Path(name).parts + resolved.parts)
+                or target.suffix.lower() == ".pdf" or target.is_dir()):
+            raise ValueError
+        return target
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigError("[paper] main_tex must be a relative source path inside paper_repo") from exc
 
 
 @dataclass(frozen=True)
@@ -150,7 +189,7 @@ class Config:
 
     @property
     def main_tex_path(self) -> Path:
-        return self.paths.paper_repo / self.paper.main_tex
+        return checked_main_tex(self.paths.paper_repo, self.paper.main_tex)
 
     @property
     def builds_a_pdf(self) -> bool:
@@ -223,7 +262,7 @@ def load(path: Path | None = None, *, notices: bool = True, create_state: bool =
 
     paths_raw = raw.get("paths", {})
     paths = Paths(
-        paper_repo=_required(paths_raw, "paper_repo"),
+        paper_repo=_required(paths_raw, "paper_repo").resolve(),
         state_dir=_path(paths_raw, "state_dir") or (root / ".galley"),
         code_mirror=_path(paths_raw, "code_mirror"),
         # Galley's own, unless the config points elsewhere. Absent if neither
@@ -286,6 +325,7 @@ def validate(
 
     if not (cfg.paths.paper_repo / ".git").exists():
         raise ConfigError(f"paper_repo {cfg.paths.paper_repo} is not a git repository")
+    checked_main_tex(cfg.paths.paper_repo, cfg.paper.main_tex)
     # Named but absent is a mistake worth stopping for; not named at all is not.
     if cfg.paths.code_mirror is not None and not cfg.paths.code_mirror.is_dir():
         raise ConfigError(f"code_mirror {cfg.paths.code_mirror} does not exist")
@@ -314,14 +354,60 @@ def validate(
 
 
 def child_env() -> dict[str, str]:
-    """The environment an agent is spawned with: yours, minus two kinds of thing.
+    """The environment for a Galley child process.
 
     The billing keys, which would charge the API instead of your subscription,
     for Claude and for Codex alike. And anything naming the Claude Code session Galley itself was started from
     — start Galley from inside one and the agent would otherwise inherit that
-    session's id, its message socket and its effort level.
+    session's id, its message socket and its effort level. Git must also
+    discover the checkout from its own working directory.
     """
     env = os.environ.copy()
-    for var in (*BILLING_ENV_VARS, *SESSION_ENV_VARS):
+    for var in (*BILLING_ENV_VARS, *SESSION_ENV_VARS, *GIT_ENV_VARS):
         env.pop(var, None)
     return env
+
+
+# asyncio.to_thread copies the calling context. Cancelling its task alone
+# cannot interrupt a worker thread blocked inside communicate().
+child_cancel: ContextVar[threading.Event | None] = ContextVar("child_cancel", default=None)
+
+
+def run_child(
+    argv: list[str], *, timeout: float, cwd: Path | None = None, env_extra: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Keep a timed-out command's helpers from outliving their scratch tree."""
+    env = child_env()
+    if env_extra:
+        env.update((k, v) for k, v in env_extra.items() if k not in GIT_ENV_VARS)
+    cancel = child_cancel.get()
+    if cancel is not None and cancel.is_set():
+        raise subprocess.SubprocessError("build cancelled")
+    with subprocess.Popen(
+        argv, cwd=cwd, env=env, start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as proc:
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                try:
+                    stdout, stderr = proc.communicate(timeout=remaining if cancel is None else min(0.2, remaining))
+                    break
+                except subprocess.TimeoutExpired as exc:
+                    if cancel is None or time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(argv, timeout, exc.output, exc.stderr) from exc
+                    if cancel.is_set():
+                        raise subprocess.SubprocessError("build cancelled") from None
+        except BaseException:
+            # Even if the leader exits, a helper can ignore TERM or hold a
+            # pipe open. Address the group again before leaving the context.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=0.25)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            raise
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)

@@ -71,7 +71,9 @@ export const filesApi = {
       '/api/files/upload' + qs({ name: file.name, parent, replace }),
       {
         method: 'POST',
-        headers: { 'Content-Type': file.type || 'application/octet-stream' },
+        // Always send opaque bytes, even when the browser guesses a JSON MIME
+        // type. The shared client attaches the session header to this POST.
+        headers: { 'Content-Type': 'application/octet-stream' },
         body: file,
       },
     ),

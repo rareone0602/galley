@@ -172,9 +172,9 @@ def _stamp(repo: Path, sources: list[str]) -> tuple[tuple[str, int, int], ...]:
     out: list[tuple[str, int, int]] = []
     for rel in sources:
         try:
-            info = (repo / rel).stat()
+            info = files.editable_path(repo, rel).stat()
             out.append((rel, info.st_mtime_ns, info.st_size))
-        except OSError:
+        except (OSError, ValueError):
             # Listed by git but not on disk: a deleted file you have not
             # committed yet. Record the absence, so restoring it rebuilds.
             out.append((rel, -1, -1))
@@ -191,8 +191,8 @@ def _build(repo: Path, sources: list[str]) -> ProjectIndex:
     for rel in sources:
         suffix = Path(rel).suffix.lower()
         try:
-            text = (repo / rel).read_text(errors="replace")
-        except OSError:
+            text = files.editable_path(repo, rel).read_text(errors="replace")
+        except (OSError, ValueError):
             continue
         read += 1
         if suffix in BIB_SUFFIXES:

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
 
-from ..config import child_env
+from ..config import PROJECT_INTERNAL, project_relative, run_child
 
 
 class FileChange(TypedDict):
@@ -48,6 +48,10 @@ class GitError(RuntimeError):
         self.stderr = stderr
 
 
+class GitReadError(GitError):
+    """A revision or blob could not be read. Its contents are unknown."""
+
+
 @dataclass(frozen=True)
 class FileStatus:
     path: str
@@ -63,6 +67,29 @@ class FileStatus:
         return self.index == "?"
 
 
+_MUTATING = {
+    "add", "branch", "checkout", "clean", "commit", "config", "fetch", "merge", "mv",
+    "pull", "push", "rebase", "reset", "restore", "rm", "switch", "update-ref", "worktree",
+}
+
+
+def verify_checkout(repo: Path) -> None:
+    """Never let Git discover a parent checkout or use a displaced gitfile."""
+    root = repo.resolve()
+    meta = root / ".git"
+    identity = run(repo, "rev-parse", "--show-toplevel", "--absolute-git-dir").splitlines()
+    if len(identity) == 2 and Path(identity[0]) == root and not meta.is_symlink() and repo.absolute() == root:
+        gitdir = Path(identity[1])
+        if meta.is_dir() and gitdir == meta:
+            return
+        # A linked worktree's administrative directory points back to its
+        # .git file. Checking only --show-toplevel misses a copied gitfile.
+        back = gitdir / "gitdir"
+        if meta.is_file() and back.is_file() and Path(back.read_text().rstrip("\n")).resolve() == meta:
+            return
+    raise GitError(["rev-parse"], 1, f"{repo} is not the expected Git worktree")
+
+
 def run(
     repo: Path,
     *args: str,
@@ -70,16 +97,18 @@ def run(
     timeout: float = 120,
     env_extra: dict[str, str] | None = None,
 ) -> str:
-    env = child_env()
-    if env_extra:
-        env.update(env_extra)
+    command = args[2:] if args[:1] == ("-c",) else args
+    if command and command[0] in _MUTATING and command[:2] != ("worktree", "list"):
+        verify_checkout(repo)
+    # check-ignore accepts literal pathnames only and rejects the 'literal'
+    # magic bit. Prefix a leading colon there so it cannot introduce magic.
+    options = ["--literal-pathspecs"]
+    if command[:1] == ("check-ignore",):
+        options = []
+        args = tuple("./" + arg if arg.startswith(":") else arg for arg in args)
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo), *args],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
+        proc = run_child(
+            ["git", *options, "-C", str(repo), *args], timeout=timeout, env_extra=env_extra,
         )
     except subprocess.TimeoutExpired as exc:
         # A remote that accepts the connection and then says nothing hangs here
@@ -173,10 +202,14 @@ def changed_against(tree: Path, base: str) -> list[FileChange]:
         # entirely; `seed_working_copy` skips the same two names.
         if not rel or rel in known or rel.split("/")[0] in (".worktrees", ".galley"):
             continue
-        # A symlink into `/scratch` outlives what it points at, so `is_file`
-        # rather than `exists`, and the read below is guarded anyway.
-        if (tree / rel).is_file():
-            files.append({"path": rel, **_new_file(tree / rel)})
+        try:
+            path = (tree / rel).resolve()
+            if PROJECT_INTERNAL.intersection(path.relative_to(tree.resolve()).parts):
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if path.is_file():
+            files.append({"path": rel, **_new_file(path)})
     return sorted(files, key=lambda entry: entry["path"])
 
 
@@ -233,11 +266,24 @@ def _numstat(out: str) -> list[FileChange]:
 
 
 def show(repo: Path, rev: str, path: str) -> str:
-    """A file's content at a revision; empty string if it did not exist."""
+    """Only an empty, successful tree lookup confirms absence.
+
+    Read the exact blob identified by that lookup, even if a branch moves.
+    """
     try:
-        return run(repo, "show", f"{rev}:{path}")
-    except GitError:
-        return ""
+        project_relative(path)
+        entry = run(repo, "ls-tree", "-z", "--end-of-options", rev, "--", path)
+        if not entry:
+            return ""
+        info, _, name = entry.partition("\t")
+        _, kind, oid = info.split()
+        if name != path + "\0" or kind != "blob":
+            raise ValueError("expected one file")
+        return run(repo, "cat-file", "blob", oid)
+    except GitError as exc:
+        raise GitReadError(exc.args_, exc.returncode, exc.stderr) from exc
+    except (OSError, ValueError) as exc:
+        raise GitReadError(["show", f"{rev}:{path}"], -1, str(exc)) from exc
 
 
 def merge_base(repo: Path, a: str, b: str) -> str:
@@ -245,13 +291,7 @@ def merge_base(repo: Path, a: str, b: str) -> str:
 
 
 def branch_exists(repo: Path, name: str) -> bool:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"refs/heads/{name}"],
-        capture_output=True,
-        text=True,
-        env=child_env(),
-    )
-    return proc.returncode == 0
+    return bool(run(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}", check=False).strip())
 
 
 def commit(repo: Path, message: str, paths: list[str]) -> str:

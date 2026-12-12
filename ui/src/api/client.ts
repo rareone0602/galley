@@ -58,11 +58,43 @@ export const connection = {
 /** A hub that cannot reach the project, or the machine, answers for it. */
 const NOT_THERE = new Set([502, 503, 504])
 
+const CSRF_HEADER = 'X-Galley-CSRF'
+let sessionToken: Promise<string> | undefined
+
+/** Share the first session request between concurrent saves and uploads. */
+function csrfToken(): Promise<string> {
+  sessionToken ??= reach('/api/csrf', { cache: 'no-store' })
+    .then(async (response) => {
+      if (!response.ok) throw new HttpError(response.statusText, response.status)
+      const { token } = (await response.json()) as { token: string }
+      if (!token) throw new Error('Missing Galley session token')
+      return token
+    })
+    .catch((error: unknown) => {
+      sessionToken = undefined
+      throw error
+    })
+  return sessionToken
+}
+
 /** `fetch`, with the connection kept track of. */
 export async function reach(input: string, init?: RequestInit): Promise<Response> {
+  const mutation = !['GET', 'HEAD', 'OPTIONS'].includes((init?.method ?? 'GET').toUpperCase())
+  const token = mutation ? await csrfToken() : null
+  const send = (value: string | null) => {
+    if (!value) return fetch(at(input), init)
+    const headers = new Headers(init?.headers)
+    headers.set(CSRF_HEADER, value)
+    return fetch(at(input), { ...init, headers, mode: 'same-origin' })
+  }
   let res: Response
   try {
-    res = await fetch(at(input), init)
+    res = await send(token)
+    // Only replay an explicit middleware refusal, before the handler ran.
+    if (token && res.status === 403 && res.headers.get(CSRF_HEADER) === 'required') {
+      if ((await sessionToken) === token) sessionToken = undefined
+      res = await send(await csrfToken())
+    }
   } catch (e) {
     if (init?.signal?.aborted) throw e
     note(false)

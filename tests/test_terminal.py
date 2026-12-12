@@ -29,7 +29,7 @@ def _read_until(ws, marker: bytes, seconds: float = 10.0) -> bytes:
     [
         {"origin": "http://127.0.0.1:8124", "host": "127.0.0.1:8124"},
         {"origin": "http://localhost:5173", "host": "127.0.0.1:8124"},  # the dev server
-        {"origin": "http://127.0.0.1:8231", "host": "localhost"},  # through a tunnel and the hub
+        {"origin": "http://127.0.0.1:8231", "host": "127.0.0.1:8231"},  # through a tunnel and the hub
     ],
 )
 def test_a_page_served_on_loopback_may_open_a_terminal(headers) -> None:

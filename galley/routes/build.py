@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from ..config import child_cancel
 from ..services import latex, revision
 from ..services.source import Source, build_tree
 from ..services.work import WorkState
@@ -58,6 +60,11 @@ def register(app: FastAPI, d: Deps) -> None:
         target = source.slug if source else "accepted"
         return f"{'review' if review else 'compile'}:{target}"
 
+    def dependency_root(source: Source | None, review: bool) -> Path | None:
+        # A detached build is already pinned to the entire commit. Marked
+        # reviews take graphics and data from the accepted checkout.
+        return repo if source is None or review else source.live
+
     def status(
         source: Source | None, review: bool, attempt: latex.BuildAttempt | None = None
     ) -> BuildStatus:
@@ -67,6 +74,9 @@ def register(app: FastAPI, d: Deps) -> None:
         if attempt is None:
             attempt = store.read()
         current = stamp(source, review)
+        root = dependency_root(source, review)
+        if root is not None:
+            current = revision.build_stamp(current, revision.fingerprints(root, attempt.inputs))
         return BuildStatus(
             state=state, elapsed_seconds=elapsed,
             source_rev=current, pdf_rev=attempt.pdf_rev,
@@ -97,7 +107,9 @@ def register(app: FastAPI, d: Deps) -> None:
                 prepared = latex.snapshot_source(repo, directory, d.cfg.paths.state_dir)
                 prepared_rev = revision.stamp(repo, content_root=prepared)
             else:
-                checkout = build_tree(d.cfg, source, review=review)
+                # Include ignored figures and data in live builds too. Snapshot
+                # the checkout directly, without modifying it or its index.
+                checkout = source.live or build_tree(d.cfg, source, review=review)
                 branch_ledger = source.live or checkout
                 prepared = latex.snapshot_source(checkout, directory, d.cfg.paths.state_dir, mirrored_from=source.live)
                 prepared_rev = revision.stamp(checkout, working=source.live is not None, content_root=prepared)
@@ -109,7 +121,7 @@ def register(app: FastAPI, d: Deps) -> None:
             if blockers():
                 return latex.CompileResult(False, None, [], "")
             if source is not None and review:
-                changed = [entry["path"] for entry in source.changed() if entry["editable"]]
+                changed = [entry["path"] for entry in source.changed() if entry["path"].lower().endswith(".tex")]
                 output = directory / ".galley"
                 result = latex.latexdiff_pdf(
                     repo, prepared, main_tex, output, changed=changed, allow_compile=allow_review_compile,
@@ -119,8 +131,15 @@ def register(app: FastAPI, d: Deps) -> None:
                         sidecar = output / (Path(main_tex).stem + suffix)
                         if sidecar.is_file() and sidecar != result.pdf.with_suffix(suffix):
                             sidecar.replace(result.pdf.with_suffix(suffix))
-                return result
-            return latex.compile_pdf(prepared, main_tex, directory)
+                tree = review_tree
+            else:
+                result = latex.compile_pdf(prepared, main_tex, directory)
+                tree = prepared
+                output = directory
+            if result.ok and tree is not None and dependency_root(source, review) is not None:
+                recorder = output / (Path(main_tex).stem + ".fls")
+                result.inputs = revision.recorded_inputs(tree, recorder, main_tex)
+            return result
 
         def blockers() -> list[str]:
             # Check both sides of a review because latexdiff builds from the accepted bibliography.
@@ -136,6 +155,7 @@ def register(app: FastAPI, d: Deps) -> None:
         result = store.run(
             current, compile_in, lambda: stamp(source, review), blockers,
             copy_beside=(lambda pdf: latex.place_beside(pdf, repo, main_tex)) if source is None else None,
+            dependency_root=dependency_root(source, review),
         )
         d.note("compile.run", {
             "mode": "review" if review else "branch" if source else "accepted",
@@ -143,6 +163,26 @@ def register(app: FastAPI, d: Deps) -> None:
             "ok": result.ok, "problems": len(result.problems), "auto": auto,
         })
         return result
+
+    def start(source: Source | None, review: bool, auto: bool) -> None:
+        name = key(source, review)
+        if d.work.state(name).state == "running":
+            return
+        cancelled = threading.Event()
+        token = child_cancel.set(cancelled)
+        try:
+            d.work.start(name, lambda: run(source, review, auto))
+        finally:
+            child_cancel.reset(token)
+        slot = d.work.state(name)
+
+        def finished(task: asyncio.Task[None]) -> None:
+            if task.cancelled():
+                cancelled.set()
+                slot.state, slot.error, slot.task = "failed", "build cancelled", None
+
+        if slot.task is not None:
+            slot.task.add_done_callback(finished)
 
     def require_latex(source: Source | None) -> None:
         exists = d.cfg.builds_a_pdf if source is None else source.has(main_tex)
@@ -154,7 +194,7 @@ def register(app: FastAPI, d: Deps) -> None:
     async def compile_paper(body: CompileRequest = CompileRequest()) -> BuildStatus:
         source = await asyncio.to_thread(d.source_for, body.branch)
         require_latex(source)
-        d.work.start(key(source, False), lambda: run(source, False, body.auto))
+        start(source, False, body.auto)
         return await asyncio.to_thread(status, source, False)
 
     @app.get("/api/build/status", response_model=BuildStatus)
@@ -172,7 +212,7 @@ def register(app: FastAPI, d: Deps) -> None:
         if source is None:
             raise HTTPException(400, "a review needs a branch")
         require_latex(source)
-        d.work.start(key(source, True), lambda: run(source, True, False))
+        start(source, True, False)
         return await asyncio.to_thread(status, source, True)
 
     @app.get("/api/review", response_model=BuildStatus)

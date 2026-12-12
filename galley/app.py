@@ -13,7 +13,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.responses import Response
 
-from .config import Config, load
+from .config import Config, checked_main_tex, load
 from .db import Database
 from .loopback import LOOPBACK, LoopbackOnly
 from .routes import Deps, register_all
@@ -70,6 +70,7 @@ def create_app(
     registry_fetcher: RegistryFetcher | None = None,
 ) -> FastAPI:
     cfg = cfg or load(create_state=False)
+    checked_main_tex(cfg.paths.paper_repo, cfg.paper.main_tex)
     deps = Deps(
         cfg=cfg,
         work=WorkTable(),
@@ -95,11 +96,8 @@ def create_app(
     app.state.cfg, app.state.work, app.state.deps = cfg, deps.work, deps
     register_all(app, deps)
     app.add_middleware(Compress)
-    # Bound to every address, Galley was opened to the network on purpose and
-    # goes by whatever name the network gives it. Otherwise it answers to this
-    # machine's own names, and to the one address it was told to listen on.
-    if cfg.server.bind not in ("0.0.0.0", "::"):
-        app.add_middleware(LoopbackOnly, also=frozenset({cfg.server.bind}) - LOOPBACK)
+    # A wildcard bind does not make an arbitrary Host trustworthy.
+    app.add_middleware(LoopbackOnly, also=frozenset({cfg.server.bind}) - LOOPBACK)
 
     # The UI is mounted last: it claims "/", which would otherwise shadow the
     # API routes registered above it.

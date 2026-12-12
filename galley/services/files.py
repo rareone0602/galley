@@ -32,6 +32,7 @@ from typing import BinaryIO, Literal, Self
 
 from pydantic import BaseModel, Field, model_validator
 
+from ..config import PROJECT_INTERNAL, project_relative
 from . import git, revision
 
 
@@ -84,7 +85,7 @@ MAX_TEXT_BYTES = 2 * 1024 * 1024
 # So one is still readable: the front of it, read-only, and the bar says so.
 PREVIEW_BYTES = 512 * 1024
 
-HIDDEN = (".worktrees", ".git", ".galley")
+HIDDEN = PROJECT_INTERNAL
 
 # A new name has to survive three readers: LaTeX, which cannot `\input` a name
 # containing a space or any of # % $ & { } ~ ^ \ ; git; and whatever filesystem
@@ -242,9 +243,11 @@ def resolve(repo: Path, rel: str) -> Path:
     resolves symlinks first, a link inside the project that points out of it
     escapes exactly like `../` does.
     """
-    if not rel or rel.startswith("/"):
-        raise ValueError("a path must be relative to the project root")
-    target = (repo / rel).resolve()
+    project_relative(rel)
+    try:
+        target = (repo / rel).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("cannot resolve project path") from exc
     target.relative_to(repo.resolve())  # raises ValueError if it escapes
     return target
 
@@ -381,7 +384,8 @@ def refuse_plumbing(rel: str) -> None:
     The rail never shows them, so nothing in the UI can ask for this — but the
     routes are reachable by hand, and `git rm -f .git` is not recoverable.
     """
-    if rel.split("/")[0] in HIDDEN:
+    project_relative(rel)
+    if HIDDEN.intersection(rel.split("/")):
         raise Refused(f"{rel} is Galley's own plumbing, not part of the paper")
 
 
@@ -398,8 +402,7 @@ def _folder(repo: Path, parent: str) -> Path:
     """The folder something is about to go into. `""` is the project root."""
     if not parent:
         return repo.resolve()
-    refuse_plumbing(parent)
-    target = resolve(repo, parent)
+    target = editable_path(repo, parent)
     if not target.is_dir():
         raise Refused(f"there is no folder {parent} — create it first")
     return target
@@ -417,8 +420,9 @@ def _entry(repo: Path, rel: str) -> Path:
     exactly like `../` does. It is not what a write wants: deleting a link
     should remove the link, not the file at the far end of it.
     """
-    resolve(repo, rel)
-    return repo / rel
+    editable_path(repo, rel)
+    parent, _, name = rel.rpartition("/")
+    return _folder(repo, parent) / name
 
 
 def _is_there(path: Path) -> bool:
@@ -428,7 +432,7 @@ def _is_there(path: Path) -> bool:
 
 def _is_tracked(repo: Path, rel: str) -> bool:
     """Does git know this path? A folder counts if anything under it is tracked."""
-    return bool(git.run(repo, "ls-files", "--", rel, check=False).strip())
+    return bool(git.run(repo, "ls-files", "-z", "--", rel))
 
 
 # -- changing the project -----------------------------------------------------
@@ -766,6 +770,9 @@ def edit_lock(repo: Path) -> Generator[None, None, None]:
 
 def editable_path(repo: Path, rel: str) -> Path:
     refuse_plumbing(rel)
+    parent, _, _ = rel.rpartition("/")
+    if parent:
+        refuse_plumbing(resolve(repo, parent).relative_to(repo.resolve()).as_posix())
     target = resolve(repo, rel)
     refuse_plumbing(target.relative_to(repo.resolve()).as_posix())
     return target

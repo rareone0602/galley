@@ -45,7 +45,8 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 
 from .config import CONFIG_NAME, child_env
-from .loopback import LoopbackOnly, local_origin
+from .loopback import CSRF_HEADER, LoopbackOnly, local_origin
+from .services import git
 
 #: Where the hub keeps generated configs, project state, logs and the registry.
 HOME_ENV_VAR = "GALLEY_HUB_HOME"
@@ -136,6 +137,9 @@ class Project:
     pid: int | None = None
     #: When you last opened it, which is what puts it near the top of the list.
     opened_at: float | None = None
+    start_ticks: int | None = None
+    executable: str | None = None
+    process: subprocess.Popen[bytes] | None = None
 
     @property
     def slug(self) -> str:
@@ -150,6 +154,7 @@ class Project:
         return {
             "repo": str(self.repo), "socket": str(self.socket), "config": str(self.config),
             "pid": self.pid, "opened_at": self.opened_at,
+            "start_ticks": self.start_ticks, "executable": self.executable,
         }
 
 
@@ -196,10 +201,10 @@ def scan(roots: list[Path], depth: int = SCAN_DEPTH) -> list[Path]:
 
 
 def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, env=child_env(), timeout=20
-    )
-    return proc.stdout.strip() if proc.returncode == 0 else ""
+    try:
+        return git.run(repo, *args, timeout=20).strip()
+    except git.GitError:
+        return ""
 
 
 def main_tex(repo: Path) -> str:
@@ -211,8 +216,10 @@ def main_tex(repo: Path) -> str:
     if (repo / "main.tex").is_file():
         return "main.tex"
     for candidate in sorted(repo.glob("*.tex")):
-        with contextlib.suppress(OSError):
-            if "\\documentclass" in candidate.read_text(encoding="utf-8", errors="replace")[:20000]:
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            resolved = candidate.resolve()
+            resolved.relative_to(repo.resolve())
+            if "\\documentclass" in resolved.read_text(encoding="utf-8", errors="replace")[:20000]:
                 return candidate.name
     return "main.tex"
 
@@ -272,16 +279,22 @@ def address() -> str:
         return socket.gethostname()
 
 
-def _alive(pid: int | None) -> bool:
-    if not pid:
-        return False
+def _identity(pid: int, config: Path, sock: Path) -> tuple[int, str] | None:
+    """Only a Galley launched for this exact config and socket can match."""
+    if pid <= 1:
+        return None
+    proc = Path("/proc") / str(pid)
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+        # Field 2 is a parenthesized name which may itself contain ')'.
+        fields = (proc / "stat").read_bytes().rpartition(b") ")[2].split()
+        start = int(fields[19])  # field 22
+        executable = str((proc / "exe").readlink())
+        args = (proc / "cmdline").read_bytes().split(b"\0")[1:]
+        if args == [b"-m", b"galley", b"--config", os.fsencode(config), b"--uds", os.fsencode(sock), b""]:
+            return start, executable
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 
 class RepoSummary(BaseModel):
@@ -325,6 +338,8 @@ class RegistryProject(BaseModel):
     config: Path
     pid: int | None = None
     opened_at: float | None = None
+    start_ticks: int | None = None
+    executable: str | None = None
 
 
 class Hub:
@@ -359,7 +374,7 @@ class Hub:
                 continue
             # A registry written when each project had a port has no socket.
             sock = item.socket or self._socket_for(repo)
-            project = Project(repo, sock, item.config, item.pid, item.opened_at)
+            project = Project(repo, sock, item.config, item.pid, item.opened_at, item.start_ticks, item.executable)
             out[str(project.repo)] = project
         return out
 
@@ -453,6 +468,9 @@ class Hub:
                     start_new_session=True,
                 )
             project.pid = proc.pid
+            project.process = proc
+            identity = _identity(proc.pid, project.config, project.socket)
+            project.start_ticks, project.executable = identity or (None, None)
             self._save()
             deadline = time.time() + START_TIMEOUT_SECONDS
             while time.time() < deadline:
@@ -475,17 +493,44 @@ class Hub:
                 self._save()
 
     def _kill(self, project: Project) -> None:
-        if project.pid is not None and _alive(project.pid):
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(project.pid, signal.SIGTERM)
-            for _ in range(50):
-                if not _alive(project.pid):
-                    break
-                time.sleep(0.1)
-            else:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(project.pid, signal.SIGKILL)
+        proc, pid = project.process, project.pid
+        if proc is not None:
+            # An unreaped child still owns its PID. Popen also serializes
+            # poll and wait, and reaps promptly on graceful shutdown.
+            if proc.pid == pid and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        elif pid is not None and pid > 1 and project.start_ticks and project.executable:
+            self._stop_registered(project, pid)
+        project.process = None
         project.pid = None
+        project.start_ticks = None
+        project.executable = None
+
+    def _stop_registered(self, project: Project, pid: int) -> None:
+        # Pin the process *before* inspecting /proc. PID reuse between the
+        # check and the signal can then only produce ProcessLookupError.
+        if project.socket != self._socket_for(project.repo) or not hasattr(os, "pidfd_open"):
+            return
+        expected = (project.start_ticks, project.executable)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            fd = os.pidfd_open(pid)
+            try:
+                if _identity(pid, project.config, project.socket) != expected:
+                    return
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+                for _ in range(50):
+                    if _identity(pid, project.config, project.socket) != expected:
+                        return
+                    time.sleep(0.1)
+                if _identity(pid, project.config, project.socket) == expected:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+            finally:
+                os.close(fd)
 
     def shutdown(self) -> None:
         for project in self.projects.values():
@@ -538,12 +583,16 @@ def create_app(hub: Hub) -> FastAPI:
         return OpenRepoResponse(url=project.url, config=str(project.config))
 
     @app.get("/hub/go", response_class=HTMLResponse, response_model=None)
-    def go(path: str = "") -> Response:
+    def go(request: Request, path: str = "") -> Response:
         """Start a repository's Galley and send the browser to it.
 
         A plain link, so that opening needs no popup and a middle click gives
         a new tab. A failure comes back as a page that says why.
         """
+        if getattr(request.state, "browser_navigation", False):
+            # Keep middle-click and new tabs, but only open a project through
+            # the token-checked POST. Never interpolate the path into script.
+            return HTMLResponse(OPEN_PROJECT, headers={"Cache-Control": "no-store"})
         try:
             project = hub.open(path.strip())
         except (ValueError, RuntimeError) as exc:
@@ -580,19 +629,34 @@ def create_app(hub: Hub) -> FastAPI:
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(502, str(exc)) from exc
 
-    async def relay(request: Request, sock: Path, path: str, again: Callable[[], Awaitable[Path]], name: str, back: str) -> Response:
+    def upstream_target(request: Request | WebSocket, slug: str) -> bytes:
+        # ASGI's path parameter is already decoded. Reusing it as a URL
+        # would decode a literal percent escape for a second time upstream.
+        prefix = f"/p/{slug}/".encode()
+        raw = request.scope["raw_path"]
+        if not raw.startswith(prefix):
+            raise HTTPException(400, "invalid project prefix")
+        query = request.scope["query_string"]
+        return b"/" + raw[len(prefix):] + (b"?" + query if query else b"")
+
+    async def relay(request: Request, sock: Path, slug: str, again: Callable[[], Awaitable[Path]], name: str, back: str) -> Response:
         """Pass a request to what listens on `sock`, and its answer back.
 
         `again` brings the far end back when it has gone, a stopped project or
         a dropped tunnel, and the request is then sent once more.
         """
-        headers = [(k, v) for k, v in request.headers.raw if k.decode("latin-1").lower() not in HOP_BY_HOP]
+        # The hub has validated the browser session. Keep its credentials and
+        # browser metadata out of the internal Unix-socket request.
+        private = HOP_BY_HOP | {"origin", "referer", "cookie", "user-agent", CSRF_HEADER.lower()}
+        headers = [(k, v) for k, v in request.headers.raw
+                   if k.decode("latin-1").lower() not in private and not k.lower().startswith(b"sec-fetch-")]
+        url = httpx.URL("http://localhost", raw_path=upstream_target(request, slug))
         has_body = "content-length" in request.headers or "transfer-encoding" in request.headers
 
         async def send(to: Path) -> httpx.Response:
             upstream = client_for(to).build_request(
                 request.method,
-                httpx.URL(path="/" + path, query=request.url.query.encode()),
+                url,
                 headers=headers,
                 content=request.stream() if has_body else None,
             )
@@ -631,7 +695,7 @@ def create_app(hub: Hub) -> FastAPI:
         response.raw_headers = passed
         return response
 
-    async def relay_socket(ws: WebSocket, ready: Callable[[], Awaitable[Path]], path: str) -> None:
+    async def relay_socket(ws: WebSocket, ready: Callable[[], Awaitable[Path]], slug: str) -> None:
         """A WebSocket, passed through: a terminal, here or a machine away."""
         from websockets.asyncio.client import unix_connect
         from websockets.exceptions import ConnectionClosed
@@ -640,15 +704,15 @@ def create_app(hub: Hub) -> FastAPI:
             await ws.close(code=1008)
             return
         try:
+            target = upstream_target(ws, slug).decode("ascii")
             sock = await ready()
-        except HTTPException:
+        except (HTTPException, UnicodeError):
             await ws.close(code=1008)
             return
-        query = ws.url.query
         try:
             upstream = await unix_connect(
                 str(sock),
-                f"ws://localhost/{path}" + (f"?{query}" if query else ""),
+                f"ws://localhost{target}",
                 # This end checked the page's origin; the far end checks ours.
                 origin="http://localhost",
                 compression=None,
@@ -705,11 +769,11 @@ def create_app(hub: Hub) -> FastAPI:
         project = hub.by_slug(slug)
         if project is None:
             return HTMLResponse(_failure(slug, "the hub has not opened a project by that name", back), status_code=404)
-        return await relay(request, project.socket, path, lambda: started(slug), str(project.repo), back)
+        return await relay(request, project.socket, slug, lambda: started(slug), str(project.repo), back)
 
     @app.websocket("/p/{slug}/{path:path}")
     async def through_socket(ws: WebSocket, slug: str, path: str) -> None:
-        await relay_socket(ws, lambda: started(slug), path)
+        await relay_socket(ws, lambda: started(slug), slug)
 
     return app
 
@@ -725,6 +789,21 @@ def _failure(what: str, reason: str, back: str) -> str:
 
 
 KIT = "https://rareone0602.github.io/phy_friends/lib/style/site"
+
+OPEN_PROJECT = """<!doctype html><title>Galley</title><body><script>
+async function openProject() {
+  const path = new URL(location.href).searchParams.get('path')
+  const { token } = await (await fetch('../api/csrf', { cache: 'no-store' })).json()
+  const response = await fetch('open', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'X-Galley-CSRF': token },
+    body: JSON.stringify({ path })
+  })
+  const result = await response.json()
+  if (!response.ok) throw new Error(result.detail)
+  location.replace('../' + result.url)
+}
+openProject().catch(error => { document.body.textContent = error.message })
+</script></body>"""
 
 PAGE = """<!doctype html>
 <html lang="en-GB">
@@ -828,8 +907,9 @@ function draw() {
   })
 }
 
-function post(url, body) {
-  return fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+async function post(url, body) {
+  const { token } = await (await fetch('api/csrf', { cache: 'no-store' })).json()
+  return fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'X-Galley-CSRF': token }, body: JSON.stringify(body) })
 }
 
 async function load(rescan) {

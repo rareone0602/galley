@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Iterable
 from pathlib import Path
 
+from ..config import PROJECT_INTERNAL, project_relative
 from . import git
 
 _INPUT_SUFFIXES = {".tex", ".bib", ".sty", ".cls", ".bst", ".bbx", ".cbx", ".def", ".cfg"}
-_INTERNAL_DIRECTORIES = {".git", ".galley", ".worktrees"}
 
 
 def contained_path(root: Path, path: Path) -> Path | None:
     try:
         resolved = path.resolve()
-    except RuntimeError:  # Symlink loop.
+    except (OSError, RuntimeError, ValueError):  # Includes symlink loops.
         return None
     return resolved if resolved.is_relative_to(root) else None
 
@@ -28,7 +29,7 @@ def input_paths(repo: Path) -> list[Path]:
         root = Path(directory)
         children[:] = [
             name for name in children
-            if name not in _INTERNAL_DIRECTORIES and not (root / name / ".git").exists()
+            if name not in PROJECT_INTERNAL and not (root / name / ".git").exists()
         ]
         paths.extend(
             root / name for name in names
@@ -37,6 +38,76 @@ def input_paths(repo: Path) -> list[Path]:
             and (root / name).is_file()
         )
     return sorted(paths)
+
+
+def recorded_inputs(tree: Path, recorder: Path, main_tex: str) -> dict[str, str]:
+    """Fingerprint additional inputs TeX actually opened in the build snapshot.
+
+    The recorder also lists TeX's installation and generated files in the
+    output directory. Neither belongs in a working-copy revision. Retain a
+    symlink's input name so retargeting it invalidates the PDF.
+    """
+    tree = tree.resolve()
+    paths: set[str] = set()
+    if recorder.is_symlink():
+        raise ValueError("invalid TeX recorder file")
+    if recorder.is_file():
+        for line in recorder.read_text(errors="surrogateescape").splitlines():
+            if not line.startswith("INPUT "):
+                continue
+            path = tree / line[6:]
+            if ".." in path.parts:
+                normalized = contained_path(tree, path)
+                if normalized is None:
+                    continue
+                path = normalized
+            if path.is_relative_to(tree):
+                rel = path.relative_to(tree)
+                if rel.suffix.lower() not in _INPUT_SUFFIXES and not PROJECT_INTERNAL.intersection(rel.parts):
+                    paths.add(rel.as_posix())
+    else:
+        # A compiler without a recorder can only be checked conservatively.
+        # Never count the previous PDF that place_beside will replace.
+        output = tree / Path(main_tex).with_suffix(".pdf")
+        for path in tree.rglob("*"):
+            if path != output and path.suffix.lower() in {
+                ".pdf", ".png", ".jpg", ".jpeg", ".eps", ".svg", ".csv", ".tsv", ".dat",
+            }:
+                paths.add(path.relative_to(tree).as_posix())
+    result = fingerprints(tree, paths)
+    if "missing" in result.values():
+        raise ValueError("a recorded input is unavailable in the build snapshot")
+    return result
+
+
+def fingerprints(root: Path, paths: Iterable[str]) -> dict[str, str]:
+    """Recheck manifest paths against this checkout before opening any file."""
+    root = root.resolve()
+    result: dict[str, str] = {}
+    for rel in paths:
+        result[rel] = "missing"
+        try:
+            project_relative(rel)
+            path = contained_path(root, root / rel)
+            if path is None or PROJECT_INTERNAL.intersection(Path(rel).parts + path.relative_to(root).parts):
+                continue
+            if path.is_file():
+                with path.open("rb") as handle:
+                    result[rel] = hashlib.file_digest(handle, "sha256").hexdigest()
+        except (ValueError, OSError):
+            continue
+    return result
+
+
+def build_stamp(source: str, inputs: dict[str, str]) -> str:
+    if not inputs:
+        return source
+    # A review's final component is the accepted tree that supplied its figures.
+    prefix, _, digest = source.rpartition("+")
+    combined = hashlib.sha256(digest.encode())
+    for name, value in sorted(inputs.items()):
+        combined.update(os.fsencode(name) + b"\0" + value.encode() + b"\0")
+    return f"{prefix}+{combined.hexdigest()}"
 
 
 def confine_source_links(tree: Path, *originals: Path) -> None:

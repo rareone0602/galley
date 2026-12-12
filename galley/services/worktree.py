@@ -55,6 +55,7 @@ class Worktree:
 
 def ensure_ignored(repo: Path) -> None:
     """Keep Galley state out of git status without editing the paper's .gitignore."""
+    git.verify_checkout(repo)
     exclude = Path(git.run(repo, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude").strip())
     current = exclude.read_text() if exclude.exists() else ""
     patterns = (".worktrees/", ".galley/")
@@ -82,7 +83,7 @@ def create(
     slug = unique_slug(repo, slugify(slug), prefix)
     branch = prefix + slug
     path = repo / ".worktrees" / slug
-    if path.exists():
+    if path.resolve() != path.absolute() or path.exists():
         raise FileExistsError(f"{path} already exists")
 
     git.run(repo, "worktree", "add", str(path), "-b", branch, base)
@@ -214,9 +215,21 @@ def listing(repo: Path) -> list[Checkout]:
 def remove(repo: Path, slug: str, keep_branch: bool = True, branch: str | None = None) -> None:
     """Drop the checkout. The branch stays as provenance unless asked otherwise."""
     path = repo / ".worktrees" / slug
-    git.run(repo, "worktree", "remove", "--force", str(path), check=False)
-    if path.exists():
-        shutil.rmtree(path, ignore_errors=True)
-    git.run(repo, "worktree", "prune")
+    if slug in ("", ".", "..") or "/" in slug or path.resolve() != path.absolute():
+        raise git.GitError(["worktree", "remove"], 1, "invalid worktree path")
+    entry = next((t for t in trees(repo) if Path(t["path"]) == path.absolute()), None)
+    if entry is None or entry.get("locked"):
+        raise git.GitError(["worktree", "remove"], 1, f"{path} is locked or unregistered")
+    expected = branch or BRANCH_PREFIX + slug
+    if not keep_branch and entry.get("branch") != expected:
+        raise git.GitError(["worktree", "remove"], 1, f"{path} is not on {expected}")
+    git.verify_checkout(path)
+    common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if git.run(repo, *common) != git.run(path, *common):
+        raise git.GitError(["worktree", "remove"], 1, f"{path} belongs to another repository")
+    if git.run(path, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
+        raise git.GitError(["worktree", "remove"], 1, f"{path} has uncommitted changes")
+    # Git performs its own final dirtiness and lock checks. Never bypass them.
+    git.run(repo, "worktree", "remove", str(path.absolute()))
     if not keep_branch:
-        git.run(repo, "branch", "-D", branch or BRANCH_PREFIX + slug, check=False)
+        git.run(repo, "branch", "-D", "--", expected)
