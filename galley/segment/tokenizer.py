@@ -56,14 +56,18 @@ _CLOSERS = "\"')]}»’”"
 # their own segments and the prose between them is split normally. Treating
 # every environment as atomic would make a whole paper one unreviewable blob,
 # because every paper is wrapped in \begin{document}.
-ATOMIC_ENVIRONMENTS = frozenset(
+_LITERAL_ENVIRONMENTS = frozenset(
+    "verbatim Verbatim BVerbatim LVerbatim semiverbatim alltt lstlisting minted listing "
+    "code filecontents tcblisting".split()
+)
+_INLINE_LITERAL = re.compile(r"\\(?:verb|Verb|lstinline|mintinline)\b")
+ATOMIC_ENVIRONMENTS = _LITERAL_ENVIRONMENTS | frozenset(
     """
     equation eqnarray displaymath math align gather multline flalign alignat
     split cases aligned gathered array IEEEeqnarray dmath
-    verbatim Verbatim semiverbatim alltt lstlisting minted listing code
     tabular tabularx tabulary longtable supertabular xtabular
     tikzpicture pgfpicture circuitikz forest tikzcd
-    filecontents comment tcblisting picture
+    comment picture
     """.split()
 )
 
@@ -83,11 +87,17 @@ class Segment:
 
     @property
     def key(self) -> str:
-        """Whitespace-collapsed content, for aligning two versions of a file.
+        """Align reflowed prose while keeping literal whitespace reviewable.
 
         Reflowing a paragraph changes every line but no sentence; comparing on
         the key means such a change shows up as no diff at all.
         """
+        if self.kind == "environment":
+            opener = _ENV_BEGIN.match(self.text)
+            if opener and opener.group(1).rstrip("*") in _LITERAL_ENVIRONMENTS:
+                return self.text
+        if _INLINE_LITERAL.search(self.text):
+            return self.text
         return " ".join(self.text.split())
 
     def as_dict(self) -> dict[str, object]:

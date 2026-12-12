@@ -424,6 +424,24 @@ function RecordFact({
   )
 }
 
+/** Capture the rendered ledger values, never an unsaved passage form or a later fetch. */
+export function confirmationFor(entry: CitationEvidence, claim: ClaimLink) {
+  if (
+    !entry.record_verified || !entry.registry || !entry.resolved_id ||
+    !claim.passage_located || !claim.claim_text.trim() || claim.version_label !== entry.version_label
+  ) return null
+  return {
+    bib_key: entry.bib_key,
+    claim_span_id: claim.claim_span_id,
+    claim_hash: claim.claim_hash,
+    passage_quote: claim.passage_quote,
+    page_or_section: claim.page_or_section,
+    version_label: claim.version_label,
+    registry: entry.registry,
+    resolved_id: entry.resolved_id,
+  }
+}
+
 function Claim({
   entry,
   claim,
@@ -444,6 +462,7 @@ function Claim({
   onChange: Change
 }) {
   const where = claimLocation(claim.claim_span_id)
+  const confirmation = confirmationFor(entry, claim)
   const tag = `${entry.bib_key}:${claim.claim_span_id}`
   const [quote, setQuote] = useState(claim.passage_quote)
   const [page, setPage] = useState(claim.page_or_section)
@@ -463,6 +482,7 @@ function Claim({
         <span className="grow" />
         {claim.reopened && <span className="reopened-stamp">reopened</span>}
       </div>
+      {claim.claim_text && <p className="small">{claim.claim_text}</p>}
       <ol className="facts">
         <li className={`fact ${claim.passage_located ? 'done' : 'todo'}`}>
           <span className="fact-name">passage</span>
@@ -532,20 +552,17 @@ function Claim({
             <input
               type="checkbox"
               checked={claim.author_confirmed && !claim.reopened}
-              disabled={busy !== null || !claim.passage_located}
-              onChange={(e) =>
+              disabled={busy !== null || !confirmation || locating}
+              onChange={(e) => {
+                if (!confirmation) return
+                const confirmed = e.target.checked
                 void onChange(
                   tag,
                   `confirm:${tag}`,
-                  () =>
-                    api.confirmClaim({
-                      bib_key: entry.bib_key,
-                      claim_span_id: claim.claim_span_id,
-                      confirmed: e.target.checked,
-                    }),
+                  () => api.confirmClaim({ ...confirmation, confirmed }),
                   'evidence.confirm',
                 )
-              }
+              }}
             />
             <span>
               {!claim.passage_located

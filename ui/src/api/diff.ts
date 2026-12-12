@@ -3,7 +3,16 @@ import type { DiffOp, Diff } from './types'
 
 /** The merge pane: what a branch changed, sentence by sentence. */
 export const diffApi = {
-  diff: (branch: string, path?: string) => json<Diff>('/api/diff' + qs({ branch, path })),
+  async diff(branch: string, path?: string): Promise<Diff> {
+    const body = await json<Diff>('/api/diff' + qs({ branch, path }))
+    // A one-file review skips the overview that labels non-editable files.
+    const [only] = body.files
+    if (body.files.length === 1 && only && !only.editable && 'read_only_reason' in only &&
+      typeof only.read_only_reason === 'string') {
+      throw new Error(only.read_only_reason)
+    }
+    return body
+  },
 }
 
 /** The whole file, as your choices make it.
@@ -22,7 +31,8 @@ export function applyOps(
   return ops
     .map((op) => {
       if (op.id in edits) return edits[op.id]
-      return op.type === 'equal' || accepted.has(op.id) ? op.new : op.old
+      // Equal context may have been rewrapped without an approval.
+      return accepted.has(op.id) ? op.new : op.old
     })
     .join('')
 }

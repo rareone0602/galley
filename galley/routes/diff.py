@@ -6,7 +6,8 @@ from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel
 
 from ..segment.diff import OpType, WordSpan, diff_text
-from ..services import files
+from ..services import files, git
+from ..services.source import ReadOnly
 from .deps import Deps
 
 MID_MERGE = (
@@ -34,6 +35,7 @@ class FileDiff(BaseModel):
     removed: int | None
     deleted: bool
     editable: bool
+    read_only_reason: str | None = None
     yours_moved: bool
     sha: str
 
@@ -50,6 +52,12 @@ class DiffResponse(BaseModel):
 def register(app: FastAPI, d: Deps) -> None:
     @app.get("/api/diff", response_model=DiffResponse)
     def read_diff(branch: str = Query(...), path: str | None = Query(None)) -> DiffResponse:
+        try:
+            return compare(branch, path)
+        except (git.GitError, OSError, UnicodeError) as exc:
+            raise HTTPException(500, "Could not read the complete review. Refresh and try again.") from exc
+
+    def compare(branch: str, path: str | None) -> DiffResponse:
         source = d.source_for(branch)
         if source is None:  # pragma: no cover - `branch` is a required query
             raise HTTPException(400, "a review needs a branch")
@@ -70,19 +78,35 @@ def register(app: FastAPI, d: Deps) -> None:
         out: list[FileDiff] = []
         for entry in wanted:
             rel = entry["path"]
-            yours = d.read_working(rel)
             # A file the branch deleted, or one that is not text, is named and
             # not offered. Diffing a deletion gives "every sentence replaced by
             # nothing", and taking that would write an empty file over your
             # paper — which is not what deleting a file means.
-            usable = entry["editable"]
-            ops = diff_text(yours, source.read(rel)) if usable else []
+            yours = ""
+            moved = False
+            ops = []
+            reason = None
+            if entry["editable"]:
+                try:
+                    yours = d.read_working(rel)
+                    proposed = source.read(rel)
+                    moved = yours != source.at_base(rel)
+                    ops = diff_text(yours, proposed)
+                except ReadOnly as exc:
+                    reason = f"{rel} is read-only. {exc}"
+                except HTTPException as exc:
+                    if exc.status_code != 400:
+                        raise
+                    reason = str(exc.detail)
+            elif not entry["gone"]:
+                reason = f"{rel} is read-only. Binary file or unsafe path."
+            usable = entry["editable"] and reason is None
             out.append(FileDiff(
                 path=rel, ops=[DiffOperation.model_validate(op.as_dict()) for op in ops],
                 changes=sum(1 for op in ops if op.type == "change"),
                 added=entry["added"], removed=entry["removed"], deleted=entry["gone"],
-                editable=usable, yours_moved=usable and yours != source.at_base(rel),
-                sha=files.digest(yours),
+                editable=usable, read_only_reason=reason, yours_moved=moved,
+                sha=files.digest(yours) if usable else "",
             ))
         return DiffResponse(
             branch=branch, kind="branch", label=source.label, base=source.base,

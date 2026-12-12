@@ -17,11 +17,13 @@ you accepted.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import Config
-from . import git
+from . import files, git
+from .source import ReadOnly, editable_text, git_bytes, read_source
 
 
 @dataclass
@@ -185,9 +187,8 @@ def sync(cfg: Config, allow_push: bool = True) -> SyncResult:
                 return SyncResult(
                     False,
                     "rebase",
-                    "the remote moved and these files conflict. Open each one, keep "
-                    "the text you want between the conflict markers, delete the "
-                    "markers and save — then continue the rebase.",
+                    "The remote moved. Resolve text conflicts in the editor and "
+                    "stage other resolutions explicitly in Git, then continue the rebase.",
                     conflicts=conflicts,
                 )
             return SyncResult(False, "rebase", str(exc))
@@ -218,32 +219,76 @@ def sync(cfg: Config, allow_push: bool = True) -> SyncResult:
     )
 
 
-def continue_rebase(cfg: Config) -> SyncResult:
-    """After you have taken the conflict markers out of the files and saved.
+_MARKER = re.compile(r"^[ \t]*(?:<{7,}|={7,}|>{7,}|\|{7,})(?:\s|$)", re.MULTILINE)
 
-    A file that no longer has any is staged here, because nothing else would:
-    the editor writes the working tree, and git counts a path as unmerged until
-    its index says otherwise. Without this, Continue answered "still
-    conflicted" for ever and the only way out was a terminal. A file still
-    holding a marker is left alone and named back.
-    """
-    repo = cfg.paths.paper_repo
-    remaining: list[str] = []
-    for rel in git.conflicted(repo):
-        if has_conflict_markers(repo / rel):
-            remaining.append(rel)
-        else:
-            git.run(repo, "add", "--", rel)
-    if remaining:
-        return SyncResult(
-            False,
-            "rebase",
-            "these files still have conflict markers in them; open each one, "
-            "keep the text you want, delete the <<<<<<< ======= >>>>>>> lines "
-            "and save, then continue",
-            conflicts=remaining,
-        )
+
+def has_conflict_markers(path: Path) -> bool:
+    """Missing, linked and unreadable files also require explicit resolution."""
     try:
+        if path.resolve() != path.absolute():
+            return True
+        text = read_source(path.parent, path.name)
+    except (OSError, ReadOnly):
+        return True
+    return _MARKER.search(files.normalize_lines(text)) is not None
+
+
+def _resolved_text(repo: Path, rel: str, stages: list[str]) -> bool:
+    """Only a normal three-way content conflict can be resolved in the editor."""
+    # A binary merge driver can leave perfectly readable text in the working
+    # tree. A binary blob on just one side can do the same.
+    attributes = git_bytes(
+        repo, "check-attr", "-z", "merge", "diff", "text", "filter",
+        "working-tree-encoding", "conflict-marker-size", "--", rel,
+    ).decode().split("\0")
+    for key, value in zip(attributes[1::3], attributes[2::3]):
+        if key == "merge" and value == "unspecified":
+            value = git.run(repo, "config", "--default", "text", "--get", "merge.default").strip()
+            if value != "text":
+                return False
+        if value == "unspecified" or (key in ("merge", "diff", "text") and value in ("set", "text")):
+            continue
+        return False
+    try:
+        for oid in stages:
+            if int(git_bytes(repo, "cat-file", "-s", oid)) > files.MAX_TEXT_BYTES:
+                return False
+            editable_text(rel, git_bytes(repo, "cat-file", "blob", oid))
+    except (ReadOnly, OSError):
+        return False
+    return not has_conflict_markers(repo / rel)
+
+
+def _stage_resolved(repo: Path) -> list[str]:
+    """Porcelain v2 reports each unmerged path, its four modes and three blobs."""
+    remaining: list[str] = []
+    records = git_bytes(repo, "status", "--porcelain=v2", "-z", "--untracked-files=no", "--no-renames")
+    for record in records.split(b"\0"):
+        if not record.startswith(b"u "):
+            continue
+        _, status, _, base, ours, theirs, working, a, b, c, rel = record.decode().split(" ", 10)
+        if (
+            status == "UU" and base == ours == theirs == working
+            and working in ("100644", "100755") and _resolved_text(repo, rel, [a, b, c])
+        ):
+            git.run(repo, "--literal-pathspecs", "add", "--", rel)
+        else:
+            remaining.append(rel)
+    return remaining
+
+
+def continue_rebase(cfg: Config) -> SyncResult:
+    """Stage ordinary edited text only. Leave other index stages for the author."""
+    repo = cfg.paths.paper_repo
+    try:
+        remaining = _stage_resolved(repo)
+        if remaining:
+            return SyncResult(
+                False, "rebase",
+                "Remove any remaining text conflict markers and save. Resolve binary, deletion, "
+                "mode and other non-text conflicts explicitly with git add or git rm.",
+                conflicts=remaining,
+            )
         git.run(
             repo,
             "-c",
@@ -256,26 +301,6 @@ def continue_rebase(cfg: Config) -> SyncResult:
     except git.GitError as exc:
         return SyncResult(False, "rebase", str(exc), conflicts=git.conflicted(repo))
     return SyncResult(True, "rebase", "rebase continued; sync again to push")
-
-
-#: The three lines git writes into a conflicted file, at the start of a line.
-_MARKERS = ("<<<<<<< ", "=======", ">>>>>>> ")
-
-
-def has_conflict_markers(path: Path) -> bool:
-    """Does this file still hold a conflict git wrote into it?
-
-    A file the rebase deleted on one side is not on disk at all; that is a
-    decision only you can make, so it counts as unresolved.
-    """
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return True
-    return any(
-        line.startswith(_MARKERS[0]) or line.rstrip() == _MARKERS[1] or line.startswith(_MARKERS[2])
-        for line in text.splitlines()
-    )
 
 
 def abort_rebase(cfg: Config) -> SyncResult:

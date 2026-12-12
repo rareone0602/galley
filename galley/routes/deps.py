@@ -9,7 +9,7 @@ from fastapi import HTTPException
 
 from ..config import Config
 from ..db import Database
-from ..services import files, latex, source, usage
+from ..services import latex, source, usage
 from ..services.evidence import EvidenceLedger
 from ..services.quick import Quick
 from ..services.source import Source
@@ -81,17 +81,10 @@ class Deps:
             usage.record(self.db, kind, detail)
 
     def read_working(self, rel: str) -> str:
-        """A file as it is on disk right now, empty if it is not there.
-
-        The encoding is named rather than left to the process locale: a paper
-        is full of non-ASCII, and a server started from a different shell must
-        not read the same file differently.
-
-        Through `files.resolve`, like every other route that names a file: a
-        `../` here read anything on the machine into a segmentation.
-        """
+        """Keep original line endings and reject lossy or partial reads."""
         try:
-            path = files.editable_path(self.cfg.paths.paper_repo, rel)
-        except ValueError as exc:
-            raise HTTPException(400, "path escapes the project") from exc
-        return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+            return source.read_source(self.cfg.paths.paper_repo, rel)
+        except FileNotFoundError:
+            return ""
+        except source.ReadOnly as exc:
+            raise HTTPException(400, f"{rel} is read-only. {exc}") from exc
