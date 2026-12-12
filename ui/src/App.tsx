@@ -23,9 +23,6 @@ type Drawer = 'outline' | 'files' | 'evidence'
 /** What the bottom dock shows: your shells, a branch under review, or git. */
 type DockTab = 'terminal' | 'review' | 'git'
 
-/** Whether writing this file could change the printed page. */
-const BUILT_FROM = /\.(tex|sty|cls|bib|bst|ltx|def|clo|cfg)$/i
-
 function stored<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
     const kept = localStorage.getItem(key)
@@ -99,7 +96,7 @@ export default function App() {
   /** Files whose text could not be written. */
   const [stuck, setStuck] = useState<Set<string>>(new Set())
   const [saveNow, setSaveNow] = useState(0)
-  /* When a file the paper is built from was last written. */
+  /* TeX's recorder can name files of any type. Count even same-millisecond saves. */
   const [savedAt, setSavedAt] = useState(0)
   const [treeKey, setTreeKey] = useState(0)
   const [fileKey, setFileKey] = useState(0)
@@ -212,7 +209,7 @@ export default function App() {
     setTreeKey((k) => k + 1)
     setFileKey((k) => k + 1)
     setLiveText(null)
-    setSavedAt(Date.now())
+    setSavedAt((n) => n + 1)
   }, [])
 
   const takeEditorText = useCallback((path: string, text: string) => {
@@ -238,9 +235,9 @@ export default function App() {
     if (openPath === builtPdf) setFileKey((k) => k + 1)
   }, [openPath, builtPdf])
 
-  const noteSaved = useCallback((path: string) => {
+  const noteSaved = useCallback(() => {
     setTreeKey((k) => k + 1)
-    if (BUILT_FROM.test(path)) setSavedAt(Date.now())
+    setSavedAt((n) => n + 1)
   }, [])
 
   const openFile = useCallback((path: string) => setOpenPath(path), [])

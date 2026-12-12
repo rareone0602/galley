@@ -48,6 +48,7 @@ class BuildStatus(BaseModel):
     elapsed_seconds: float | None
     source_rev: str
     pdf_rev: str | None
+    generation: str | None
     stale: bool
     problems: list[latex.BuildProblem] = Field(default_factory=lambda: [])
     ok: bool | None
@@ -100,7 +101,7 @@ def register(app: FastAPI, d: Deps) -> None:
             current = deps.current(*dependency_roots(source, review)).stamp(current)
         return BuildStatus(
             state=state, elapsed_seconds=elapsed,
-            source_rev=current, pdf_rev=attempt.pdf_rev,
+            source_rev=current, pdf_rev=attempt.pdf_rev, generation=attempt.generation,
             stale=(attempt.ok is False or state == "failed" or current != attempt.pdf_rev
                    or deps is None or deps.version != revision.INPUT_VERSION),
             problems=attempt.problems, ok=attempt.ok,
@@ -134,17 +135,30 @@ def register(app: FastAPI, d: Deps) -> None:
         def publication_rev() -> str:
             value = stamp(source, review)
             verify_checkout()
+            tree = review_tree or prepared
+            if tree is not None and snapshot != revision.fingerprints(tree, snapshot, identity=True):
+                raise revision.InputChanged("Build snapshot changed during compilation. Compile again.")
             return value
 
         verify_checkout()
         current = stamp(source, review)
         prepared: Path | None = None
         review_tree: Path | None = None
+        baseline: dict[Path, dict[str, str]] = {}
+        # Scratch inodes live only for this build. Recheck them at publication,
+        # then keep only checkout identities and content in the manifest.
+        snapshot: dict[str, str] = {}
+
+        def snapshot_inputs(tree: Path) -> None:
+            baseline[tree] = revision.paper_baseline(tree, d.cfg.paths.state_dir)
 
         def allow_review_compile(tree: Path) -> bool:
             nonlocal review_tree
             review_tree = tree
-            return not blockers()
+            if blockers():
+                return False
+            snapshot_inputs(tree)
+            return True
 
         def compile_in(directory: Path) -> latex.CompileResult:
             nonlocal prepared, checkout
@@ -169,7 +183,8 @@ def register(app: FastAPI, d: Deps) -> None:
             # Check the actual copy handed to TeX as well as its original checkout.
             if blockers():
                 return latex.CompileResult(False, None, [], "")
-            baseline = {root: revision.paper_baseline(root, d.cfg.paths.state_dir) for root in set(roots)}
+            for root in set(roots):
+                snapshot_inputs(root)
             if source is not None and review:
                 changed = [entry["path"] for entry in source.changed() if entry["path"].lower().endswith(".tex")]
                 output = directory / ".galley"
@@ -183,12 +198,15 @@ def register(app: FastAPI, d: Deps) -> None:
                             sidecar.replace(result.pdf.with_suffix(suffix))
                 tree = review_tree
             else:
+                snapshot_inputs(prepared)
                 result = latex.compile_pdf(prepared, main_tex, directory)
                 tree = prepared
                 output = directory
             if result.ok and tree is not None:
                 recorder = output / (Path(main_tex).stem + ".fls")
-                result.dependencies = revision.recorded_inputs(tree, recorder, *roots, baseline=baseline)
+                result.dependencies = revision.recorded_inputs(
+                    tree, recorder, *roots, baseline=baseline, snapshot=snapshot,
+                )
             return result
 
         def blockers() -> list[str]:
@@ -252,28 +270,31 @@ def register(app: FastAPI, d: Deps) -> None:
     def review_status(branch: str) -> BuildStatus:
         return status(lookup(branch), True)
 
-    @app.get(
-        "/api/pdf",
-        response_class=FileResponse,
-        response_model=None,
-        responses={200: {
-            "description": "Last successful PDF",
-            "content": {"application/pdf": {"schema": {"type": "string", "format": "binary"}}},
-            "headers": {
-                "X-Galley-Pdf-Rev": {"schema": {"type": "string"}},
-                "X-Galley-Pdf-Stale": {"schema": {"type": "boolean"}},
-            },
-        }},
-    )
-    def read_pdf(branch: str | None = None, review: bool = False) -> FileResponse:
+    pdf_responses: dict[int | str, dict[str, object]] = {200: {
+        "description": "Published PDF",
+        "content": {"application/pdf": {"schema": {"type": "string", "format": "binary"}}},
+        "headers": {
+            "X-Galley-Pdf-Rev": {"schema": {"type": "string"}},
+            "X-Galley-Pdf-Stale": {"schema": {"type": "boolean"}},
+        },
+    }}
+
+    @app.get("/api/pdf", response_class=FileResponse, response_model=None, responses=pdf_responses)
+    def read_pdf(branch: str | None = None, review: bool = False, gen: str | None = None) -> FileResponse:
         source = lookup(branch)
         store = d.build_store(source, review)
-        attempt = store.read()
-        state = status(source, review, attempt)
+        attempt = store.read(gen)
         if not attempt.pdf:
+            if gen is not None:
+                raise HTTPException(404, "PDF generation no longer available")
             raise HTTPException(404, "no PDF yet; compile first")
+        state = status(source, review, attempt)
         return _PinnedPDF(store.path(attempt), media_type="application/pdf", headers={
             "X-Galley-Pdf-Rev": state.pdf_rev or "",
             "X-Galley-Pdf-Stale": str(state.stale).lower(),
             "Cache-Control": "no-cache",
         })
+
+    @app.get("/api/build/pdf", response_class=FileResponse, response_model=None, responses=pdf_responses)
+    def read_generation(gen: str, branch: str | None = None, review: bool = False) -> FileResponse:
+        return read_pdf(branch, review, gen)

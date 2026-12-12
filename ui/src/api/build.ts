@@ -14,6 +14,6 @@ export const buildApi = {
     getRoute('/api/compile', branch ? { branch } : {}),
   review: (branch: string): Promise<BuildStatus> => postRoute('/api/review', { branch }),
   reviewStatus: (branch: string): Promise<BuildStatus> => getRoute('/api/review', { branch }),
-  pdfUrl: (branch: string | null, review: boolean, stamp: number) =>
-    at('/api/pdf' + qs({ branch, review, t: stamp })),
+  pdfUrl: (branch: string | null, review: boolean, gen: string) =>
+    at('/api/build/pdf' + qs({ branch, review, gen })),
 }

@@ -414,10 +414,49 @@ class _CompilerGroup:
         except (OSError, IndexError, ValueError):
             return None
 
-    def kill(self) -> None:
-        if self == self.identify(self.pid):
-            with contextlib.suppress(ProcessLookupError):
+    def _owned(self) -> bool:
+        leader = self.identify(self.pid)
+        if leader is not None:
+            return self == leader
+        # A session survives its leader. A remaining member must belong to
+        # both the original session and group, and cannot predate the leader.
+        # Never fall back to a member if a different process owns the PID.
+        if self.pid <= 1 or Path(f"/proc/{self.pid}").exists():
+            return False
+        try:
+            os.killpg(self.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return False
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                if entry.stat().st_uid != os.getuid():
+                    continue
+                fields = (entry / "stat").read_bytes().rsplit(b") ", 1)[1].split()
+                if int(fields[2]) == int(fields[3]) == self.pid and int(fields[19]) >= self.start:
+                    return not Path(f"/proc/{self.pid}").exists()
+            except (OSError, IndexError, ValueError):
+                continue
+        return False
+
+    def kill(self, *, wait: bool = True) -> None:
+        deadline = time.monotonic() + _REAP_SECONDS
+        while self._owned():
+            try:
                 os.killpg(self.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                return
+            if not wait:
+                return
+            # Normally the supervisor or init reaps the group. If the caller
+            # is itself a subreaper, collect only children of this group.
+            with contextlib.suppress(ChildProcessError):
+                if os.waitpid(-self.pid, os.WNOHANG)[0]:
+                    continue
+            if time.monotonic() >= deadline:
+                raise subprocess.SubprocessError("compiler group did not exit after SIGKILL")
+            time.sleep(0.01)
 
 
 def _stop_group(
@@ -432,7 +471,7 @@ def _stop_group(
     if compiler is not None:
         # A stopped supervisor cannot forward TERM. Kill the independently
         # verified session first, then let the supervisor reap its children.
-        compiler.kill()
+        compiler.kill(wait=False)
         if proc.poll() is None:
             with contextlib.suppress(ProcessLookupError, subprocess.TimeoutExpired):
                 proc.send_signal(signal.SIGCONT)
@@ -562,18 +601,28 @@ def run_child(
             while True:
                 remaining = deadline - time.monotonic()
                 try:
-                    stdout, stderr = proc.communicate(timeout=remaining if cancel is None else min(0.2, remaining))
+                    monitor = cancel is not None or compiler is not None
+                    stdout, stderr = proc.communicate(timeout=min(0.2, remaining) if monitor else remaining)
                     if cancel is not None and cancel.is_set():
                         raise subprocess.SubprocessError("build cancelled")
                     break
                 except subprocess.TimeoutExpired as exc:
-                    if cancel is None or time.monotonic() >= deadline:
+                    if time.monotonic() >= deadline:
                         raise subprocess.TimeoutExpired(argv, timeout, exc.output, exc.stderr) from exc
-                    if cancel.is_set():
+                    if cancel is not None and cancel.is_set():
                         raise subprocess.SubprocessError("build cancelled") from None
+                    if compiler is not None and proc.poll() is not None:
+                        # A helper can retain both pipes after supervisor death.
+                        compiler.kill()
         except BaseException:
-            _stop_group(proc, grace=2.0 if supervised else 0.25, compiler=compiler)
+            if not supervised or proc.poll() is None:
+                _stop_group(proc, grace=2.0 if supervised else 0.25, compiler=compiler)
             raise
+        finally:
+            # EOF alone is no proof of cleanup. The supervisor may have been
+            # killed while the compiler was still running with closed pipes.
+            if compiler is not None:
+                compiler.kill()
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
 
 

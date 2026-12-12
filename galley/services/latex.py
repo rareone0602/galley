@@ -29,7 +29,7 @@ from pathlib import Path
 from ..config import check_state_dir, checked_main_tex, child_cancel, project_relative, run_child
 from . import revision
 from .synctex import project_path
-from .files import atomic_write, editable_path, open_regular, pinned_parent
+from .files import atomic_write, editable_path, open_regular, pinned_parent, replace_scratch_file
 
 
 @dataclass(frozen=True)
@@ -117,7 +117,7 @@ def compile_pdf(repo: Path, main_tex: str, outdir: Path, timeout: float = 600) -
 @contextlib.contextmanager
 def _scratch_copy(
     repo: Path, tree: Path, ignored: Callable[[str, list[str]], set[str]],
-) -> Generator[Callable[[], None], None, None]:
+) -> Generator[tuple[int, Callable[[], None]], None, None]:
     """Both source and marked trees are single-use children of this generation."""
     with pinned_parent(tree, create=True) as scratch:
         os.mkdir(tree.name, mode=0o700, dir_fd=scratch)
@@ -133,7 +133,7 @@ def _scratch_copy(
             # .galley or tree link. BuildStore discards failed generations by fd.
             shutil.copytree(repo, Path(f"/dev/fd/{fd}"), symlinks=True, ignore=ignored, dirs_exist_ok=True)
             check()
-            yield check
+            yield fd, check
             check()
         finally:
             os.close(fd)
@@ -425,7 +425,7 @@ _PREAMBLE_BLOCK = re.compile(
 )
 
 
-def _dif_preamble(workdir: Path, timeout: float = 60) -> str:
+def _dif_preamble(workdir: Path, timeout: float = 60, *, tree_fd: int | None = None) -> str:
     """latexdiff's own macro definitions, taken from a throwaway diff.
 
     They are normally injected into whichever file carries `\\documentclass`.
@@ -433,12 +433,15 @@ def _dif_preamble(workdir: Path, timeout: float = 60) -> str:
     fetched once and put into the paper's main file by hand.
     """
     directory = workdir / ("preamble-" + secrets.token_hex(8))
-    with pinned_parent(directory) as parent:
+    with pinned_parent(directory if tree_fd is None else Path(directory.name), root_fd=tree_fd) as parent:
         os.mkdir(directory.name, mode=0o700, dir_fd=parent)
         try:
             a, b = directory / "old.tex", directory / "new.tex"
-            atomic_write(a, b"\\documentclass{article}\n\\begin{document}\nold\n\\end{document}\n")
-            atomic_write(b, b"\\documentclass{article}\n\\begin{document}\nnew\n\\end{document}\n")
+            with pinned_parent(Path(directory.name) / a.name, root_fd=parent) as tmp:
+                for file in (a, b):
+                    fd = os.open(file.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=tmp)
+                    with os.fdopen(fd, "w") as handle:
+                        handle.write("\\documentclass{article}\n\\begin{document}\n" + file.stem + "\n\\end{document}\n")
             proc = run_child(["latexdiff", str(a), str(b)], timeout=timeout)
         finally:
             _discard_tree(parent, directory.name)
@@ -529,13 +532,15 @@ def latexdiff_pdf(
             or (current / name).resolve() == tree.parent
         }
 
-    with _scratch_copy(accepted_repo, tree, ignored) as check:
-        return _compile_review(accepted_repo, proposed_repo, main_tex, tree, changed, timeout, allow_compile, check)
+    with _scratch_copy(accepted_repo, tree, ignored) as (tree_fd, check):
+        return _compile_review(
+            accepted_repo, proposed_repo, main_tex, tree, changed, timeout, allow_compile, tree_fd, check,
+        )
 
 
 def _compile_review(
     accepted_repo: Path, proposed_repo: Path, main_tex: str, tree: Path, changed: list[str],
-    timeout: float, allow_compile: Callable[[Path], bool] | None, check: Callable[[], None],
+    timeout: float, allow_compile: Callable[[Path], bool] | None, tree_fd: int, check: Callable[[], None],
 ) -> CompileResult:
     outdir = tree.parent
     revision.confine_source_links(tree, accepted_repo)
@@ -549,18 +554,18 @@ def _compile_review(
                 raise ValueError("expected a TeX source file")
             accepted_file = editable_path(accepted_root, rel)
             proposed_file = editable_path(proposed_root, rel)
-            target = editable_path(tree, rel)
             if not accepted_file.is_file() or not proposed_file.is_file():
                 raise ValueError("missing input")
             proc = run_child(["latexdiff", str(accepted_file), str(proposed_file)], timeout=timeout)
             if proc.returncode or not proc.stdout.strip():
                 raise ValueError(f"exit {proc.returncode}, no usable markup")
-            atomic_write(target, proc.stdout.encode())
+            replace_scratch_file(tree_fd, rel, proc.stdout.encode(), check)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             failures.append(Problem("error", f"latexdiff failed for {rel}: {exc}", rel))
     if failures:
         return CompileResult(False, None, failures, "")
 
+    check()
     driver = find_documentclass(tree, main_tex)
     if driver is None:
         return CompileResult(
@@ -575,17 +580,19 @@ def _compile_review(
             ],
             log_tail="",
         )
-    source = driver.read_text(errors="replace")
+    driver_rel = driver.relative_to(tree).as_posix()
+    with open_regular(driver) as handle:
+        source = handle.read().decode(errors="replace")
     if DIF_PREAMBLE_MARK not in source:
         try:
-            preamble = _dif_preamble(tree, timeout=min(timeout, 60))
+            preamble = _dif_preamble(tree, timeout=min(timeout, 60), tree_fd=tree_fd)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             return CompileResult(False, None, [Problem("error", str(exc), main_tex)], "")
         match = _DOCUMENTCLASS.search(source)
         assert match is not None  # find_documentclass only returns files that match
         source = source[: match.end()] + "\n" + preamble + source[match.end() :]
         check()
-        atomic_write(driver, source.encode())
+        replace_scratch_file(tree_fd, driver_rel, source.encode(), check)
 
     if allow_compile is not None and not allow_compile(tree):
         return CompileResult(False, None, [], "")
@@ -619,14 +626,24 @@ class BuildProblem(BaseModel):
         return self.path
 
 
-class BuildAttempt(BaseModel):
+class PublishedPDF(BaseModel):
     pdf: str | None = None
     pdf_rev: str | None = None
+    generation: str | None = None
     dependencies: revision.Dependencies | None = None
+
+
+class BuildAttempt(PublishedPDF):
+    previous: PublishedPDF | None = None
     ok: bool | None = None
     problems: list[BuildProblem] = Field(default_factory=lambda: [])
     log_tail: str | None = None
     error: str | None = None
+
+    def publication(self) -> PublishedPDF:
+        return PublishedPDF(
+            pdf=self.pdf, pdf_rev=self.pdf_rev, generation=self.generation, dependencies=self.dependencies,
+        )
 
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -659,7 +676,7 @@ class BuildStore:
         self.manifest = self.directory / "last-build.json"
         self.generations = self.directory / "generations"
 
-    def read(self) -> BuildAttempt:
+    def read(self, generation: str | None = None) -> BuildAttempt:
         try:
             with open_regular(self.manifest) as handle:
                 attempt = BuildAttempt.model_validate_json(handle.read())
@@ -667,8 +684,17 @@ class BuildStore:
             return BuildAttempt()
         except (OSError, ValueError):
             return BuildAttempt(ok=False, error="Invalid build manifest")
-        if attempt.pdf is not None and not self._valid_pdf(attempt.pdf):
-            return BuildAttempt(ok=False, error="Invalid or missing build PDF")
+        # Never construct a path from a viewer token. The manifest authorizes
+        # exactly the two generations retained by cleanup, including ranges.
+        if generation is not None and attempt.previous and generation == attempt.previous.generation:
+            attempt = BuildAttempt(**attempt.previous.model_dump())
+        if attempt.pdf is not None:
+            if not self._valid_pdf(attempt.pdf):
+                return BuildAttempt(ok=False, error="Invalid or missing build PDF")
+            if attempt.generation is None:  # A manifest from before viewer tokens.
+                attempt.generation = Path(attempt.pdf).parts[1]
+        if generation is not None and generation != attempt.generation:
+            return BuildAttempt()
         return attempt
 
     def _valid_pdf(self, name: str) -> bool:
@@ -744,7 +770,7 @@ class BuildStore:
         published = False
         try:
             problems = self._citation_problems(blockers())
-            attempt = BuildAttempt(pdf=previous.pdf, pdf_rev=previous.pdf_rev, dependencies=previous.dependencies, ok=False)
+            attempt = BuildAttempt(**previous.publication().model_dump(), previous=previous.previous, ok=False)
             if not problems:
                 generation = "build-" + secrets.token_hex(4)
                 os.mkdir(generation, mode=0o700, dir_fd=generations)
@@ -779,6 +805,8 @@ class BuildStore:
                     if copy_beside is not None:
                         copy_beside(built.pdf)
                     attempt.pdf = name
+                    attempt.generation = secrets.token_hex(16)
+                    attempt.previous = previous.publication() if previous.pdf else None
                     attempt.dependencies = deps
                     attempt.pdf_rev = deps.stamp(source_rev) if deps else source_rev
                     attempt.ok = True
@@ -787,7 +815,7 @@ class BuildStore:
             attempt.problems = problems
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             attempt = BuildAttempt(
-                pdf=previous.pdf, pdf_rev=previous.pdf_rev, dependencies=previous.dependencies, ok=False, error=str(exc),
+                **previous.publication().model_dump(), previous=previous.previous, ok=False, error=str(exc),
                 problems=[BuildProblem(
                     kind="source_changed" if isinstance(exc, revision.InputChanged) else "build_error",
                     message=str(exc),

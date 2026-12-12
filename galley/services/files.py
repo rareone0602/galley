@@ -554,15 +554,23 @@ def upload(
 
 
 @contextmanager
-def pinned_parent(target: Path, *, create: bool = False) -> Generator[int, None, None]:
+def pinned_parent(
+    target: Path, *, create: bool = False, root_fd: int | None = None,
+) -> Generator[int, None, None]:
     """Pin each directory component without following a replaced symlink."""
-    parts = target.absolute().parts
-    if len(parts) < 2 or ".." in parts:
-        raise _UnsafeWritePath("invalid write path")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    descriptor = os.open(parts[0], flags)
+    if root_fd is None:
+        parts = target.absolute().parts
+        if len(parts) < 2 or ".." in parts:
+            raise _UnsafeWritePath("invalid write path")
+        descriptor = os.open(parts[0], flags)
+        parts = parts[1:]
+    else:
+        refuse_plumbing(target.as_posix())
+        parts = target.parts
+        descriptor = os.dup(root_fd)
     try:
-        for name in parts[1:-1]:
+        for name in parts[:-1]:
             try:
                 child = os.open(name, flags, dir_fd=descriptor)
             except FileNotFoundError:
@@ -706,6 +714,16 @@ def atomic_write(target: Path, data: bytes, *, mode: int = 0o644) -> None:
     """Publish a complete file with one rename inside its pinned directory."""
     with pinned_parent(target) as directory:
         _replace_at(directory, target.name, data, mode)
+
+
+def replace_scratch_file(root_fd: int, rel: str, data: bytes, check: Callable[[], None]) -> None:
+    """Replace a copied file without resolving the scratch root by name again."""
+    refuse_plumbing(rel)
+    target = Path(rel)
+    with pinned_parent(target, root_fd=root_fd) as directory:
+        if not stat.S_ISREG(os.stat(target.name, dir_fd=directory, follow_symlinks=False).st_mode):
+            raise Refused("expected a regular scratch file")
+        _replace_at(directory, target.name, data, 0o644, check=check)
 
 
 class LineRange(BaseModel):

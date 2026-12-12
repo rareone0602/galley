@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,7 +42,7 @@ def input_paths(repo: Path) -> list[Path]:
     return sorted(paths)
 
 
-INPUT_VERSION = 3
+INPUT_VERSION = 4
 # TeX records its installation and the generated auxiliary files alongside
 # document inputs. Only these system trees are installation dependencies.
 _TEX_ROOTS = tuple(map(Path, (
@@ -78,26 +79,131 @@ class Dependencies:
         return build_stamp(source, names)
 
 
+def _identity(info: os.stat_result) -> str:
+    # Restoring the original bytes and mtime cannot restore the kernel ctime.
+    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+
+def _file_identity(parent: int, name: str, info: os.stat_result) -> tuple[str, str]:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, "rb") as handle:
+        before = _identity(info)
+        if before != _identity(os.fstat(fd)):
+            raise InputChanged("TeX input changed before opening it")
+        digest = hashlib.sha256()
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+        if before != _identity(os.fstat(fd)):
+            raise InputChanged("TeX input changed while reading it")
+        return digest.hexdigest(), before + ":" + digest.hexdigest()
+
+
+def _link(parent: int, name: str, info: os.stat_result) -> tuple[Path, str]:
+    target = os.readlink(name, dir_fd=parent)
+    if _identity(info) != _identity(os.stat(name, dir_fd=parent, follow_symlinks=False)):
+        raise InputChanged("TeX input link changed while reading it")
+    digest = hashlib.sha256(os.fsencode(target)).hexdigest()
+    return Path(target), "link:" + _identity(info) + ":" + digest
+
+
+def _protected(name: str) -> bool:
+    return name in PROJECT_INTERNAL or name == ".env" or name.startswith(".env.")
+
+
 def paper_baseline(paper: Path, state: Path) -> dict[str, str]:
-    """Absolute inputs may have any extension, including ignored data files."""
-    candidates: list[str] = []
+    """Record physical files and links separately, without following directory aliases."""
+    from .files import pinned_parent
+
+    result: dict[str, str] = {}
     for directory, children, names in os.walk(paper):
         root = Path(directory)
+        names.extend(name for name in children if (root / name).is_symlink())
         children[:] = [
             name for name in children
-            if name not in PROJECT_INTERNAL and root / name != state
+            if not _protected(name) and root / name != state
             and not (root / name).is_symlink() and not (root / name / ".git").exists()
         ]
         for name in names:
-            path = root / name
-            if path.is_symlink() or not path.is_file():
+            if _protected(name):
                 continue
-            candidates.append(path.relative_to(paper).as_posix())
-    return fingerprints(paper, candidates, identity=True)
+            path = root / name
+            rel = path.relative_to(paper).as_posix()
+            try:
+                with pinned_parent(path) as parent:
+                    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    if stat.S_ISLNK(info.st_mode):
+                        result[rel] = _link(parent, name, info)[1]
+                    elif stat.S_ISREG(info.st_mode):
+                        result[rel] = _file_identity(parent, name, info)[1]
+            except (ValueError, OSError):
+                # Unavailable files matter only if TeX actually records them.
+                continue
+    return result
+
+
+def _input(
+    root: Path, rel: str, baseline: dict[str, str] | None = None,
+) -> tuple[str, str, bool]:
+    """Walk links before processing parent components, exactly as a file open does.
+
+    Never let the OS follow an unchecked component. A link can name another
+    link or a directory, and even a path ending inside can leave and re-enter.
+    """
+    from .files import pinned_parent
+
+    path = Path(rel)
+    if path.is_absolute():
+        raise ValueError("expected a relative TeX input")
+    pending = list(reversed(path.parts))
+    current = root
+    links = 0
+    identity = hashlib.sha256()
+
+    def record(name: str, value: str) -> None:
+        if baseline is not None and baseline.get(name) != value:
+            raise InputChanged("Paper inputs changed during the build. Compile again.")
+        identity.update(os.fsencode(name) + b"\0" + value.encode() + b"\0")
+
+    while pending:
+        name = pending.pop()
+        if name == "..":
+            if current == root:
+                raise ValueError("TeX input leaves its permitted root")
+            current = current.parent
+            continue
+        if _protected(name):
+            raise ValueError("protected TeX input")
+        candidate = current / name
+        physical = candidate.relative_to(root).as_posix()
+        with pinned_parent(candidate) as parent:
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                links += 1
+                if links > 40:
+                    raise ValueError("too many links in TeX input")
+                target, value = _link(parent, name, info)
+                record(physical, value)
+                if target.is_absolute():
+                    target = target.relative_to(root)
+                    current = root
+                pending.extend(reversed(target.parts))
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                if baseline is not None and physical in baseline:
+                    raise InputChanged("TeX input link replaced by a directory")
+                current = candidate
+                continue
+            if pending or not stat.S_ISREG(info.st_mode):
+                raise ValueError("invalid TeX input")
+            digest, value = _file_identity(parent, name, info)
+        record(physical, value)
+        return digest, identity.hexdigest(), bool(links)
+    raise ValueError("expected a file for TeX input")
 
 
 def recorded_inputs(
     tree: Path, recorder: Path, checkout: Path, paper: Path, *, baseline: dict[Path, dict[str, str]],
+    snapshot: dict[str, str] | None = None,
 ) -> Dependencies | None:
     """Keep scratch and original-checkout inputs relative to their own roots."""
     from .files import open_regular
@@ -131,50 +237,42 @@ def recorded_inputs(
         for root, names in ((tree, relative), (checkout, original), (paper, accepted)):
             if not path.is_relative_to(root):
                 continue
-            rel = path.relative_to(root)
-            if ".." in rel.parts or PROJECT_INTERNAL.intersection(rel.parts) or path.resolve() != path:
-                raise ValueError("ambiguous or protected TeX input")
+            names.add(path.relative_to(root).as_posix())
             recorded = True
-            # Source files in the snapshot are covered by revision.stamp.
-            # In a marked review these contain generated markup.
-            if root != tree or rel.suffix.lower() not in _INPUT_SUFFIXES:
-                names.add(rel.as_posix())
             break
         else:
             raise ValueError("TeX input outside the build snapshot and paper checkout")
     if not recorded:
         return None
-    def verified(root: Path, names: set[str]) -> dict[str, str]:
-        # Check the named file here and again at publication. Restoring the
-        # original between those checks must not rescue a mismatched build.
-        before = {name: baseline[root].get(name, "missing") for name in names}
-        if "missing" in before.values() or before != fingerprints(root, names, identity=True):
-            raise InputChanged("Paper inputs changed during the build. Compile again.")
-        return before
 
-    inputs = fingerprints(tree, relative)
-    if "missing" in inputs.values():
-        raise ValueError("a recorded input is unavailable")
-    return Dependencies(INPUT_VERSION, inputs, verified(paper, accepted), verified(checkout, original))
+    def verified(root: Path, names: set[str]) -> dict[str, str]:
+        return {name: _input(root, name, baseline[root])[1] for name in names}
+
+    inputs: dict[str, str] = {}
+    try:
+        for name in relative:
+            digest, signature, linked = _input(tree, name, baseline.get(tree))
+            if snapshot is not None:
+                snapshot[name] = signature
+            # Source bytes are covered by revision.stamp. In a marked review
+            # these contain generated markup. Aliases still need a checkout
+            # identity check because scratch copies have different inodes.
+            if Path(name).suffix.lower() not in _INPUT_SUFFIXES:
+                inputs[name] = digest
+            if linked or ".." in Path(name).parts:
+                original.add(name)
+        return Dependencies(INPUT_VERSION, inputs, verified(paper, accepted), verified(checkout, original))
+    except (ValueError, OSError) as exc:
+        raise InputChanged("Paper inputs changed during the build. Compile again.") from exc
 
 
 def fingerprints(root: Path, paths: Iterable[str], *, identity: bool = False) -> dict[str, str]:
-    """Read through no-follow descriptors, including on manifest rechecks."""
-    from .files import open_regular, refuse_plumbing
-
+    """Use the same contained walk at publication and on every status read."""
     result: dict[str, str] = {}
     for rel in paths:
         try:
-            refuse_plumbing(rel)
-            if any(p == ".env" or p.startswith(".env.") for p in Path(rel).parts):
-                raise ValueError("protected input")
-            with open_regular(root / rel) as handle:
-                info = os.fstat(handle.fileno())
-                digest = hashlib.sha256()
-                while chunk := handle.read(1024 * 1024):
-                    digest.update(chunk)
-                prefix = f"{info.st_dev}:{info.st_ino}:" if identity else ""
-                result[rel] = prefix + digest.hexdigest()
+            digest, signature, _ = _input(root, rel)
+            result[rel] = signature if identity else digest
         except (ValueError, OSError):
             result[rel] = "missing"
     return result

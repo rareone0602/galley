@@ -45,6 +45,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/build/pdf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read Generation */
+        get: operations["read_generation_api_build_pdf_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/build/status": {
         parameters: {
             query?: never;
@@ -657,6 +674,8 @@ export interface components {
             elapsed_seconds: number | null;
             /** Error */
             error: string | null;
+            /** Generation */
+            generation: string | null;
             /** Log Tail */
             log_tail: string | null;
             /** Ok */
@@ -1695,6 +1714,41 @@ export interface operations {
             };
         };
     };
+    read_generation_api_build_pdf_get: {
+        parameters: {
+            query: {
+                gen: string;
+                branch?: string | null;
+                review?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Published PDF */
+            200: {
+                headers: {
+                    "X-Galley-Pdf-Rev"?: string;
+                    "X-Galley-Pdf-Stale"?: boolean;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/pdf": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     build_status_api_build_status_get: {
         parameters: {
             query?: {
@@ -2358,6 +2412,7 @@ export interface operations {
             query?: {
                 branch?: string | null;
                 review?: boolean;
+                gen?: string | null;
             };
             header?: never;
             path?: never;
@@ -2365,7 +2420,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Last successful PDF */
+            /** @description Published PDF */
             200: {
                 headers: {
                     "X-Galley-Pdf-Rev"?: string;

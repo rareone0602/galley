@@ -10,10 +10,25 @@ async function loadPane(t) {
   const vite = await createServer({
     configFile: false,
     server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    ssr: { noExternal: ['react-resizable-panels'] },
     optimizeDeps: { noDiscovery: true },
     plugins: [{
-      name: 'omit-pdf-canvas',
-      load: (id) => id.endsWith('/PdfViewer.tsx') ? 'export default (props) => <mock-viewer {...props} />' : null,
+      name: 'mock-workbench-controls',
+      enforce: 'pre',
+      resolveId: (id) => id === 'react-resizable-panels' ? '\0mock-panels' : null,
+      load(id) {
+        if (id === '\0mock-panels') return `
+          import { forwardRef } from 'react'
+          export const Panel = forwardRef(({ children }, ref) => children)
+          export const PanelGroup = ({ children }) => children
+          export const PanelResizeHandle = () => null
+        `
+        if (id.endsWith('/PdfViewer.tsx')) return 'export default (props) => <mock-viewer {...props} />'
+        if (id.endsWith('/Editor.tsx')) return 'export default (props) => <mock-editor {...props} />'
+        if (/\/(EvidencePanel|FileTree|GitPanel|MergePane|Outline|PreviewPane)\.tsx$/.test(id))
+          return 'export default () => null'
+        return null
+      },
     }],
   })
   t.after(async () => {
@@ -22,14 +37,14 @@ async function loadPane(t) {
   })
   const pane = await vite.ssrLoadModule('/src/components/PdfPane.tsx')
   const { api } = await vite.ssrLoadModule('/src/api/index.ts')
-  return { ...pane, api }
+  return { ...pane, api, loadApp: () => vite.ssrLoadModule('/src/App.tsx') }
 }
 
 test('a successful but stale branch or marked-up PDF shows its own revision and warning', async (t) => {
   const { pdfStamp, RevisionStamp } = await loadPane(t)
   const work = built('draft', { source_rev: 'new', stale: true })
   const show = (mode, result = work, building = false) => {
-    const shown = result && { mode, status: result, stamp: 1, branch: mode === 'accepted' ? null : 'draft' }
+    const shown = result && { mode, status: result, generation: result.generation, branch: mode === 'accepted' ? null : 'draft' }
     return renderToStaticMarkup(createElement(RevisionStamp, pdfStamp(shown, { kind: 'loading' }, building)))
   }
   for (const mode of ['branch', 'review']) {
@@ -45,13 +60,13 @@ test('a successful but stale branch or marked-up PDF shows its own revision and 
 
 function built(rev, extra = {}) {
   return {
-    state: 'done', ok: true, pdf: rev + '.pdf', source_rev: rev, pdf_rev: rev, stale: false,
+    state: 'done', ok: true, pdf: rev + '.pdf', generation: 'gen-' + rev, source_rev: rev, pdf_rev: rev, stale: false,
     problems: [], error: null, log_tail: null, ...extra,
   }
 }
 
-async function mount(t) {
-  const { default: PdfPane, api } = await loadPane(t)
+async function mount(t, withApp = false) {
+  const { default: PdfPane, api, loadApp } = await loadPane(t)
   const accepted = built('accepted')
   api.buildStatus = async () => accepted
   api.compile = async (branch) => branch
@@ -63,13 +78,35 @@ async function mount(t) {
     onStatus: () => {}, onJump: () => {}, onCollapse: () => {}, onOpenEvidence: () => {},
   })
   let tree
-  await act(async () => { tree = create(pane(0)) })
-  t.after(() => act(() => tree.unmount()))
+  t.after(() => {
+    act(() => tree?.unmount())
+    delete globalThis.window
+  })
+  if (withApp) {
+    const { default: App } = await loadApp()
+    globalThis.window = { addEventListener() {}, removeEventListener() {} }
+    api.config = async () => ({
+      paper_repo: '/paper', where: 'local', opens: 'numbers.csv', usage: false,
+      main_tex: 'main.tex', builds_pdf: true, latexdiff: true,
+    })
+    api.branches = async () => [{ branch: 'draft', files: 1 }]
+    await act(async () => { tree = create(createElement(App)) })
+    await act(async () => {
+      tree.root.findByProps({ id: 'dock' }).props.onExpand()
+      tree.root.findAllByProps({ role: 'tab' }).find((node) => node.children[0] === 'review').props.onClick()
+    })
+    await act(async () => {
+      tree.root.findByProps({ 'aria-label': 'Branch to review' }).props.onChange({ target: { value: 'draft' } })
+    })
+  } else {
+    await act(async () => { tree = create(pane(0)) })
+  }
   return {
     api,
     click: (name) => act(async () => {
-      await tree.root.findAllByProps({ role: 'radio' }).find((node) => node.children[0] === name).props.onClick()
+      tree.root.findAllByProps({ role: 'radio' }).find((node) => node.children[0] === name).props.onClick()
     }),
+    saveEditor: (path) => act(async () => { tree.root.findByType('mock-editor').props.onSaved(path) }),
     save: (n) => act(async () => { tree.update(pane(n)) }),
     viewer: () => tree.root.findByType('mock-viewer').props,
     badge: () => tree.root.findByProps({ className: 'rev-badge' }).props.title,
@@ -132,4 +169,51 @@ test('a slow status response cannot clear the stale warning from a later save', 
   await act(async () => finish(built('marked')))
   assert.equal(pane.badge(), 'PDF built from marked; source at latest')
   assert.equal(pane.stale(), true)
+})
+
+test('the viewer stays pinned to the generation behind its badge across a newer publication', async (t) => {
+  const pane = await mount(t)
+  await pane.click('marked up')
+  const viewer = new URL(pane.viewer().src, document.baseURI)
+  assert.equal(viewer.pathname, '/api/build/pdf')
+  assert.equal(viewer.searchParams.get('gen'), 'gen-marked')
+  assert.equal(viewer.searchParams.get('branch'), 'draft')
+  assert.equal(viewer.searchParams.get('review'), 'true')
+  // A rebuild can have the same revision and different PDF bytes.
+  pane.api.reviewStatus = async () => built('marked', { generation: 'gen-B' })
+  await pane.save(1)
+  assert.equal(new URL(pane.viewer().src, document.baseURI).href, viewer.href)
+  assert.equal(pane.stale(), true)
+  pane.api.review = pane.api.reviewStatus
+  await pane.click('marked up')
+  assert.equal(new URL(pane.viewer().src, document.baseURI).searchParams.get('gen'), 'gen-B')
+  assert.equal(pane.stale(), false)
+})
+
+test('saving a recorded CSV in App refreshes the displayed marked review', async (t) => {
+  const pane = await mount(t, true)
+  await pane.click('marked up')
+  const checks = []
+  pane.api.reviewStatus = async (branch) => {
+    checks.push(branch)
+    return built('marked', { stale: true, source_rev: 'changed-data' })
+  }
+  await pane.saveEditor('numbers.csv')
+  assert.deepEqual(checks, ['draft'])
+  assert.equal(pane.badge(), 'PDF built from marked; source at changed-data')
+  assert.equal(pane.stale(), true)
+})
+
+test('a delayed successful review cannot certify freshness after a save', async (t) => {
+  const pane = await mount(t)
+  await pane.click('marked up')
+  let finish
+  pane.api.review = () => new Promise((resolve) => { finish = resolve })
+  pane.api.reviewStatus = async () => built('marked', { stale: true, source_rev: 'edited' })
+  await pane.click('marked up')
+  await pane.save(1)
+  await act(async () => finish(built('predates-save')))
+  assert.equal(pane.viewer().review, true)
+  assert.equal(pane.stale(), true)
+  assert.equal(pane.notices(), 1)
 })

@@ -10,7 +10,7 @@ type Mode = 'accepted' | 'branch' | 'review'
 /** The build on screen, as against the one you last asked for. They come apart
  *  while latexmk runs, and stay apart if it fails: the paper you were reading
  *  is better company than an empty pane. */
-type Shown = { mode: Mode; stamp: number; branch: string | null; status: BuildStatus }
+type Shown = { mode: Mode; generation: string; branch: string | null; status: BuildStatus }
 
 /** What the stamped build status said, or why it could not be read. A
  *  backend without the route says so on screen, rather than the pane guessing
@@ -24,7 +24,7 @@ type StatusRead =
 /** A status refresh can discover a newer generation while the old PDF is
  *  still open. Only a viewer reload can advance its PDF revision. */
 function refreshed(view: Shown, status: BuildStatus): Shown {
-  const same = view.status.pdf === status.pdf && view.status.pdf_rev === status.pdf_rev
+  const same = view.generation === status.generation && view.status.pdf_rev === status.pdf_rev
   return { ...view, status: same ? status : { ...view.status, source_rev: status.source_rev, stale: true } }
 }
 
@@ -84,7 +84,7 @@ export default function PdfPane({
   buildsPdf: boolean
   /** A source line to go to, from the editor. The nonce is the gesture. */
   showInPdf?: { path: string; line: number; nonce: number } | null
-  /** When you last saved a file the paper is built from. */
+  /** Sequence number of the last saved file, including recorded data inputs. */
   savedAt?: number
   /** Your paper built: the PDF beside its source has just been rewritten. */
   onBuilt?: () => void
@@ -117,17 +117,18 @@ export default function PdfPane({
   onStatusNow.current = onStatus
   /** Which status read is current, so an older answer cannot land last. */
   const statusGeneration = useRef(0)
+  const saveSequence = useRef(savedAt)
+  saveSequence.current = savedAt
   const modeNow = useRef(mode)
   modeNow.current = mode
 
   /** A failed build can fill an empty pane, or update the status of the
    *  same PDF. It cannot replace a different document's badge. */
   function showResult(which: Mode, built: string | null, result: BuildStatus, replace = false) {
-    const stamp = Date.now()
     const requested = modeNow.current === which
     setShown((prev) => {
-      if (result.pdf !== null && (replace || (!prev && requested))) {
-        return { mode: which, stamp, branch: built, status: result }
+      if (result.pdf !== null && result.generation && (replace || (!prev && requested))) {
+        return { mode: which, generation: result.generation, branch: built, status: result }
       }
       return prev?.mode === which && prev.branch === built ? refreshed(prev, result) : prev
     })
@@ -135,12 +136,14 @@ export default function PdfPane({
 
   async function refreshDisplayed(view: Shown) {
     if (view.branch === null) return
+    const save = saveSequence.current
     // A save invalidates the last freshness check. Each save gets a new
     // object so a slow reply cannot overwrite a later save or viewer reload.
     const pending = { ...view, status: { ...view.status, stale: true } }
     setShown((prev) => (prev === view ? pending : prev))
     try {
       const next = await (view.mode === 'review' ? api.reviewStatus(view.branch) : api.compileStatus(view.branch))
+      if (save !== saveSequence.current) return
       setShown((prev) => (prev === pending ? refreshed(view, next) : prev))
     } catch {
       // Keep the PDF stale if the branch can no longer be queried.
@@ -164,14 +167,15 @@ export default function PdfPane({
    *  keeps the last answer; the toolbar already says the connection is down. */
   async function readStatus() {
     const mine = ++statusGeneration.current
+    const save = saveSequence.current
     try {
       const status = await api.buildStatus()
-      if (mine !== statusGeneration.current) return
+      if (mine !== statusGeneration.current || save !== saveSequence.current) return
       setStatusRead({ kind: 'ok', status })
       onStatusNow.current(status)
       showResult('accepted', null, status)
     } catch (e) {
-      if (mine !== statusGeneration.current || e instanceof Unreachable) return
+      if (mine !== statusGeneration.current || save !== saveSequence.current || e instanceof Unreachable) return
       if (e instanceof HttpError && (e.status === 404 || e.status === 405)) {
         setStatusRead({ kind: 'unsupported' })
         onStatusNow.current(null)
@@ -189,6 +193,7 @@ export default function PdfPane({
     setUnreached(null)
     setKicking(true)
     const mine = ++generation.current
+    const save = saveSequence.current
     const built = which === 'accepted' ? null : branch
     const kick = () =>
       which === 'review' && branch
@@ -201,6 +206,9 @@ export default function PdfPane({
 
     const settle = (result: BuildStatus) => {
       if (mine !== generation.current) return
+      // The build can still supply a PDF, but an answer from before the
+      // last save cannot certify its freshness, even if the build succeeded.
+      if (save !== saveSequence.current) result = { ...result, stale: true }
       setWork(result)
       // Only a build that produced a PDF replaces the one on screen; a failed
       // one that kept the last good PDF fills an empty pane with it.
@@ -330,6 +338,7 @@ export default function PdfPane({
     lastSaved.current = savedAt
     if (!buildsPdf) return
     if (shown?.branch) void refreshDisplayed(shown)
+    else setShown((prev) => prev && { ...prev, status: { ...prev.status, stale: true } })
     if (mode !== 'accepted') {
       void readStatus()
       return
@@ -584,7 +593,7 @@ export default function PdfPane({
 
         {shown ? (
           <PdfViewer
-            src={api.pdfUrl(shownBranch(shown), shown.mode === 'review', shown.stamp)}
+            src={api.pdfUrl(shownBranch(shown), shown.mode === 'review', shown.generation)}
             branch={shownBranch(shown)}
             review={shown.mode === 'review'}
             onJump={(where) => {

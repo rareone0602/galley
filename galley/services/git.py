@@ -74,7 +74,7 @@ class FileStatus:
 _MUTATING = {
     "add", "branch", "checkout", "clean", "commit", "config", "fetch", "merge", "mv",
     "pull", "push", "rebase", "reset", "restore", "rm", "switch", "update-ref", "worktree",
-    "hash-object", "read-tree", "update-index", "write-tree", "commit-tree",
+    "hash-object", "read-tree", "update-index", "write-tree", "commit-tree", "hook",
 }
 
 
@@ -417,9 +417,37 @@ def _publish_commit(
             raise
 
 
+def _selected_tree(repo: Path, index: Path, head: str | None, paths: list[str]) -> tuple[str, list[str]]:
+    """Validate the hook's index and mirror only its exact entries on publication."""
+    from .source import git_bytes
+
+    tree = run(repo, "write-tree", git_index=index).strip()
+    rows = (
+        git_bytes(repo, "diff-tree", "-r", "--no-renames", "--name-only", "-z", head, tree)
+        if head else git_bytes(repo, "ls-tree", "-r", "--name-only", "-z", tree)
+    )
+    removed = set(paths)
+    if {os.fsdecode(row) for row in rows.split(b"\0") if row} != removed:
+        raise ValueError("staged changes do not match the selected files")
+    update = ["update-index", "--add"]
+    for row in git_bytes(repo, "--literal-pathspecs", "ls-tree", "-z", tree, "--", *paths).split(b"\0"):
+        if not row:
+            continue
+        info, _, name = row.partition(b"\t")
+        mode, kind, oid = info.decode("ascii").split()
+        rel = os.fsdecode(name)
+        if kind != "blob" or rel not in removed:
+            raise ValueError("staged entries do not match the selected files")
+        removed.remove(rel)
+        update.extend(("--cacheinfo", f"{mode},{oid},{rel}"))
+    if removed:
+        update.extend(("--force-remove", "--", *removed))
+    return tree, update
+
+
 def commit(repo: Path, message: str, paths: list[str]) -> str:
     """Commit a private index so Git never re-reads a recursive pathspec."""
-    from .source import git_bytes
+    from .files import open_regular
 
     if not paths:
         raise GitError(["commit"], 1, "no paths given; galley never stages everything")
@@ -446,15 +474,21 @@ def commit(repo: Path, message: str, paths: list[str]) -> str:
             index = Path(scratch) / "index"
             run(repo, "read-tree", head or "--empty", git_index=index)
             run(repo, *update, git_index=index)
-            tree = run(repo, "write-tree", git_index=index).strip()
-            rows = (
-                git_bytes(repo, "diff-tree", "-r", "--no-renames", "--name-only", "-z", head, tree)
-                if head else git_bytes(repo, "ls-tree", "-r", "--name-only", "-z", tree)
-            )
-            if {os.fsdecode(row) for row in rows.split(b"\0") if row} != set(selected):
-                raise ValueError("staged changes do not match the selected files")
+            run(repo, "hook", "run", "--ignore-missing", "pre-commit", git_index=index)
+            tree, update = _selected_tree(repo, index, head, list(selected))
+            msg = index.with_name("COMMIT_EDITMSG")
+            with msg.open("x", encoding="utf-8") as output:
+                output.write(message.rstrip("\n") + "\n")
+            run(repo, "hook", "run", "--ignore-missing", "commit-msg", "--", str(msg), git_index=index)
+            if run(repo, "write-tree", git_index=index).strip() != tree:
+                raise ValueError("commit-msg changed the validated index")
             parent = ["-p", head] if head else []
-            oid = run(repo, "commit-tree", tree, *parent, "-m", message).strip()
+            with open_regular(msg) as handle:
+                content = handle.read()
+                if not content.strip() or b"\0" in content:
+                    raise ValueError("empty or invalid commit message")
+                handle.seek(0)
+                oid = run(repo, "commit-tree", tree, *parent, "-F", "-", stdin=handle.fileno()).strip()
             _publish_commit(repo, admin, Path(scratch), update, ref, head, oid)
         return oid
     except GitError:
