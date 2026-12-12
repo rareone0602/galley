@@ -289,6 +289,15 @@ class Source:
     def slug(self) -> str:
         return slug(self.branch)
 
+    def verify(self) -> None:
+        """Recheck the live checkout against the branch and tip pinned at resolution.
+
+        A queued build must check again before copying and before publication.
+        A revision digest alone cannot detect switching branches at the same SHA.
+        """
+        if self.live is not None:
+            _require_checkout(self.repo, self.live, branch=self.branch, live_tip=self.tip)
+
     def changed(self) -> list[SourceChange]:
         """What this source holds that its base does not, file by file.
 
@@ -303,6 +312,7 @@ class Source:
         worth naming and cannot be reviewed as sentences.
         """
         if self.live is not None:
+            self.verify()
             return _live_changes(self.live, self.base)
         out: list[SourceChange] = []
         for entry in _numstat(self.repo, f"{self.base}...{self.tip}"):
@@ -360,12 +370,13 @@ class Source:
         """Detect replacements, additions and removals through the end of diffing."""
         if self.live is None:
             return
-        _require_checkout(self.repo, self.live, branch=self.branch, live_tip=self.tip)
-        if self.conflicts() or self.changed() != [p.change for p in review.proposals]:
+        if self.changed() != [p.change for p in review.proposals] or self.conflicts():
             raise ReviewChanged("proposal changed during review")
 
     def state(self) -> str:
-        return self.review().state
+        review = self.review()
+        self.verify()
+        return review.state
 
     def as_dict(self) -> SourceInfo:
         return {
@@ -493,6 +504,7 @@ def _mirror_live(live: Path, checkout: Path, tip: str) -> None:
 
 def build_tree(cfg: Config, source: Source, *, review: bool = False) -> Path:
     """Materialize the branch in a disposable checkout for TeX."""
+    source.verify()
     path = cfg.paths.state_dir / ("review-checkouts" if review else "checkouts") / source.slug
     if path.resolve() != path.absolute():
         raise ValueError("refusing to follow a link to a build checkout")
@@ -508,8 +520,9 @@ def build_tree(cfg: Config, source: Source, *, review: bool = False) -> Path:
         _require_checkout(source.repo, path)
         git.run(path, "clean", "-fdx")
     if source.live is not None:
-        _require_checkout(source.repo, source.live, branch=source.branch, live_tip=source.tip)
+        source.verify()
         _mirror_live(source.live, path, source.tip)
+        source.verify()
     return path
 
 

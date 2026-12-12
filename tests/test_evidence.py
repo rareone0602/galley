@@ -352,6 +352,41 @@ def test_the_stored_registry_title_is_checked_even_when_the_bib_fingerprint_matc
     assert not gate["draft_ok"] and gate["blocking_draft_keys"] == ["measured"]
 
 
+def test_legacy_manual_confirmation_requires_a_new_location_and_confirmation(evidence, paper_repo):
+    client, _ = evidence
+    cited = {"cited_keys": ["measured"]}
+    manual = {
+        "registry": "manual", "resolved_id": "library-1", "source_origin": "author",
+        "canonical_bib": "@book{measured,title={Old book}}",
+    }
+    _verify(client, **manual).raise_for_status()
+    _locate(client).raise_for_status()
+    _confirm(client).raise_for_status()
+    assert _gate(client, **cited)["submission_ok"]
+
+    # b0fafc4 kept the old confirmation when re-verifying different BibTeX
+    # under the same manual ID and version. Reproduce its persisted ledger.
+    ledger = paper_repo / ".galley" / "evidence.json"
+    data = json.loads(ledger.read_text())
+    entry, = data["entries"]
+    del entry["record_fingerprint"]
+    entry["canonical_bib"] = "@book{measured,title={Different book}}"
+    ledger.write_text(json.dumps(data))
+
+    # The gate can be the first reader after upgrading, before any listing.
+    gate = _gate(client, **cited)
+    assert not gate["submission_ok"] and gate["unresolved_submission_keys"] == ["measured"]
+    migrated, = json.loads(ledger.read_text())["entries"]
+    assert migrated["record_verified"] and migrated["record_fingerprint"]
+    link, = migrated["claims"]
+    assert link["reopened"] and not link["passage_located"] and not link["author_confirmed"]
+    assert _confirm(client).status_code == 409
+    _locate(client).raise_for_status()
+    assert not _gate(client, **cited)["submission_ok"]
+    _confirm(client).raise_for_status()
+    assert _gate(client, **cited)["submission_ok"]
+
+
 def test_legacy_record_gets_a_fingerprint_and_detects_later_canonical_changes(evidence, paper_repo):
     client, _ = evidence
     record = _verify(client).json()

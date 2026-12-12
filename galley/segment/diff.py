@@ -20,6 +20,7 @@ OpType = Literal["equal", "change"]
 WordOp = Literal["same", "del", "ins"]
 
 _WORDS = re.compile(r"\s+|[^\s]+")
+_GAP = " \t\r\n"
 
 
 @dataclass
@@ -153,6 +154,17 @@ def _push(spans: list[WordSpan], op: WordOp, text: str) -> None:
     spans.append(WordSpan(op, text))
 
 
+def _takes_separator(op: DiffOp, accepted: set[int], edited: dict[int, str]) -> bool:
+    """An empty rewrite cancels the insertion. Explicit whitespace wins."""
+    if op.type != "change" or op.old or not op.new:
+        return False
+    text = edited.get(op.id)
+    if text is None:
+        return op.id in accepted
+    # An unchanged proposal (even a blank line) saves exactly like acceptance.
+    return text == op.new or (bool(text) and text[0] not in _GAP)
+
+
 def apply_ops(
     ops: list[DiffOp],
     accepted: set[int],
@@ -171,21 +183,16 @@ def apply_ops(
     parts: list[str] = []
     for i, op in enumerate(ops):
         if op.id in edited:
+            # A paragraph break can belong to the insertion itself.
+            if edited[op.id] != op.new and _takes_separator(op, accepted, edited):
+                parts.append(op.new.removesuffix(op.new.lstrip(_GAP)))
             parts.append(edited[op.id])
         elif op.id in accepted:
             parts.append(op.new)
-        elif op.type == "equal" and i + 1 < len(ops):
-            # The tokenizer attaches the separator *before* an insertion to
-            # the preceding sentence or comment. Take only that separator.
-            following = ops[i + 1]
-            if (
-                following.type == "change" and not following.old and following.new
-                and following.id in accepted and following.id not in edited
-            ):
-                gap = " \t\r\n"
-                parts.append(op.old.rstrip(gap) + op.new[len(op.new.rstrip(gap)):])
-            else:
-                parts.append(op.old)
+        elif op.type == "equal" and i + 1 < len(ops) and _takes_separator(ops[i + 1], accepted, edited):
+            # A sentence or comment owns its trailing break. Take only that
+            # separator, leaving unrelated reflow alone.
+            parts.append(op.old.rstrip(_GAP) + op.new.removeprefix(op.new.rstrip(_GAP)))
         else:
             parts.append(op.old)
     return "".join(parts)
