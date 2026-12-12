@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
@@ -72,6 +73,7 @@ class FileStatus:
 _MUTATING = {
     "add", "branch", "checkout", "clean", "commit", "config", "fetch", "merge", "mv",
     "pull", "push", "rebase", "reset", "restore", "rm", "switch", "update-ref", "worktree",
+    "hash-object", "read-tree", "update-index", "write-tree",
 }
 
 
@@ -98,6 +100,8 @@ def run(
     check: bool = True,
     timeout: float = 120,
     env_extra: dict[str, str] | None = None,
+    stdin: int | None = None,
+    git_index: Path | None = None,
 ) -> str:
     # Git accepts repeated global switches, with either separate operands or
     # attached values. Verify the effective checkout, including any -C option.
@@ -119,6 +123,7 @@ def run(
     try:
         proc = run_child(
             ["git", *options, "-C", str(repo), *args], timeout=timeout, env_extra=env_extra,
+            stdin=stdin, git_index=git_index,
         )
     except subprocess.TimeoutExpired as exc:
         # A remote that accepts the connection and then says nothing hangs here
@@ -306,12 +311,12 @@ def branch_exists(repo: Path, name: str) -> bool:
     return bool(run(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}", check=False).strip())
 
 
-def _stage_paths(repo: Path, paths: list[str]) -> list[str]:
+def _stage_paths(repo: Path, paths: list[str]) -> dict[str, int | None]:
     """Reject recursive pathspecs in the working copy, index and HEAD."""
     from .source import git_bytes
 
     selected = set(paths)
-    missing: set[str] = set()
+    modes: dict[str, int | None] = {}
     for rel in selected:
         project_relative(rel)
         path = repo / rel
@@ -320,10 +325,11 @@ def _stage_paths(repo: Path, paths: list[str]) -> list[str]:
         try:
             mode = path.lstat().st_mode
         except FileNotFoundError:
-            missing.add(rel)
+            modes[rel] = None
         else:
             if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
                 raise ValueError("select individual files, not directories")
+            modes[rel] = mode
 
     def matches(*args: str) -> set[str]:
         rows = git_bytes(repo, "--literal-pathspecs", *args, "--", *paths)
@@ -331,26 +337,81 @@ def _stage_paths(repo: Path, paths: list[str]) -> list[str]:
 
     indexed = matches("ls-files", "-z")
     committed: set[str] = matches("ls-tree", "-r", "-z", "--name-only", "HEAD") if has_commits(repo) else set()
+    missing = {rel for rel, mode in modes.items() if mode is None}
     if (indexed | committed) - selected or missing - (indexed | committed):
         raise ValueError("select exact file paths or tracked deletions")
-    # A deletion already staged has no entry left for git add to match.
-    return [rel for rel in paths if rel not in missing or rel in indexed]
+    added = selected - indexed - committed
+    if added and added - matches("ls-files", "-z", "--others", "--exclude-standard"):
+        raise ValueError("cannot stage an ignored file")
+    return modes
+
+
+def _cache_entry(repo: Path, rel: str, mode: int) -> str:
+    """Hash one pinned file, or the link text itself, never a directory."""
+    from .files import open_regular, pinned_parent
+
+    path = repo / rel
+    if stat.S_ISLNK(mode):
+        with pinned_parent(path) as parent, tempfile.TemporaryFile() as link:
+            link.write(os.fsencode(os.readlink(path.name, dir_fd=parent)))
+            link.seek(0)
+            oid = run(repo, "hash-object", "-w", "--stdin", stdin=link.fileno())
+        kind = "120000"
+    else:
+        with open_regular(path) as handle:
+            kind = "100755" if os.fstat(handle.fileno()).st_mode & stat.S_IXUSR else "100644"
+            oid = run(repo, "hash-object", "-w", f"--path={rel}", "--stdin", stdin=handle.fileno())
+    return f"{kind},{oid.strip()},{rel}"
 
 
 def commit(repo: Path, message: str, paths: list[str]) -> str:
-    """Stage exactly these paths and commit them. Never `git add -A`."""
+    """Commit a private index so Git never re-reads a recursive pathspec."""
+    from .source import git_bytes
+
     if not paths:
         raise GitError(["commit"], 1, "no paths given; galley never stages everything")
     try:
-        stage = _stage_paths(repo, paths)
+        verify_checkout(repo)
+        # A private index must never hide conflicts or finalize an in-progress
+        # merge with just the selected files. The old partial commit refused it.
+        admin = Path(run(repo, "rev-parse", "--absolute-git-dir").rstrip("\n"))
+        if (any((admin / ref).exists() for ref in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"))
+                or git_bytes(repo, "ls-files", "-u", "-z")):
+            raise ValueError("finish the current Git operation before committing selected files")
+        head = head_sha(repo) if has_commits(repo) else None
+        selected = _stage_paths(repo, paths)
+        update = ["update-index", "--add"]
+        removed: list[str] = []
+        for rel, mode in selected.items():
+            if mode is None:
+                removed.append(rel)
+            else:
+                update.extend(("--cacheinfo", _cache_entry(repo, rel, mode)))
+        if removed:
+            update.extend(("--force-remove", "--", *removed))
+
+        with tempfile.TemporaryDirectory() as scratch:
+            index = Path(scratch) / "index"
+            run(repo, "read-tree", head or "--empty", git_index=index)
+            run(repo, *update, git_index=index)
+            tree = run(repo, "write-tree", git_index=index).strip()
+            rows = (
+                git_bytes(repo, "diff-tree", "-r", "--no-renames", "--name-only", "-z", head, tree)
+                if head else git_bytes(repo, "ls-tree", "-r", "--name-only", "-z", tree)
+            )
+            if {os.fsdecode(row) for row in rows.split(b"\0") if row} != set(selected):
+                raise ValueError("staged changes do not match the selected files")
+            if (head_sha(repo) if has_commits(repo) else None) != head:
+                raise ValueError("HEAD changed during staging")
+            # Apply exactly the same blobs/deletions to the author's index,
+            # leaving any other staged work out of this commit.
+            run(repo, *update)
+            run(repo, "commit", "-m", message, git_index=index)
+        return head_sha(repo)
     except GitError:
         raise
     except (ValueError, OSError, RuntimeError) as exc:
         raise GitError(["commit"], 1, str(exc)) from exc
-    if stage:
-        run(repo, "add", "--", *stage)
-    run(repo, "commit", "-m", message, "--", *paths)
-    return head_sha(repo)
 
 
 def log(repo: Path, limit: int = 20, rev: str = "HEAD") -> list[CommitEntry]:

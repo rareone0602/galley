@@ -41,7 +41,7 @@ def input_paths(repo: Path) -> list[Path]:
     return sorted(paths)
 
 
-INPUT_VERSION = 1
+INPUT_VERSION = 2
 # TeX records its installation and the generated auxiliary files alongside
 # document inputs. Only these system trees are installation dependencies.
 _TEX_ROOTS = tuple(map(Path, (
@@ -66,7 +66,31 @@ class Dependencies:
         return build_stamp(source, names)
 
 
-def recorded_inputs(tree: Path, recorder: Path, checkout: Path, paper: Path) -> Dependencies | None:
+def paper_baseline(paper: Path, state: Path) -> dict[str, str]:
+    """Absolute inputs may have any extension, including ignored data files."""
+    candidates: list[str] = []
+    for directory, children, names in os.walk(paper):
+        root = Path(directory)
+        children[:] = [
+            name for name in children
+            if name not in PROJECT_INTERNAL and root / name != state
+            and not (root / name).is_symlink() and not (root / name / ".git").exists()
+        ]
+        for name in names:
+            path = root / name
+            target = contained_path(paper, path)
+            if target is None or target.is_relative_to(state) or not target.is_file():
+                continue
+            parts = path.relative_to(paper).parts + target.relative_to(paper).parts
+            if PROJECT_INTERNAL.intersection(parts) or any(p == ".env" or p.startswith(".env.") for p in parts):
+                continue
+            candidates.append(path.relative_to(paper).as_posix())
+    return fingerprints(paper, candidates)
+
+
+def recorded_inputs(
+    tree: Path, recorder: Path, checkout: Path, paper: Path, *, baseline: dict[str, str],
+) -> Dependencies | None:
     """Keep scratch and original-checkout inputs relative to their own roots."""
     from .files import open_regular
 
@@ -118,7 +142,9 @@ def recorded_inputs(tree: Path, recorder: Path, checkout: Path, paper: Path) -> 
     sources = {name for name in original if Path(name).suffix.lower() in _INPUT_SUFFIXES}
     inputs = fingerprints(tree, relative | (original - sources))
     inputs.update(fingerprints(checkout, sources))
-    paper_inputs = fingerprints(paper, accepted)
+    # An absolute path into the accepted checkout bypasses the branch
+    # snapshot. Never assign it a digest first observed after TeX ran.
+    paper_inputs = {name: baseline.get(name, "missing") for name in accepted}
     if "missing" in inputs.values() or "missing" in paper_inputs.values():
         raise ValueError("a recorded input is unavailable")
     return Dependencies(INPUT_VERSION, inputs, paper_inputs)

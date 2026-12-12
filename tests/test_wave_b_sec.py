@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -75,6 +77,83 @@ def test_commit_allows_an_exact_tracked_deletion(client, paper_repo, staged):
     res = client.post("/api/git/commit", json={"message": "deleted", "paths": ["main.tex"]})
     assert res.status_code == 200, res.text
     assert git.show(paper_repo, "HEAD", "main.tex") == ""
+
+
+@pytest.mark.parametrize("when", ["validated", "hashed", "staged"])
+def test_staging_a_replaced_file_never_enters_its_directory(paper_repo, monkeypatch, when):
+    selected = paper_repo / "main.tex"
+    selected.write_text("selected")
+    (paper_repo / "other").write_text("already staged")
+    git.run(paper_repo, "add", "other")
+    original = git.head_sha(paper_repo)
+    validate, run = git._stage_paths, git.run
+
+    def swap():
+        selected.unlink()
+        selected.mkdir()
+        (selected / "private").write_text("unselected")
+
+    def after_validation(*args):
+        result = validate(*args)
+        if when == "validated":
+            swap()
+        return result
+
+    def race(repo, *args, **kwargs):
+        if when == "staged" and args[0] == "commit":
+            swap()
+        result = run(repo, *args, **kwargs)
+        if when == "hashed" and args[0] == "hash-object":
+            swap()
+        return result
+
+    monkeypatch.setattr(git, "_stage_paths", after_validation)
+    monkeypatch.setattr(git, "run", race)
+    if when == "validated":
+        with pytest.raises(git.GitError):
+            git.commit(paper_repo, "selected", ["main.tex"])
+        assert git.head_sha(paper_repo) == original
+    else:
+        git.commit(paper_repo, "selected", ["main.tex"])
+        assert git.show(paper_repo, "HEAD", "main.tex") == "selected"
+    assert (selected / "private").is_file()
+    assert git.run(paper_repo, "ls-tree", "-r", "--name-only", "HEAD") == "main.tex\n"
+    assert git.run(paper_repo, "diff", "--cached", "--name-only") == "other\n"
+
+
+def test_commit_verifies_private_index_before_touching_real_index(paper_repo, monkeypatch):
+    (paper_repo / "main.tex").write_text("changed")
+    head = git.head_sha(paper_repo)
+    run = git.run
+
+    def inject(repo, *args, **kwargs):
+        if args[0] == "write-tree":
+            oid = run(repo, "rev-parse", "HEAD:main.tex").strip()
+            run(repo, "update-index", "--add", "--cacheinfo", f"100644,{oid},other", **kwargs)
+        return run(repo, *args, **kwargs)
+
+    monkeypatch.setattr(git, "run", inject)
+    with pytest.raises(git.GitError, match="do not match"):
+        git.commit(paper_repo, "one", ["main.tex"])
+    assert git.head_sha(paper_repo) == head and not git.run(paper_repo, "diff", "--cached")
+
+
+def test_exact_index_handles_modes_links_ignored_files_and_deletions(paper_repo):
+    (paper_repo / ".gitignore").write_text("ignored\n")
+    (paper_repo / "ignored").write_text("private")
+    with pytest.raises(git.GitError, match="ignored"):
+        git.commit(paper_repo, "ignored", ["ignored"])
+    script = paper_repo / "-run,me"
+    script.write_bytes(b"\xff\x00")
+    script.chmod(0o755)
+    (paper_repo / "link").symlink_to(script.name)
+    (paper_repo / "main.tex").unlink()
+    git.commit(paper_repo, "mixed", ["main.tex", script.name, "link"])
+    tree = git.run(paper_repo, "ls-tree", "HEAD")
+    assert tree.startswith("100755 ") and "120000 " in tree
+    assert git.show(paper_repo, "HEAD", "link") == script.name
+    assert git.run(paper_repo, "ls-files") == "-run,me\nlink\n"
+    assert not git.run(paper_repo, "diff", "--cached")
 
 
 @pytest.mark.parametrize("operation", ["index", "count"])
@@ -889,3 +968,353 @@ def test_marked_generation_records_accepted_data(client, paper_repo, git_helper)
     data.write_text("one,six\n")
     pdf = client.get("/api/pdf", params={**query, "review": True})
     assert pdf.content.startswith(b"%PDF") and pdf.headers["x-galley-pdf-stale"] == "true"
+
+
+@pytest.mark.parametrize("name", [".galley", ".galley/subdir"])
+@pytest.mark.parametrize("create", [False, True])
+def test_relative_state_symlink_is_rejected_before_resolution(tmp_path, paper_repo, name, create):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / ".galley").symlink_to(outside)
+    cfg = tmp_path / "galley.local.toml"
+    cfg.write_text(f'[paths]\npaper_repo="{paper_repo}"\nstate_dir="{name}"\n')
+    with pytest.raises(settings.ConfigError, match="state_dir"):
+        settings.load(cfg, create_state=create)
+    state = tmp_path / name
+    with pytest.raises(settings.ConfigError, match="state_dir"):
+        latex.BuildStore(state / "build/main.pdf", state_dir=state)
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.parametrize("when", ["creation", "failure", "published"])
+def test_generation_operations_stay_with_pinned_parent(config, tmp_path, monkeypatch, when):
+    state = config.paths.state_dir
+    store = latex.BuildStore(state / "build/main.pdf", state_dir=state)
+    old = Path("build-11111111/nested")
+    (store.generations / old).mkdir(parents=True)
+    external = tmp_path / "other"
+    (external / "generations" / old).mkdir(parents=True)
+    keep = external / "generations" / old / "private"
+    keep.write_bytes(b"keep")
+    (store.generations / old / "link").symlink_to(keep.parent)
+    moved = tmp_path / "moved"
+    mkdir, publish = os.mkdir, latex.atomic_write
+
+    def swap():
+        store.directory.rename(moved)
+        store.directory.symlink_to(external)
+
+    def race_create(path, *args, **kwargs):
+        if when == "creation" and Path(path).name.startswith("build-"):
+            swap()
+        return mkdir(path, *args, **kwargs)
+
+    def race_publish(*args):
+        publish(*args)
+        if when == "published":
+            swap()
+
+    def compile(directory):
+        if when == "failure":
+            # A matching generation name outside the store must survive
+            # even when the failed generation is discarded in finally.
+            (external / "generations" / directory.name).mkdir()
+            swap()
+            raise ValueError("compiler failed")
+        assert when == "published"
+        pdf = directory / "main.pdf"
+        pdf.write_bytes(b"ok")
+        return latex.CompileResult(True, pdf, [], "")
+
+    monkeypatch.setattr(os, "mkdir", race_create)
+    monkeypatch.setattr(latex, "atomic_write", race_publish)
+    if when == "published":
+        assert store.run("v", compile, lambda: "v", list, dependency_roots=(state, state)).ok
+        assert not (moved / "generations" / old).exists()
+    else:
+        with pytest.raises((OSError, ValueError)):
+            store.run("v", compile, lambda: "v", list, dependency_roots=(state, state))
+        assert [p.name for p in (moved / "generations").iterdir()] == [old.parts[0]]
+    assert len(list((external / "generations").iterdir())) == (2 if when == "failure" else 1)
+    assert keep.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("when", ["queued", "before-snapshot", "before-publication"])
+@pytest.mark.parametrize("change", ["branch", "tip"])
+def test_branch_worker_rechecks_pinned_checkout(
+    client, paper_repo, tmp_path, git_helper, monkeypatch, when, change,
+):
+    live = tmp_path / "draft"
+    git_helper(paper_repo, "worktree", "add", "-qb", "draft", str(live))
+    work = client.app.state.work
+    start = work.start
+    actions = []
+
+    def switch():
+        if change == "branch":
+            # Same HEAD and bytes. Comparing only revision.stamp cannot detect it.
+            git_helper(live, "checkout", "-qb", "replacement")
+        else:
+            git_helper(live, "commit", "--allow-empty", "-qm", "advance")
+        actions.append("switch")
+
+    def queue(key, fn):
+        if when == "queued":
+            switch()
+        start(key, fn)
+
+    run = latex.BuildStore.run
+
+    def before_snapshot(*args, **kwargs):
+        if when == "before-snapshot":
+            switch()
+        return run(*args, **kwargs)
+
+    def compile(tree, main_tex, out):
+        actions.append("compile")
+        if when == "before-publication":
+            switch()
+        (out / "main.fls").write_text("INPUT main.tex\n")
+        pdf = out / "main.pdf"
+        pdf.write_bytes(b"wrong branch")
+        return latex.CompileResult(True, pdf, [], "")
+
+    monkeypatch.setattr(work, "start", queue)
+    monkeypatch.setattr(latex.BuildStore, "run", before_snapshot)
+    monkeypatch.setattr(latex, "compile_pdf", compile)
+    assert client.post("/api/compile", json={"branch": "draft"}).status_code == 200
+    # Wait on the queued slot. A lookup during the switch can legitimately
+    # encounter two different HEADs within one registration check.
+    from galley.services.source import slug
+    client.portal.call(asyncio.wait_for, work.state(f"compile:{slug('draft')}").task, 10)
+    status = client.get("/api/build/status?branch=draft").json()
+    assert actions == (["compile", "switch"] if when == "before-publication" else ["switch"])
+    assert status["stale"] and not status["ok"] and status["pdf"] is None
+    assert client.get("/api/pdf?branch=draft").status_code == 404
+
+
+@pytest.mark.parametrize("change", ["modified", "created", "deleted", "unrelated"])
+def test_detached_build_uses_precompile_accepted_baseline(client, paper_repo, git_helper, monkeypatch, change):
+    git_helper(paper_repo, "branch", "draft")
+    data = paper_repo / "results.unusual"
+    (paper_repo / ".gitignore").write_text("*.unusual\n")
+    data.write_bytes(b"old")
+    first = True
+
+    def compile(tree, main, out):
+        if not first and change == "created":
+            data.write_bytes(b"new")
+        pdf = out / "main.pdf"
+        pdf.write_bytes(b"good" if first else data.read_bytes())
+        if not first:
+            if change == "modified":
+                data.write_bytes(b"new")
+            elif change == "deleted":
+                data.unlink()
+            elif change == "unrelated":
+                (paper_repo / "other.unusual").write_text("unrelated")
+        (out / "main.fls").write_text(f"INPUT main.tex\nINPUT {data}\n")
+        return latex.CompileResult(True, pdf, [], "")
+
+    monkeypatch.setattr(latex, "compile_pdf", compile)
+    good = _compile(client, "draft")
+    assert good["ok"] and not good["stale"]
+    first = False
+    if change == "created":
+        data.unlink()
+    status = _compile(client, "draft")
+    if change == "unrelated":
+        assert status["ok"] and not status["stale"]
+    else:
+        assert not status["ok"] and status["stale"]
+        assert status["pdf_rev"] == good["pdf_rev"]
+        assert client.get("/api/pdf?branch=draft").content == b"good"
+
+
+def test_stuck_child_stop_leaves_other_projects_free_and_preserves_retry(
+    tmp_path, paper_repo, code_mirror, monkeypatch,
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    server = hub.Hub([], data=tmp_path / "hub")
+    project = server._project(paper_repo)
+    other = server._project(code_mirror)
+    waiting, release = threading.Event(), threading.Event()
+    calls = []
+
+    class Stuck:
+        pid = 99999999
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            calls.append("TERM")
+
+        def kill(self):
+            calls.append("KILL")
+
+        def wait(self, timeout):
+            calls.append(timeout)
+            waiting.set()
+            assert release.wait(timeout=3)
+            raise subprocess.TimeoutExpired("galley", timeout)
+
+    project.process = proc = Stuck()
+    project.pid, project.start_ticks, project.executable = proc.pid, 123, sys.executable
+    server._save()
+    monkeypatch.setattr(hub, "answers", lambda sock: sock == other.socket)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        stop = workers.submit(server.stop, str(paper_repo))
+        try:
+            assert waiting.wait(timeout=1)
+            assert workers.submit(server.open, str(code_mirror)).result(timeout=1) is other
+            workers.submit(server.stop, str(code_mirror)).result(timeout=1)
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="Retry"):
+            stop.result(timeout=1)
+    assert calls == ["TERM", hub.STOP_TIMEOUT_SECONDS, "KILL", hub.KILL_TIMEOUT_SECONDS]
+    assert project.process is proc and project.pid == proc.pid
+    assert hub.Hub([], data=server.data).by_slug(project.slug).as_dict() == project.as_dict()
+    with pytest.raises(RuntimeError, match="unresponsive"):
+        server.open(str(paper_repo))
+    monkeypatch.setattr(proc, "poll", lambda: -signal.SIGKILL)
+    server.stop(str(paper_repo))
+    assert project.pid is project.process is None
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+def test_registered_stop_timeout_escalates_and_keeps_identity_for_retry(tmp_path, paper_repo, monkeypatch):
+    server = hub.Hub([], data=tmp_path / "hub")
+    project = server._project(paper_repo)
+    project.pid, project.start_ticks, project.executable = 99999999, 123, sys.executable
+    server._save()
+    calls = []
+    monkeypatch.setattr(hub, "_identity", lambda *_: (123, sys.executable))
+    monkeypatch.setattr(os, "pidfd_open", lambda _: os.open(os.devnull, os.O_RDONLY))
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda fd, sig: calls.append(sig))
+    monkeypatch.setattr(hub, "STOP_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(hub, "KILL_TIMEOUT_SECONDS", 0.02)
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="Timed out"):
+        server.stop(str(paper_repo))
+    assert time.monotonic() - start < 1
+    assert calls == [signal.SIGTERM, signal.SIGKILL]
+    assert (project.pid, project.start_ticks, project.executable) == (99999999, 123, sys.executable)
+    assert hub.Hub([], data=server.data).by_slug(project.slug).as_dict() == project.as_dict()
+    monkeypatch.setattr(hub, "_identity", lambda *_: None)
+    server.stop(str(paper_repo))
+    assert project.pid is None
+
+
+def test_orphan_that_never_disappears_cannot_block_reaping(monkeypatch):
+    calls = []
+
+    class Gone:
+        pid = 99999999
+
+        def wait(self, timeout):
+            assert 0 < timeout <= 1
+
+    def no_children(pid, flags):
+        assert pid == -Gone.pid and flags == os.WNOHANG
+        raise ChildProcessError
+
+    monkeypatch.setattr(settings, "_REAP_SECONDS", 0.03)
+    monkeypatch.setattr(os, "waitpid", no_children)
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: calls.append(sig))
+    start = time.monotonic()
+    settings._stop_group(Gone())
+    assert time.monotonic() - start < 1
+    assert calls[:3] == [signal.SIGTERM, signal.SIGKILL, 0]
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+@pytest.mark.parametrize("reloaded", [False, True])
+def test_hung_project_reaps_compiler_before_forced_stop(tmp_path, paper_repo, monkeypatch, reloaded):
+    stamp = _sleeping_tool(tmp_path, monkeypatch, "latexmk")
+    server = hub.Hub([], data=tmp_path / "hub")
+    project = server.open(str(paper_repo))
+    proc = project.process
+    try:
+        with httpx.Client(transport=httpx.HTTPTransport(uds=str(project.socket)), base_url="http://localhost") as client:
+            _start_sleeping_build(client, stamp)
+        proc.send_signal(signal.SIGSTOP)
+        owner = hub.Hub([], data=server.data) if reloaded else server
+        monkeypatch.setattr(hub, "STOP_TIMEOUT_SECONDS", 0.15)
+        stop_compilers = hub._stop_compilers
+        checked = []
+
+        def before_kill(pid):
+            assert pid == proc.pid
+            stop_compilers(pid)
+            _assert_reaped_at_shutdown(stamp)
+            checked.append(pid)
+
+        monkeypatch.setattr(hub, "_stop_compilers", before_kill)
+        owner.stop(str(paper_repo))
+        assert checked == [proc.pid]
+        assert proc.wait(timeout=2) == -signal.SIGKILL
+        assert owner.by_slug(project.slug).pid is None
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGCONT)
+        server.shutdown()
+
+
+def test_private_index_cannot_finalize_an_unrelated_merge(paper_repo, git_helper):
+    git_helper(paper_repo, "checkout", "-qb", "topic")
+    (paper_repo / "merged").write_text("other work")
+    git_helper(paper_repo, "add", "merged")
+    git_helper(paper_repo, "commit", "-qm", "topic")
+    git_helper(paper_repo, "checkout", "-q", "main")
+    git_helper(paper_repo, "merge", "--no-ff", "--no-commit", "topic")
+    original = git.head_sha(paper_repo)
+    (paper_repo / "main.tex").write_text("selected")
+    with pytest.raises(git.GitError, match="finish the current Git operation"):
+        git.commit(paper_repo, "one file", ["main.tex"])
+    assert git.head_sha(paper_repo) == original
+    assert git.run(paper_repo, "diff", "--cached", "--name-only") == "merged\n"
+    assert (paper_repo / ".git/MERGE_HEAD").exists()
+
+
+@pytest.mark.parametrize("change", ["foreign", "backlink", "symlink"])
+def test_queued_build_fails_if_registration_breaks_even_with_matching_tip(
+    client, tmp_path, paper_repo, git_helper, monkeypatch, change,
+):
+    live = tmp_path / "draft"
+    git_helper(paper_repo, "worktree", "add", "-qb", "draft", str(live))
+    deps = client.app.state.deps
+    src = deps.source_for("draft")
+    store = deps.build_store(src, False)
+    start = deps.work.start
+
+    def queue(key, fn):
+        if change == "foreign":
+            live.rename(tmp_path / "moved")
+            git_helper(paper_repo, "clone", "-q", "-b", "draft", str(paper_repo), str(live))
+        else:
+            admin = Path(git_helper(live, "rev-parse", "--absolute-git-dir").strip())
+            backlink = admin / "gitdir"
+            if change == "backlink":
+                backlink.write_text(str(tmp_path / "other/.git") + "\n")
+            else:
+                backlink.rename(admin / "saved")
+                backlink.symlink_to("saved")
+        assert git.current_branch(live) == src.branch and git.head_sha(live) == src.tip
+        start(key, fn)
+
+    monkeypatch.setattr(deps.work, "start", queue)
+    monkeypatch.setattr(latex, "snapshot_source", lambda *a, **kw: pytest.fail("unverified source"))
+    assert client.post("/api/compile", json={"branch": src.branch}).status_code == 200
+    slot = deps.work.state(f"compile:{src.slug}")
+    client.portal.call(asyncio.wait_for, slot.task, 10)
+    assert slot.state == "failed" and store.read().pdf is None
+    response = client.get("/api/build/status?branch=draft")
+    if change == "backlink":
+        # Git now lists only a missing location for draft. A new lookup
+        # sees a detached source, while the queued live job remains failed.
+        assert response.status_code == 200 and response.json()["stale"]
+    else:
+        assert response.status_code == 409

@@ -12,9 +12,9 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.types import Receive, Scope, Send
 
-from ..services import latex, revision
+from ..services import git, latex, revision
 from ..services.files import open_regular
-from ..services.source import Source, build_tree, built_in
+from ..services.source import Source, UnknownBranch, build_tree, built_in, find
 from ..services.work import WorkState
 from .deps import Deps
 
@@ -59,6 +59,12 @@ class BuildStatus(BaseModel):
 def register(app: FastAPI, d: Deps) -> None:
     repo = d.cfg.paths.paper_repo
     main_tex = d.cfg.paper.main_tex
+
+    def lookup(branch: str | None) -> Source | None:
+        try:
+            return d.source_for(branch)
+        except (git.GitError, OSError) as exc:
+            raise HTTPException(409, "Cannot verify the build checkout. Refresh and try again.") from exc
 
     def stamp(source: Source | None, review: bool) -> str:
         if source is None:
@@ -106,6 +112,27 @@ def register(app: FastAPI, d: Deps) -> None:
     def run(source: Source | None, review: bool, auto: bool) -> latex.BuildAttempt:
         start = time.monotonic()
         store = d.build_store(source, review)
+        roots = dependency_roots(source, review)
+
+        def verify_checkout() -> None:
+            if source is None:
+                return
+            # find checks the common directory, registration in both
+            # directions and symbolic HEAD. Compare with the queued identity
+            # too, including a live tree that has since become detached.
+            try:
+                fresh = find(d.cfg, {}, source.branch)
+            except UnknownBranch as exc:
+                raise ValueError("The build branch no longer exists.") from exc
+            if (fresh.live, fresh.tip) != (source.live, source.tip):
+                raise ValueError("The build checkout changed. Compile again.")
+
+        def publication_rev() -> str:
+            value = stamp(source, review)
+            verify_checkout()
+            return value
+
+        verify_checkout()
         current = stamp(source, review)
         prepared: Path | None = None
         branch_ledger: Path | None = None
@@ -127,6 +154,7 @@ def register(app: FastAPI, d: Deps) -> None:
                 # the checkout directly, without modifying it or its index.
                 checkout = source.live or build_tree(d.cfg, source, review=review)
                 branch_ledger = source.live or checkout
+                verify_checkout()
                 prepared = latex.snapshot_source(checkout, directory, d.cfg.paths.state_dir, mirrored_from=source.live)
                 prepared_rev = revision.stamp(checkout, working=source.live is not None, content_root=prepared)
             if prepared_rev != branch_rev:
@@ -136,6 +164,7 @@ def register(app: FastAPI, d: Deps) -> None:
             # Check the actual copy handed to TeX as well as its original checkout.
             if blockers():
                 return latex.CompileResult(False, None, [], "")
+            baseline = revision.paper_baseline(repo, d.cfg.paths.state_dir) if roots[0] != repo else {}
             if source is not None and review:
                 changed = [entry["path"] for entry in source.changed() if entry["path"].lower().endswith(".tex")]
                 output = directory / ".galley"
@@ -154,7 +183,7 @@ def register(app: FastAPI, d: Deps) -> None:
                 output = directory
             if result.ok and tree is not None:
                 recorder = output / (Path(main_tex).stem + ".fls")
-                result.dependencies = revision.recorded_inputs(tree, recorder, *dependency_roots(source, review))
+                result.dependencies = revision.recorded_inputs(tree, recorder, *roots, baseline=baseline)
             return result
 
         def blockers() -> list[str]:
@@ -169,9 +198,9 @@ def register(app: FastAPI, d: Deps) -> None:
             return sorted(keys)
 
         result = store.run(
-            current, compile_in, lambda: stamp(source, review), blockers,
+            current, compile_in, publication_rev, blockers,
             copy_beside=(lambda pdf: latex.place_beside(pdf, repo, main_tex)) if source is None else None,
-            dependency_roots=dependency_roots(source, review),
+            dependency_roots=roots,
         )
         d.note("compile.run", {
             "mode": "review" if review else "branch" if source else "accepted",
@@ -191,23 +220,23 @@ def register(app: FastAPI, d: Deps) -> None:
 
     @app.post("/api/compile", response_model=BuildStatus)
     async def compile_paper(body: CompileRequest = CompileRequest()) -> BuildStatus:
-        source = await asyncio.to_thread(d.source_for, body.branch)
+        source = await asyncio.to_thread(lookup, body.branch)
         require_latex(source)
         start(source, False, body.auto)
         return await asyncio.to_thread(status, source, False)
 
     @app.get("/api/build/status", response_model=BuildStatus)
     def build_status(branch: str | None = None) -> BuildStatus:
-        return status(d.source_for(branch), False)
+        return status(lookup(branch), False)
 
     @app.get("/api/compile", response_model=BuildStatus)
     def compile_status(branch: str | None = None) -> BuildStatus:
-        return status(d.source_for(branch), False)
+        return status(lookup(branch), False)
 
     @app.post("/api/review", response_model=BuildStatus)
     async def latexdiff_review(body: ReviewRequest) -> BuildStatus:
         require_latex(None)
-        source = await asyncio.to_thread(d.source_for, body.branch)
+        source = await asyncio.to_thread(lookup, body.branch)
         if source is None:
             raise HTTPException(400, "a review needs a branch")
         require_latex(source)
@@ -216,7 +245,7 @@ def register(app: FastAPI, d: Deps) -> None:
 
     @app.get("/api/review", response_model=BuildStatus)
     def review_status(branch: str) -> BuildStatus:
-        return status(d.source_for(branch), True)
+        return status(lookup(branch), True)
 
     @app.get(
         "/api/pdf",
@@ -232,7 +261,7 @@ def register(app: FastAPI, d: Deps) -> None:
         }},
     )
     def read_pdf(branch: str | None = None, review: bool = False) -> FileResponse:
-        source = d.source_for(branch)
+        source = lookup(branch)
         store = d.build_store(source, review)
         attempt = store.read()
         state = status(source, review, attempt)

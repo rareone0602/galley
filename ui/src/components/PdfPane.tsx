@@ -21,6 +21,14 @@ type StatusRead =
   | { kind: 'unsupported' }
   | { kind: 'error'; message: string }
 
+/** Branch and marked-up builds report their own revision through the compile poll. */
+export function pdfStamp(mode: Mode, accepted: StatusRead, work: BuildStatus | null, building: boolean) {
+  const read: StatusRead =
+    mode === 'accepted' ? accepted : work ? { kind: 'ok', status: work } : { kind: 'loading' }
+  const status = read.kind === 'ok' ? read.status : null
+  return { read, status, stale: status?.stale === true && !building }
+}
+
 /** The problem kind the backend uses for a citation an AI suggested and
  *  nobody has verified. It blocks a draft, so it gets a banner of its own. */
 const UNVERIFIED_AI_BIB = 'unverified_ai_bib'
@@ -149,6 +157,7 @@ export default function PdfPane({
   }
 
   async function run(which: Mode, auto = false) {
+    if (which !== modeNow.current) setWork(null)
     setMode(which)
     stopPolling()
     missed.current = false
@@ -248,7 +257,7 @@ export default function PdfPane({
   const firstError = listed.find((p) => p.severity === 'error' && p.file)
   /** Amber is for a PDF that needs attention: the build failed, or the source
    *  moved and nothing is rebuilding it. Never for a routine rebuild. */
-  const stale = mode === 'accepted' && status !== null && status.stale && !building
+  const { read, status: stamped, stale } = pdfStamp(mode, statusRead, work, building)
   /** The revision a review link is pinned to: the build's own source stamp.
    *  A marked-up review's line numbers belong to latexdiff's generated files,
    *  which nobody can open, so it offers no links. */
@@ -404,7 +413,7 @@ export default function PdfPane({
             {work?.elapsed_seconds ? ` ${work.elapsed_seconds}s` : ''}
           </span>
         )}
-        {mode === 'accepted' && <RevisionStamp read={statusRead} stale={stale} />}
+        <RevisionStamp read={read} stale={stale} />
         <button className="tiny" onClick={onCollapse} title="Hide the PDF">
           hide
         </button>
@@ -418,12 +427,12 @@ export default function PdfPane({
           </div>
         )}
 
-        {stale && status && (
+        {stale && stamped && (
           <div className="notice stale-notice" role="status">
             <span className="grow">
-              {status.pdf_rev ? `This is the build of ${shortRev(status.pdf_rev)}` : 'No build has succeeded yet'}
-              ; the source is at {shortRev(status.source_rev)}.{' '}
-              {status.ok === false || status.state === 'failed'
+              {stamped.pdf_rev ? `This is the build of ${shortRev(stamped.pdf_rev)}` : 'No build has succeeded yet'}
+              . The source is at {shortRev(stamped.source_rev)}.{' '}
+              {stamped.ok === false || stamped.state === 'failed'
                 ? 'The last build failed.'
                 : 'It has not been rebuilt since.'}
             </span>
@@ -591,7 +600,7 @@ export default function PdfPane({
 }
 
 /** The PDF's revision, and a stamp when it needs attention. */
-function RevisionStamp({ read, stale }: { read: StatusRead; stale: boolean }) {
+export function RevisionStamp({ read, stale }: { read: StatusRead; stale: boolean }) {
   if (read.kind === 'unsupported') {
     return (
       <span className="rev-badge unknown" title="This Galley does not report build revisions yet">

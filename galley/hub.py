@@ -26,13 +26,14 @@ import http.client
 import json
 import os
 import re
+import select
 import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 
@@ -44,7 +45,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 
-from .config import CONFIG_NAME, child_env
+from .config import COMPILERS, CONFIG_NAME, child_env, compiler_supervisor
 from .loopback import CSRF_HEADER, LoopbackOnly
 from .services import git
 
@@ -80,6 +81,9 @@ SCAN_TTL_SECONDS = 300
 
 #: How long a starting project is given to answer before it counts as failed.
 START_TIMEOUT_SECONDS = 30
+# Uvicorn allows five seconds for outstanding requests before lifespan cleanup.
+STOP_TIMEOUT_SECONDS = 8.0
+KILL_TIMEOUT_SECONDS = 2.0
 
 #: What starts the hub on another machine. A shell that SSH starts for a
 #: command often lacks ~/.local/bin, which is where the installer puts Galley.
@@ -140,6 +144,7 @@ class Project:
     start_ticks: int | None = None
     executable: str | None = None
     process: subprocess.Popen[bytes] | None = None
+    lifecycle: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     @property
     def slug(self) -> str:
@@ -310,6 +315,44 @@ def _identity(pid: int, config: Path, sock: Path) -> tuple[int, str] | None:
     return None
 
 
+def _stop_compilers(owner: int) -> None:
+    """On forced shutdown, let each verified supervisor reap its own group first."""
+    if not hasattr(os, "pidfd_open"):
+        return
+    prefix = compiler_supervisor(owner)
+    poll = select.poll()
+    pending: set[int] = set()
+    with contextlib.ExitStack() as stack:
+        # Each worker thread has its own children list. Never signal a
+        # terminal, or an arbitrary child just because it belongs to Galley.
+        for children in (Path("/proc") / str(owner) / "task").glob("*/children"):
+            try:
+                candidates = children.read_bytes().split()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            for raw in candidates:
+                with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                    pid = int(raw)
+                    fd = os.pidfd_open(pid)
+                    stack.callback(os.close, fd)
+                    child = process_identity(pid)
+                    if (child is None or len(child.argv) <= len(prefix)
+                            or child.argv[:len(prefix)] != prefix or child.argv[len(prefix)] not in COMPILERS
+                            or raw not in children.read_bytes().split()):
+                        continue
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                    poll.register(fd, select.POLLIN)
+                    pending.add(fd)
+        deadline = time.monotonic() + KILL_TIMEOUT_SECONDS
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("Compiler cleanup timed out. Retry stopping the project.")
+            for fd, _ in poll.poll(max(1, int(remaining * 1000))):
+                poll.unregister(fd)
+                pending.remove(fd)
+
+
 class RepoSummary(BaseModel):
     repo: str
     name: str
@@ -413,12 +456,14 @@ class Hub:
             cached = scan(self.roots)
             self._scanned = (time.time(), cached)
         paths = {str(p): p for p in cached}
-        for key, project in self.projects.items():
+        with self._lock:
+            projects = self.projects.copy()
+        for key, project in projects.items():
             if is_repo(project.repo):
                 paths.setdefault(key, project.repo)
         out: list[RepoSummary] = []
         for key in sorted(paths, key=str.lower):
-            project = self.projects.get(key)
+            project = projects.get(key)
             running = bool(project and answers(project.socket))
             out.append(RepoSummary(
                 repo=key, name=Path(key).name, opened=project is not None,
@@ -463,8 +508,15 @@ class Hub:
             if note:
                 project.opened_at = time.time()
                 self._save()
+        with project.lifecycle:
             if answers(project.socket):
                 return project
+            # A timed-out stop still owns its socket and registry record.
+            if (project.process is not None and project.process.poll() is None) or (
+                project.pid and project.start_ticks and project.executable
+                and _identity(project.pid, project.config, project.socket) == (project.start_ticks, project.executable)
+            ):
+                raise RuntimeError(f"Galley for {repo.name} is unresponsive. Retry stopping it first.")
             log = self.data / "projects" / slug_for(repo) / "galley.log"
             log.parent.mkdir(parents=True, exist_ok=True)
             env = child_env()
@@ -481,13 +533,14 @@ class Hub:
                     env=env,
                     start_new_session=True,
                 )
-            project.pid = proc.pid
-            project.process = proc
             identity = _identity(proc.pid, project.config, project.socket)
-            project.start_ticks, project.executable = identity or (None, None)
-            self._save()
-            deadline = time.time() + START_TIMEOUT_SECONDS
-            while time.time() < deadline:
+            with self._lock:
+                project.pid = proc.pid
+                project.process = proc
+                project.start_ticks, project.executable = identity or (None, None)
+                self._save()
+            deadline = time.monotonic() + START_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
                 if answers(project.socket):
                     return project
                 if proc.poll() is not None:
@@ -502,49 +555,73 @@ class Hub:
         repo = Path(path).expanduser().resolve()
         with self._lock:
             project = self.projects.get(str(repo))
-            if project is not None:
+        if project is not None:
+            with project.lifecycle:
                 self._kill(project)
-                self._save()
 
     def _kill(self, project: Project) -> None:
         proc, pid = project.process, project.pid
-        if proc is not None:
-            # An unreaped child still owns its PID. Popen also serializes
-            # poll and wait, and reaps promptly on graceful shutdown.
-            if proc.pid == pid and proc.poll() is None:
-                proc.terminate()
-                # Lifespan shutdown cancels and joins each build. Killing
-                # the server mid-cleanup would orphan its isolated sessions.
-                proc.wait()
-        elif pid is not None and pid > 1 and project.start_ticks and project.executable:
-            self._stop_registered(project, pid)
-        project.process = None
-        project.pid = None
-        project.start_ticks = None
-        project.executable = None
+        try:
+            if proc is not None:
+                if proc.pid != pid:
+                    raise RuntimeError("Project process identity changed.")
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=STOP_TIMEOUT_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        _stop_compilers(proc.pid)
+                        proc.kill()
+                        proc.wait(timeout=KILL_TIMEOUT_SECONDS)
+            elif pid is not None and pid > 1 and project.start_ticks and project.executable:
+                self._stop_registered(project, pid)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"Could not stop {project.repo.name}. Retry stopping it.") from exc
+        # Only a completed stop (or a stale identity) releases this record.
+        with self._lock:
+            project.process = None
+            project.pid = None
+            project.start_ticks = None
+            project.executable = None
+            self._save()
 
     def _stop_registered(self, project: Project, pid: int) -> None:
         # Pin the process *before* inspecting /proc. PID reuse between the
         # check and the signal can then only produce ProcessLookupError.
-        if project.socket != self._socket_for(project.repo) or not hasattr(os, "pidfd_open"):
+        if project.socket != self._socket_for(project.repo):
             return
+        if not hasattr(os, "pidfd_open"):
+            raise RuntimeError("Cannot safely stop this project without pidfds.")
         expected = (project.start_ticks, project.executable)
-        with contextlib.suppress(ProcessLookupError, PermissionError):
+        with contextlib.suppress(ProcessLookupError):
             fd = os.pidfd_open(pid)
             try:
-                if _identity(pid, project.config, project.socket) != expected:
-                    return
-                signal.pidfd_send_signal(fd, signal.SIGTERM)
-                while _identity(pid, project.config, project.socket) == expected:
-                    time.sleep(0.1)
+                for sig, timeout in ((signal.SIGTERM, STOP_TIMEOUT_SECONDS), (signal.SIGKILL, KILL_TIMEOUT_SECONDS)):
+                    if _identity(pid, project.config, project.socket) != expected:
+                        return
+                    if sig == signal.SIGKILL:
+                        _stop_compilers(pid)
+                        if _identity(pid, project.config, project.socket) != expected:
+                            return
+                    signal.pidfd_send_signal(fd, sig)
+                    deadline = time.monotonic() + timeout
+                    while _identity(pid, project.config, project.socket) == expected:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        time.sleep(min(0.1, remaining))
+                    else:
+                        return
+                raise RuntimeError(f"Timed out stopping {project.repo.name}. Retry stopping it.")
             finally:
                 os.close(fd)
 
     def shutdown(self) -> None:
-        for project in self.projects.values():
-            with contextlib.suppress(Exception):
+        with self._lock:
+            projects = list(self.projects.values())
+        for project in projects:
+            with contextlib.suppress(Exception), project.lifecycle:
                 self._kill(project)
-        self._save()
         # Uvicorn can re-raise SIGTERM after lifespan shutdown, before the
         # CLI's finally block gets control.
         self.clear_pidfile()
@@ -618,7 +695,10 @@ def create_app(hub: Hub) -> FastAPI:
 
     @app.post("/hub/stop", response_model=StopRepoResponse)
     def stop_repo(body: RepoRequest) -> StopRepoResponse:
-        hub.stop(body.path)
+        try:
+            hub.stop(body.path)
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
         return StopRepoResponse(ok=True)
 
     # -- everything else, under one address ---------------------------------

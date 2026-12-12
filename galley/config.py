@@ -16,6 +16,7 @@ import contextlib
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -229,6 +230,20 @@ def find_config(start: Path | None = None) -> Path:
 BUNDLED_SKILLS = Path(__file__).resolve().parent.parent / "galley-skills"
 
 
+def check_state_dir(path: Path, *, create: bool = False) -> None:
+    """Check the lexical path, including the state directory itself."""
+    from .services.files import pinned_parent
+
+    try:
+        with pinned_parent(path / "galley.db", create=create):
+            pass
+    except FileNotFoundError as exc:
+        if create:
+            raise ConfigError(f"could not create state_dir {path}") from exc
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"invalid state_dir {path}: expected directories without symlinks") from exc
+
+
 def load(path: Path | None = None, *, notices: bool = True, create_state: bool = True) -> Config:
     path = (path or find_config()).resolve()
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -239,8 +254,10 @@ def load(path: Path | None = None, *, notices: bool = True, create_state: bool =
         value = section.get(key)
         if value is None:
             return None
-        resolved = Path(str(value)).expanduser()
-        return resolved if resolved.is_absolute() else (root / resolved).resolve()
+        named = Path(str(value)).expanduser()
+        if key == "state_dir":
+            return root / named  # Resolving here would erase a symlink before the descriptor walk.
+        return named if named.is_absolute() else (root / named).resolve()
 
     def _required(section: dict[str, object], key: str) -> Path:
         value = _path(section, key)
@@ -293,8 +310,7 @@ def load(path: Path | None = None, *, notices: bool = True, create_state: bool =
     model = raw.get("quick", {}).get("model") or raw.get("agent", {}).get("quick_model")
     cfg = Config(paths, paper, server, path, usage, str(model or Config.quick_model))
     validate(cfg, raw_paper=p, notices=notices)
-    if create_state:
-        cfg.paths.state_dir.mkdir(parents=True, exist_ok=True)
+    check_state_dir(cfg.paths.state_dir, create=create_state)
     return cfg
 
 
@@ -373,20 +389,91 @@ def child_env() -> dict[str, str]:
 child_cancel: ContextVar[threading.Event | None] = ContextVar("child_cancel", default=None)
 
 
+_REAP_SECONDS = 1.0
+COMPILERS = ("latexmk", "latexdiff")
+
+
+def _stop_group(proc: subprocess.Popen[bytes] | subprocess.Popen[str], *, grace: float = 0.25) -> None:
+    """Bound both the leader wait and collection of adopted group members."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=grace)
+    # A helper can ignore TERM, even after the leader has exited.
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    deadline = time.monotonic() + _REAP_SECONDS
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=_REAP_SECONDS)
+    with contextlib.suppress(ProcessLookupError):
+        while time.monotonic() < deadline:
+            with contextlib.suppress(ChildProcessError):
+                if os.waitpid(-proc.pid, os.WNOHANG)[0]:
+                    continue
+            os.killpg(proc.pid, 0)
+            time.sleep(0.01)
+
+
+def compiler_supervisor(owner: int) -> list[str]:
+    return [sys.executable, "-I", "-S", str(Path(__file__).resolve()), "--compiler", str(owner)]
+
+
+def _supervise_compiler(owner: int, argv: list[str]) -> int:
+    """Own and reap TeX's group even if the project server stops responding."""
+    import ctypes
+
+    # Linux PR_SET_CHILD_SUBREAPER. Only this small process adopts helpers,
+    # so a threaded server never waits on another worker's or terminal's PID.
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "cannot supervise compiler descendants")
+    stopping = False
+
+    def stop(_signum: int, _frame: object) -> None:
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    if os.getppid() != owner or stopping:
+        return 1
+    proc = subprocess.Popen(argv, start_new_session=True)
+    try:
+        while not stopping and os.getppid() == owner:
+            try:
+                return proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                pass
+        return 1
+    finally:
+        # Also collect background helpers left behind by a successful leader.
+        # ECHILD means that the process group is no longer ours.
+        with contextlib.suppress(ChildProcessError):
+            os.waitid(os.P_PGID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            _stop_group(proc)
+
+
 def run_child(
     argv: list[str], *, timeout: float, cwd: Path | None = None, env_extra: dict[str, str] | None = None,
+    stdin: int | None = None, git_index: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Keep a timed-out command's helpers from outliving their scratch tree."""
     env = child_env()
     if env_extra:
         env.update((k, v) for k, v in env_extra.items() if k not in GIT_ENV_VARS)
+    if git_index is not None:
+        env["GIT_INDEX_FILE"] = str(git_index)
     cancel = child_cancel.get()
     if cancel is not None and cancel.is_set():
         raise subprocess.SubprocessError("build cancelled")
-    with subprocess.Popen(
-        argv, cwd=cwd, env=env, start_new_session=True,
+    supervised = sys.platform == "linux" and argv[0] in COMPILERS
+    command = [*compiler_supervisor(os.getpid()), *argv] if supervised else argv
+    proc = subprocess.Popen(
+        command, cwd=cwd, env=env, start_new_session=True, stdin=stdin,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    ) as proc:
+    )
+    # Popen.__exit__ performs an unbounded wait even after a timed wait
+    # fails. Close the pipes explicitly and keep every wait bounded.
+    assert proc.stdout is not None and proc.stderr is not None
+    with proc.stdout, proc.stderr:
         try:
             deadline = time.monotonic() + timeout
             while True:
@@ -402,22 +489,10 @@ def run_child(
                     if cancel.is_set():
                         raise subprocess.SubprocessError("build cancelled") from None
         except BaseException:
-            # Even if the leader exits, a helper can ignore TERM or hold a
-            # pipe open. Address the group again before leaving the context.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGTERM)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=0.25)
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-            # Grandchildren can still be exiting after the leader is reaped.
-            # Collect any adopted members and wait for init to reap the rest.
-            with contextlib.suppress(ProcessLookupError):
-                while True:
-                    with contextlib.suppress(ChildProcessError):
-                        os.waitpid(-proc.pid, os.WNOHANG)
-                    os.killpg(proc.pid, 0)
-                    time.sleep(0.01)
+            _stop_group(proc, grace=2.0 if supervised else 0.25)
             raise
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--compiler"]:
+    sys.exit(_supervise_compiler(int(sys.argv[2]), sys.argv[3:]))

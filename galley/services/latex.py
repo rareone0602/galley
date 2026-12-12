@@ -7,11 +7,15 @@ that got quietly strengthened while every individual sentence looked fine.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
-import fcntl
 from collections.abc import Callable
 from typing import Literal
 
@@ -23,7 +27,7 @@ from pathlib import Path
 # synctex file does, so the same rule turns them back into files of yours. One
 # owner for it, or the log and the PDF could disagree about which file a line
 # is in.
-from ..config import checked_main_tex, child_cancel, project_relative, run_child
+from ..config import check_state_dir, checked_main_tex, child_cancel, project_relative, run_child
 from . import revision
 from .synctex import project_path
 from .files import atomic_write, editable_path, open_regular, pinned_parent
@@ -586,10 +590,30 @@ class BuildAttempt(BaseModel):
     error: str | None = None
 
 
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_GENERATION = re.compile(r"build-[a-z0-9_]{8}")
+
+
+def _discard_tree(parent: int, name: str) -> None:
+    """Remove only descendants of the directory we actually opened."""
+    with contextlib.suppress(OSError):
+        fd = os.open(name, _DIRECTORY, dir_fd=parent)
+        try:
+            for child in os.listdir(fd):
+                if stat.S_ISDIR(os.stat(child, dir_fd=fd, follow_symlinks=False).st_mode):
+                    _discard_tree(fd, child)
+                else:
+                    os.unlink(child, dir_fd=fd)
+        finally:
+            os.close(fd)
+        os.rmdir(name, dir_fd=parent)
+
+
 class BuildStore:
     """Publish a completed PDF and its revision together through one manifest."""
 
     def __init__(self, legacy_pdf: Path, *, state_dir: Path) -> None:
+        check_state_dir(state_dir)
         project_relative(legacy_pdf.relative_to(state_dir).as_posix())
         self.legacy_pdf = legacy_pdf
         self.directory = legacy_pdf.parent
@@ -613,7 +637,7 @@ class BuildStore:
             project_relative(name)
             parts = Path(name).parts
             if (len(parts) < 3 or parts[0] != self.generations.name
-                    or not re.fullmatch(r"build-[a-z0-9_]{8}", parts[1])):
+                    or not _GENERATION.fullmatch(parts[1])):
                 return False
             allowed: set[tuple[str, ...]] = {(self.legacy_pdf.name,)}
             if self.legacy_pdf.name == "latexdiff.pdf":
@@ -629,6 +653,11 @@ class BuildStore:
 
     def path(self, attempt: BuildAttempt) -> Path:
         return self.directory / attempt.pdf if attempt.pdf else self.legacy_pdf
+
+    def _check_generations(self, generations: int) -> None:
+        with pinned_parent(self.generations / "entry") as parent:
+            if not os.path.samestat(os.fstat(parent), os.fstat(generations)):
+                raise ValueError("the generations directory moved")
 
     def run(
         self,
@@ -653,10 +682,17 @@ class BuildStore:
                         cancel.wait(0.1)
                 else:
                     raise subprocess.SubprocessError("build cancelled")
-            return self._run(source_rev, compile_in, current_rev, blockers, copy_beside, dependency_roots)
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(self.generations.name, dir_fd=descriptor)
+            generations = os.open(self.generations.name, _DIRECTORY, dir_fd=descriptor)
+            try:
+                return self._run(generations, source_rev, compile_in, current_rev, blockers, copy_beside, dependency_roots)
+            finally:
+                os.close(generations)
 
     def _run(
         self,
+        generations: int,
         source_rev: str,
         compile_in: Callable[[Path], CompileResult],
         current_rev: Callable[[], str],
@@ -671,10 +707,12 @@ class BuildStore:
             problems = self._citation_problems(blockers())
             attempt = BuildAttempt(pdf=previous.pdf, pdf_rev=previous.pdf_rev, dependencies=previous.dependencies, ok=False)
             if not problems:
-                if self.generations.is_symlink():
-                    raise ValueError("invalid generations directory")
-                self.generations.mkdir(exist_ok=True)
-                directory = Path(tempfile.mkdtemp(prefix="build-", dir=self.generations))
+                generation = "build-" + secrets.token_hex(4)
+                os.mkdir(generation, mode=0o700, dir_fd=generations)
+                directory = self.generations / generation
+                self._check_generations(generations)
+                if not stat.S_ISDIR(os.stat(generation, dir_fd=generations, follow_symlinks=False).st_mode):
+                    raise ValueError("invalid build directory")
                 built = compile_in(directory)
                 attempt.log_tail = built.log_tail
                 problems.extend(
@@ -686,7 +724,7 @@ class BuildStore:
                 )
                 problems.extend(self._citation_problems(blockers()))
                 deps = built.dependencies
-                if current_rev() != source_rev or (deps is not None and deps != deps.current(*dependency_roots)):
+                if (deps is not None and deps != deps.current(*dependency_roots)) or current_rev() != source_rev:
                     problems.append(BuildProblem(
                         kind="source_changed", message="Paper inputs changed during the build. Compile again.",
                     ))
@@ -714,6 +752,7 @@ class BuildStore:
                 problems=[BuildProblem(kind="build_error", message=str(exc))],
             )
         try:
+            self._check_generations(generations)
             atomic_write(self.manifest, attempt.model_dump_json().encode())
             published = attempt.ok is True
             if published and directory is not None:
@@ -723,13 +762,13 @@ class BuildStore:
                 previous_parts = Path(previous.pdf or "").parts
                 if len(previous_parts) > 1 and previous_parts[0] == self.generations.name:
                     keep.add(previous_parts[1])
-                for old in self.generations.glob("build-????????"):
-                    if old.is_dir() and old.name not in keep:
-                        shutil.rmtree(old, ignore_errors=True)
+                for old in os.listdir(generations):
+                    if _GENERATION.fullmatch(old) and old not in keep:
+                        _discard_tree(generations, old)
             return attempt
         finally:
             if directory is not None and not published:
-                shutil.rmtree(directory, ignore_errors=True)
+                _discard_tree(generations, directory.name)
 
     @staticmethod
     def _citation_problems(keys: list[str]) -> list[BuildProblem]:
