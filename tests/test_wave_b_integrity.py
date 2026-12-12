@@ -48,6 +48,26 @@ def test_accepted_insertion_takes_only_its_separator(old, proposal, expected):
 
 @pytest.mark.parametrize(("old", "proposal", "rewrite", "expected"), [
     ("% note", "% note\nNew assertion.", "Edited assertion.", "% note\nEdited assertion."),
+    ("% note", "% note\nNew assertion.", "  Edited assertion.", "% note\n  Edited assertion."),
+    ("% note  ", "% note\r\n  Next.", "\tEdited.", "% note\r\n\tEdited."),
+    ("% note", "% note\nNext.", " \t\r\nEdited.", "% note \t\r\nEdited."),
+    (r"Rate 5\%.", "Rate 5\\%.\nNext.", "  Edited.", r"Rate 5\%.  Edited."),
+    (r"Rate 5\% % note", "Rate 5\\% % note\nNext.", "  Edited.", "Rate 5\\% % note\n  Edited."),
+    (r"Line\\% note", "Line\\\\% note\nNext.", "\tEdited.", "Line\\\\% note\n\tEdited."),
+    ("End.", "% note\nEnd.", "% revised", "% revised\nEnd."),
+    ("End.", "% note\r\nEnd.", "Text % revised  ", "Text % revised  \r\nEnd."),
+    ("End.", "% note\nEnd.", "% revised\r\n", "% revised\r\nEnd."),
+    ("End.", "% note\r\nEnd.", "% revised\n  ", "% revised\n  End."),
+    ("End.", "% note\nEnd.", r"Rate 5\%. ", r"Rate 5\%. End."),
+    ("End.", "% note\nEnd.", r"Rate 5\% % revised", "Rate 5\\% % revised\nEnd."),
+    ("End.", "% note\nEnd.", r"Line\\% revised", "Line\\\\% revised\nEnd."),
+    ("% first\nEnd.", "% first\n% note\nEnd.", "  % revised", "% first\n  % revised\nEnd."),
+    ("% first\r\nEnd.", "% first\r\n  % note\r\nEnd.", "\t% revised", "% first\r\n\t% revised\r\nEnd."),
+    ("% first\r\nEnd.", "% first\r\nNext. End.", "\t% revised", "% first\r\n\t% revised\r\nEnd."),
+    ("% first", "% first\r\n% note\r\n", "  % revised", "% first\r\n  % revised"),
+    ("\nEnd.", "% note\n\nEnd.", "% revised", "% revised\nEnd."),
+    ("End.", "Next. End.", "% revised", "% revised\nEnd."),
+    ("End.", "% note\nEnd.", "", "End."),
     ("Result.", "Result. Next.", "Edited.", "Result. Edited."),
     ("First  line.\r\nResult. ", "First line. Result.\r\nNext.", "Edited.", "First  line.\r\nResult.\r\nEdited."),
     ("Result.", "Result.\n\nNext.", "Edited.", "Result.\n\nEdited."),
@@ -64,6 +84,11 @@ def test_rewritten_insertion_inherits_only_a_missing_separator(old, proposal, re
     assert not insertion.old
     for accepted in (set(), {insertion.id}):
         assert apply_ops(ops, accepted, {insertion.id: rewrite}) == expected
+
+
+def test_adjacent_comment_rewrites_preserve_both_terminators():
+    ops = diff_text("% one\n% two\nEnd.", "% first\r\n% second\nEnd.")
+    assert apply_ops(ops, set(), {0: "% edited", 1: "\t% revised"}) == "% edited\r\n\t% revised\nEnd."
 
 
 @pytest.fixture

@@ -154,6 +154,27 @@ def _push(spans: list[WordSpan], op: WordOp, text: str) -> None:
     spans.append(WordSpan(op, text))
 
 
+def _open_comment(text: str) -> bool:
+    """An unescaped percent on the final line consumes whatever follows."""
+    i = max(text.rfind("\r"), text.rfind("\n")) + 1
+    while i < len(text):
+        if text[i] == "%":
+            return True
+        # Skip escaped pairs, including a backslash escaping another one.
+        i += 2 if text[i] == "\\" else 1
+    return False
+
+
+def _comment_break(left: DiffOp, right: DiffOp, before: str) -> str:
+    """Prefer the comment's own terminator, then the adjacent line ending."""
+    for text in (left.new, before):
+        i = max(text.rfind("\r"), text.rfind("\n"))
+        if i >= 0:
+            return "\r\n" if text[i - 1:i + 1] == "\r\n" else text[i]
+    match = re.search(r"\r\n?|\n", right.new)
+    return match.group() if match else "\n"
+
+
 def _takes_separator(op: DiffOp, accepted: set[int], edited: dict[int, str]) -> bool:
     """An empty rewrite cancels the insertion. Explicit whitespace wins."""
     if op.type != "change" or op.old or not op.new:
@@ -181,18 +202,33 @@ def apply_ops(
     """
     edited = edited or {}
     parts: list[str] = []
+    previous: DiffOp | None = None
     for i, op in enumerate(ops):
         if op.id in edited:
+            text = edited[op.id]
             # A paragraph break can belong to the insertion itself.
-            if edited[op.id] != op.new and _takes_separator(op, accepted, edited):
-                parts.append(op.new.removesuffix(op.new.lstrip(_GAP)))
-            parts.append(edited[op.id])
+            if text != op.new and _takes_separator(op, accepted, edited):
+                text = op.new.removesuffix(op.new.lstrip(_GAP)) + text
         elif op.id in accepted:
-            parts.append(op.new)
+            text = op.new
         elif op.type == "equal" and i + 1 < len(ops) and _takes_separator(ops[i + 1], accepted, edited):
             # A sentence or comment owns its trailing break. Take only that
             # separator, leaving unrelated reflow alone.
-            parts.append(op.old.rstrip(_GAP) + op.new.removeprefix(op.new.rstrip(_GAP)))
+            text = op.old.rstrip(_GAP) + op.new.removeprefix(op.new.rstrip(_GAP))
         else:
-            parts.append(op.old)
+            text = op.old
+
+        if not text:
+            continue
+        # Check both edges of a rewrite against the text actually being saved.
+        # Indentation alone cannot terminate a LaTeX comment.
+        if (
+            previous and (previous.id in edited or op.id in edited)
+            and _open_comment(parts[-1]) and not text.lstrip(" \t").startswith(("\r", "\n"))
+        ):
+            if previous.type == "equal":
+                parts[-1] = parts[-1].rstrip(" \t")
+            parts.append(_comment_break(previous, op, parts[-2] if len(parts) > 1 else ""))
+        parts.append(text)
+        previous = op
     return "".join(parts)
