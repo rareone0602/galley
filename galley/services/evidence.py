@@ -504,7 +504,9 @@ def _claim_hash(claim_text: str) -> str:
     return hashlib.sha256(claim_text.encode()).hexdigest()
 
 
-def _reopen(link: ClaimLink) -> None:
+def _reopen(link: ClaimLink, *, clear_location: bool = False) -> None:
+    if clear_location:
+        link.passage_located = False
     link.reopened = True
     link.author_confirmed = False
 
@@ -513,8 +515,7 @@ def _invalidate(entry: CitationEvidence) -> None:
     entry.record_verified = False
     entry.record_fingerprint = None
     for link in entry.claims:
-        link.passage_located = False
-        _reopen(link)
+        _reopen(link, clear_location=True)
 
 
 class EvidenceLedger:
@@ -567,7 +568,11 @@ class EvidenceLedger:
                 _invalidate(entry)
                 changed = True
             elif entry.record_fingerprint is None:
-                # Older ledgers stored both inputs to the fingerprint separately.
+                # A legacy manual ID and version could be reused for different
+                # BibTeX without invalidating passages from the previous source.
+                if entry.registry == "manual":
+                    for link in entry.claims:
+                        _reopen(link, clear_location=True)
                 entry.record_fingerprint = fingerprint
                 changed = True
         return changed
@@ -706,8 +711,7 @@ class EvidenceLedger:
             verified.record_fingerprint = _record_fingerprint(verified)
             for link in verified.claims:
                 if verified.record_fingerprint != entry.record_fingerprint or link.version_label != version:
-                    link.passage_located = False
-                    _reopen(link)
+                    _reopen(link, clear_location=True)
             entries[key] = verified
             self._save(entries)
             return verified
@@ -804,7 +808,7 @@ class EvidenceLedger:
 
 
 def _submission_ready(entry: CitationEvidence | None, live: dict[str, CitedSpan]) -> bool:
-    if entry is None or not entry.record_verified:
+    if entry is None or not entry.record_verified or not entry.record_fingerprint:
         return False
     confirmed = {
         link.claim_span_id for link in entry.claims

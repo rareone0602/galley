@@ -10,7 +10,7 @@ const vite = await createServer({
   optimizeDeps: { noDiscovery: true },
 })
 after(() => vite.close())
-const { applyOps, diffApi } = await vite.ssrLoadModule('/src/api/diff.ts')
+const { applyOps, diffApi, proposalSeed } = await vite.ssrLoadModule('/src/api/diff.ts')
 const { confirmationFor } = await vite.ssrLoadModule('/src/components/EvidencePanel.tsx')
 const { plan } = await vite.ssrLoadModule('/src/components/merge/decisions.ts')
 const { fingerprintOf } = await vite.ssrLoadModule('/src/components/MergePane.tsx')
@@ -52,6 +52,27 @@ test('the save plan preserves the newline after a comment and space before an in
   assert.deepEqual(saved(result, { 1: { kind: 'theirs' } }), ['Result. Next.'])
 })
 
+test('Save keeps the proposal separator when editing an inserted sentence', () => {
+  for (const [old, context, inserted, text, expected] of [
+    ['% note', '% note\n', 'New assertion.', 'Edited assertion.', '% note\nEdited assertion.'],
+    ['Result.', 'Result. ', 'Next.', 'Edited.', 'Result. Edited.'],
+    ['First  line.\r\nResult. ', 'First line. Result.\r\n', 'Next.', 'Edited.', 'First  line.\r\nResult.\r\nEdited.'],
+    ['Result.', 'Result.', '\n\nNext.', 'Edited.', 'Result.\n\nEdited.'],
+    ['% note', '% note\r\n', '  Next.', 'Edited.', '% note\r\n  Edited.'],
+    ['Result.\n', 'Result.', '\n\n', '\n\n', 'Result.\n\n'],
+    ['% note', '% note\n', '\n', '\n', '% note\n\n'],
+  ]) {
+    const ops = [
+      { id: 0, type: 'equal', old, new: context },
+      { id: 1, type: 'change', old: '', new: inserted },
+    ]
+    const rewrite = (text) => saved(ops, { 1: { kind: 'rewrite', text } })
+    assert.deepEqual(rewrite(text), [expected])
+    assert.equal(applyOps(ops, new Set([1]), { 1: text }), expected)
+    assert.deepEqual(rewrite(proposalSeed(ops[1])), saved(ops, { 1: { kind: 'theirs' } }))
+  }
+})
+
 test('accepting an insertion preserves unrelated equal text and line endings', () => {
   const reflowed = [
     { id: 0, type: 'equal', old: 'One  two\nthree. \t', new: 'One two three.\n\n' },
@@ -66,14 +87,18 @@ test('accepting an insertion preserves unrelated equal text and line endings', (
   assert.deepEqual(saved(crlf, { 1: { kind: 'theirs' } }), ['First.\r\nSecond.\r\nAdded.\r\n'])
 })
 
-test('rejecting or rewriting an insertion keeps the original context', () => {
+test('rejecting, clearing or supplying an explicit separator keeps the original context', () => {
   const ops = [
     { id: 0, type: 'equal', old: 'A  b.', new: 'A b.\n' },
     { id: 1, type: 'change', old: '', new: 'C.' },
   ]
   assert.deepEqual(saved(ops, { 1: { kind: 'keep' } }), [])
   assert.deepEqual(saved(ops, {}), [])
-  assert.deepEqual(saved(ops, { 1: { kind: 'rewrite', text: ' Mine.' } }), ['A  b. Mine.'])
+  for (const text of [' Mine.', '\tMine.', '\nMine.', '\r\nMine.', '\n\n']) {
+    assert.deepEqual(saved(ops, { 1: { kind: 'rewrite', text } }), ['A  b.' + text])
+  }
+  assert.deepEqual(saved(ops, { 1: { kind: 'rewrite', text: '' } }), [])
+  assert.equal(applyOps(ops, new Set([1]), { 1: '' }), 'A  b.')
   assert.equal(applyOps(ops, new Set([1]), { 1: ' Mine.' }), 'A  b. Mine.')
   assert.equal(applyOps(ops, new Set([1]), { 0: 'A  b. ' }), 'A  b. C.')
 })

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { DiffOp, WordSpan } from '../../api'
+import { proposalSeed } from '../../api/diff'
 import type { Answer } from './decisions'
 import { chordFor } from './Shortcuts'
 
@@ -123,7 +124,8 @@ export function ChangeRow({
 }) {
   const state = stateOf(answer)
   const classes = `drow change ${state}${current ? ' current' : ''}`
-  const seed = state === 'taken' ? op.new : op.old
+  const proposal = proposalSeed(op)
+  const seed = state === 'taken' ? proposal : op.old
   const text = editing ? draft : answer?.kind === 'rewrite' ? answer.text : op.old
 
   /* Where to put the caret when the box appears: set by the click that opened
@@ -208,7 +210,7 @@ export function ChangeRow({
       <div className="writing-actions">
         <button
           className="tiny"
-          onClick={() => onType(op.new)}
+          onClick={() => onType(proposal)}
           title={`Replace the box with ${whose}'s sentence, then edit that`}
         >
           start from {whose}'s
@@ -234,7 +236,7 @@ export function ChangeRow({
   /** Their side. Clicking it starts a rewrite from their sentence — the way
    *  you take their wording and then change one word of it. */
   const theirSide = (label: string) => (
-    <div className="cell new" onClick={(e) => startFrom(op.new, e, null)}>
+    <div className="cell new" onClick={(e) => startFrom(proposal, e, null)}>
       {label && <span className="tag">{label}</span>}
       {op.new.trim() ? (
         <Words spans={op.new_words} kind="ins" fallback={op.new} />
@@ -251,7 +253,7 @@ export function ChangeRow({
           <div className="cell stacked">
             {writing}
             {op.new.trim() && (
-              <div className="line new" onClick={(e) => startFrom(op.new, e, null)}>
+              <div className="line new" onClick={(e) => startFrom(proposal, e, null)}>
                 <span className="marker">+</span>
                 <Words spans={op.new_words} kind="ins" fallback={op.new} />
               </div>
@@ -296,7 +298,7 @@ export function ChangeRow({
             </div>
           )}
           {op.new.trim() && (
-            <div className="line new" onClick={(e) => startFrom(op.new, e, null)}>
+            <div className="line new" onClick={(e) => startFrom(proposal, e, null)}>
               <span className="marker">+</span>
               <Words spans={op.new_words} kind="ins" fallback={op.new} />
             </div>

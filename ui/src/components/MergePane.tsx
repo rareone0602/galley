@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, type FileDiff } from '../api'
+import { proposalSeed } from '../api/diff'
 import { record } from '../usage'
 import ChangeMap from './merge/ChangeMap'
 import { ChangeRow, EqualRow, stateOf, type View } from './merge/ChangeRow'
@@ -335,7 +336,7 @@ export default function MergePane({
         return
       case 'rewrite':
         if (here) {
-          startRewrite(here.id, answers[here.id]?.kind === 'theirs' ? here.new : here.old)
+          startRewrite(here.id, answers[here.id]?.kind === 'theirs' ? proposalSeed(here) : here.old)
         }
         return
       case 'theirsAll':

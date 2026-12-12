@@ -46,6 +46,26 @@ def test_accepted_insertion_takes_only_its_separator(old, proposal, expected):
     assert apply_ops(ops, {op.id for op in ops}) == proposal
 
 
+@pytest.mark.parametrize(("old", "proposal", "rewrite", "expected"), [
+    ("% note", "% note\nNew assertion.", "Edited assertion.", "% note\nEdited assertion."),
+    ("Result.", "Result. Next.", "Edited.", "Result. Edited."),
+    ("First  line.\r\nResult. ", "First line. Result.\r\nNext.", "Edited.", "First  line.\r\nResult.\r\nEdited."),
+    ("Result.", "Result.\n\nNext.", "Edited.", "Result.\n\nEdited."),
+    ("% note", "% note\r\n  Next.", "Edited.", "% note\r\n  Edited."),
+    ("Result.\n", "Result.\n\n", "\n\n", "Result.\n\n"),
+    ("% note", "% note\n\n", "\n", "% note\n\n"),
+    ("Result.", "Result. Next.", "\tEdited.", "Result.\tEdited."),
+    ("% note", "% note\nNew assertion.", "\r\nEdited.", "% note\r\nEdited."),
+    ("% note  ", "% note\nNew assertion.", "", "% note  "),
+])
+def test_rewritten_insertion_inherits_only_a_missing_separator(old, proposal, rewrite, expected):
+    ops = diff_text(old, proposal)
+    insertion, = [op for op in ops if op.type == "change"]
+    assert not insertion.old
+    for accepted in (set(), {insertion.id}):
+        assert apply_ops(ops, accepted, {insertion.id: rewrite}) == expected
+
+
 @pytest.fixture
 def live(paper_repo, tmp_path, git_helper):
     tree = tmp_path / "other"
@@ -97,6 +117,64 @@ def test_locked_live_checkout_is_still_readable(client, live, paper_repo, git_he
     git_helper(paper_repo, "worktree", "lock", str(live))
     (live / "main.tex").write_text("A proposal.")
     assert _diff(client).json()["files"][0]["ops"][0]["new"] == "A proposal."
+
+
+@pytest.mark.parametrize("change", ["clone", "backlink", "branch", "tip"])
+def test_queued_source_rechecks_live_identity_before_state_or_snapshot(
+    config, paper_repo, live, tmp_path, git_helper, monkeypatch, change,
+):
+    queued = source.find(config, {}, "other")
+    if change == "clone":
+        live.rename(tmp_path / "displaced")
+        git_helper(paper_repo, "clone", "-qb", "other", str(paper_repo), str(live))
+    elif change == "backlink":
+        second = tmp_path / "second"
+        git_helper(paper_repo, "worktree", "add", "--detach", str(second))
+        git_helper(second, "switch", "--ignore-other-worktrees", "other")
+        (live / ".git").write_bytes((second / ".git").read_bytes())
+    elif change == "branch":
+        git_helper(live, "switch", "-c", "different")
+    else:
+        git_helper(live, "commit", "--allow-empty", "-qm", "advanced")
+
+    def refuse_read(*args):
+        pytest.fail("read a switched checkout")
+
+    monkeypatch.setattr(source, "_live_changes", refuse_read)
+    monkeypatch.setattr(source, "_mirror_live", refuse_read)
+    with pytest.raises(git.GitError):
+        queued.state()
+    with pytest.raises(git.GitError):
+        source.build_tree(config, queued)
+    assert not source.built_in(config, queued).exists()
+
+
+def test_switch_during_snapshot_invalidates_the_copy(config, live, git_helper, monkeypatch):
+    queued = source.find(config, {}, "other")
+    mirror = source._mirror_live
+
+    def switch_during_copy(*args):
+        git_helper(live, "switch", "-c", "different")
+        (live / "main.tex").write_text("Wrong branch.")
+        mirror(*args)
+
+    monkeypatch.setattr(source, "_mirror_live", switch_during_copy)
+    with pytest.raises(git.GitError):
+        source.build_tree(config, queued)
+
+
+def test_state_rechecks_a_same_commit_switch_during_review(config, live, git_helper, monkeypatch):
+    queued = source.find(config, {}, "other")
+    changes = source._live_changes
+
+    def switch_after_listing(*args):
+        result = changes(*args)
+        git_helper(live, "switch", "-c", "different")
+        return result
+
+    monkeypatch.setattr(source, "_live_changes", switch_after_listing)
+    with pytest.raises(git.GitError):
+        queued.state()
 
 
 @pytest.mark.parametrize("tracked", [True, False])
