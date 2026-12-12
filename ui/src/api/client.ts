@@ -60,6 +60,12 @@ const NOT_THERE = new Set([502, 503, 504])
 
 const CSRF_HEADER = 'X-Galley-CSRF'
 let sessionToken: Promise<string> | undefined
+let resolvedCsrfToken: string | null = null
+
+/** Synchronous access to the most recently fetched session token for page-exit keepalive flushes. */
+export function peekCsrfToken(): string | null {
+  return resolvedCsrfToken
+}
 
 /** Share the first session request between concurrent saves and uploads. */
 function csrfToken(): Promise<string> {
@@ -68,10 +74,12 @@ function csrfToken(): Promise<string> {
       if (!response.ok) throw new HttpError(response.statusText, response.status)
       const { token } = (await response.json()) as { token: string }
       if (!token) throw new Error('Missing Galley session token')
+      resolvedCsrfToken = token
       return token
     })
     .catch((error: unknown) => {
       sessionToken = undefined
+      resolvedCsrfToken = null
       throw error
     })
   return sessionToken

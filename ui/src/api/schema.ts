@@ -841,6 +841,8 @@ export interface components {
         ConfirmApplicabilityRequest: {
             /** Bib Key */
             bib_key: string;
+            /** Claim Hash */
+            claim_hash: string;
             /** Claim Span Id */
             claim_span_id: string;
             /** Claim Text */
@@ -850,8 +852,19 @@ export interface components {
              * @default true
              */
             confirmed: boolean;
+            /** Page Or Section */
+            page_or_section: string;
+            /** Passage Quote */
+            passage_quote: string;
+            /**
+             * Registry
+             * @enum {string}
+             */
+            registry: "crossref" | "arxiv" | "dblp" | "manual";
+            /** Resolved Id */
+            resolved_id: string;
             /** Version Label */
-            version_label?: string | null;
+            version_label: string;
         };
         /** CreateEntryRequest */
         CreateEntryRequest: {
@@ -943,6 +956,8 @@ export interface components {
             ops: components["schemas"]["DiffOperation"][];
             /** Path */
             path: string;
+            /** Read Only Reason */
+            read_only_reason?: string | null;
             /** Removed */
             removed: number | null;
             /** Sha */

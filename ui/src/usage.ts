@@ -24,7 +24,7 @@
 type Detail = Record<string, string | number | boolean | null | undefined>
 type Entry = { kind: string; at: number; detail?: Detail }
 
-import { at } from './api/client'
+import { at, peekCsrfToken, reach } from './api/client'
 
 const FLUSH_MS = 5000
 const MAX_QUEUE = 60
@@ -81,11 +81,12 @@ async function flush(): Promise<void> {
   queue = []
   const body = JSON.stringify({ entries: batch })
   try {
-    const res = await fetch(at('/api/usage'), {
+    const res = await reach('/api/usage', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body,
     })
+    if (!res.ok) return
     const answer = (await res.json()) as { unknown?: string[] }
     for (const kind of answer.unknown ?? []) {
       if (warned.has(kind)) continue
@@ -104,16 +105,25 @@ async function flush(): Promise<void> {
 }
 
 /* Leaving the page is the one flush that cannot wait for the timer, and the
- * one a normal fetch is not allowed to finish. `sendBeacon` is made for it. */
+ * one a normal fetch is not allowed to finish. `keepalive` carries the
+ * session CSRF header through unload without firing an unauthenticated beacon. */
 function flushOnExit(): void {
   if (!enabled || queue.length === 0) return
+  const token = peekCsrfToken()
+  if (!token) {
+    queue = []
+    return
+  }
   const batch = queue
   queue = []
   try {
-    navigator.sendBeacon(
-      at('/api/usage'),
-      new Blob([JSON.stringify({ entries: batch })], { type: 'application/json' }),
-    )
+    void fetch(at('/api/usage'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Galley-CSRF': token },
+      body: JSON.stringify({ entries: batch }),
+      keepalive: true,
+      mode: 'same-origin',
+    })
   } catch {
     /* nothing to do at this point in a page's life */
   }

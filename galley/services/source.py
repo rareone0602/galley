@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 from collections.abc import Generator
@@ -33,15 +35,26 @@ def git_bytes(repo: Path, *args: str) -> bytes:
     """Checked Git output without locale decoding or universal-newline translation."""
     if repo.resolve() != repo.absolute():
         raise git.GitError(list(args), 1, "the checkout moved")
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(repo), *args], capture_output=True, timeout=120, env=child_env(),
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise git.GitError(list(args), -1, "Git read timed out") from exc
-    if result.returncode:
-        raise git.GitError(list(args), result.returncode, result.stderr.decode(errors="backslashreplace"))
-    return result.stdout
+    argv = ["git", "-C", str(repo), *args]
+    with subprocess.Popen(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env(), start_new_session=True,
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=120)
+        except BaseException as exc:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=0.25)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise git.GitError(list(args), -1, "Git read timed out") from exc
+            raise
+    if proc.returncode:
+        raise git.GitError(list(args), proc.returncode, stderr.decode(errors="backslashreplace"))
+    return stdout
 
 
 @contextmanager

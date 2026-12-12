@@ -67,6 +67,18 @@ def _locate(client, **overrides):
     })
 
 
+def _confirm(client, **overrides):
+    request = _claim(**overrides)
+    entry = next(e for e in client.get("/api/evidence").json()["entries"]
+                 if e["bib_key"] == request["bib_key"])
+    claim = next(c for c in entry["claims"] if c["claim_span_id"] == request["claim_span_id"])
+    return client.post("/api/evidence/confirm", json={
+        **request, "registry": entry["registry"], "resolved_id": entry["resolved_id"],
+        "claim_hash": claim["claim_hash"], "passage_quote": claim["passage_quote"],
+        "page_or_section": claim["page_or_section"], "version_label": claim["version_label"],
+    })
+
+
 def _gate(client, **body):
     return client.post("/api/evidence/gate", json=body).json()
 
@@ -90,11 +102,11 @@ def test_facts_and_submission_gate_survive_reload(evidence, paper_repo):
     assert record["registry"] == "crossref" and record["resolved_id"] == "10.1234/example"
     assert urls == ["https://api.crossref.org/works/10.1234%2Fexample/transform/application/x-bibtex"]
     assert _gate(client)["draft_ok"] and not _gate(client)["submission_ok"]
-    assert client.post("/api/evidence/confirm", json=_claim(**claim)).status_code == 409
+    assert _confirm(client, **claim).status_code == 409
     located = _locate(client, **claim).json()["claims"][0]
     assert located["passage_located"] and not located["author_confirmed"]
     assert not _gate(client)["submission_ok"]
-    link = client.post("/api/evidence/confirm", json=_claim(**claim)).json()["claims"][0]
+    link = _confirm(client, **claim).json()["claims"][0]
     assert link["author_confirmed"] and not link["reopened"]
     assert link["claim_hash"] == hashlib.sha256(claim_text.encode()).hexdigest()
     assert link["confirmed_version"] == "published"
@@ -109,13 +121,14 @@ def test_claim_and_version_edits_reopen_confirmation(evidence):
     cited = {"cited_keys": ["measured"]}
     _verify(client).raise_for_status()
     _locate(client).raise_for_status()
-    client.post("/api/evidence/confirm", json=_claim()).raise_for_status()
+    _confirm(client).raise_for_status()
 
     updated_claim = _claim(claim_text="Every result is positive.")
-    changed = client.post("/api/evidence/confirm", json=updated_claim).json()["claims"][0]
+    assert _confirm(client, **updated_claim).status_code == 409
+    changed = _locate(client, **updated_claim).json()["claims"][0]
     assert changed["reopened"] and not changed["author_confirmed"]
     assert not _gate(client, **cited)["submission_ok"]
-    assert client.post("/api/evidence/confirm", json=updated_claim).json()["claims"][0]["author_confirmed"]
+    assert _confirm(client, **updated_claim).json()["claims"][0]["author_confirmed"]
 
     updated_version = _verify(client, version_label="corrected").json()
     invalidated = updated_version["claims"][0]
@@ -123,7 +136,7 @@ def test_claim_and_version_edits_reopen_confirmation(evidence):
     assert not _gate(client, **cited)["submission_ok"]
     revised = {**updated_claim, "version_label": "corrected"}
     _locate(client, claim_text=revised["claim_text"], version_label="corrected").raise_for_status()
-    assert client.post("/api/evidence/confirm", json=revised).json()["claims"][0]["confirmed_version"] == "corrected"
+    assert _confirm(client, **revised).json()["claims"][0]["confirmed_version"] == "corrected"
     assert _gate(client, **cited)["submission_ok"]
 
     _locate(client, claim_span_id="second-claim", version_label="corrected").raise_for_status()
@@ -188,7 +201,7 @@ def test_live_claim_can_be_verified_by_key_and_reopens_on_source_edit(evidence, 
         **locator, "version_label": check["version_label"],
         "passage_quote": "A positive result.", "page_or_section": "p. 3",
     }).raise_for_status()
-    client.post("/api/evidence/confirm", json={**locator, "confirmed": True}).raise_for_status()
+    _confirm(client, **locator, claim_text=None, confirmed=True).raise_for_status()
     assert _gate(client)["submission_ok"]
 
     tex.write_text(tex.read_text().replace("positive", "conclusive"))
@@ -349,7 +362,7 @@ def test_same_line_citations_of_one_key_require_separate_confirmations(evidence,
 
     first = {"claim_span_id": ids[0], "claim_text": None}
     _locate(client, **first).raise_for_status()
-    client.post("/api/evidence/confirm", json=_claim(**first)).raise_for_status()
+    _confirm(client, **first).raise_for_status()
     claims = client.get("/api/evidence").json()["entries"][0]["claims"]
     assert [claim["author_confirmed"] for claim in claims] == [True, False]
     gate = _gate(client)
@@ -357,7 +370,7 @@ def test_same_line_citations_of_one_key_require_separate_confirmations(evidence,
 
     second = {"claim_span_id": ids[1], "claim_text": None}
     _locate(client, **second).raise_for_status()
-    client.post("/api/evidence/confirm", json=_claim(**second)).raise_for_status()
+    _confirm(client, **second).raise_for_status()
     assert _gate(client)["submission_ok"]
 
 
@@ -369,7 +382,7 @@ def test_unchanged_citation_of_multiple_keys_keeps_stored_line_clearances(eviden
         # Older ledgers used the same source line ID independently for both keys.
         claim = {"bib_key": key, "claim_span_id": "main.tex#L1", "claim_text": None}
         _locate(client, **claim).raise_for_status()
-        client.post("/api/evidence/confirm", json=_claim(**claim)).raise_for_status()
+        _confirm(client, **claim).raise_for_status()
 
     entries = client.get("/api/evidence").json()["entries"]
     assert {entry["bib_key"]: [link["claim_span_id"] for link in entry["claims"]] for entry in entries} == {
@@ -391,7 +404,7 @@ def test_every_live_span_needs_its_own_confirmation(evidence, paper_repo):
     _verify(client).raise_for_status()
     first = {"claim_span_id": "main.tex#L1", "claim_text": None}
     _locate(client, **first).raise_for_status()
-    client.post("/api/evidence/confirm", json=_claim(**first)).raise_for_status()
+    _confirm(client, **first).raise_for_status()
     assert _gate(client)["submission_ok"]
 
     tex.write_text(tex.read_text() + r"The second result is also positive. \cite{measured}" + "\n")
@@ -405,7 +418,7 @@ def test_every_live_span_needs_its_own_confirmation(evidence, paper_repo):
 
     second = {"claim_span_id": "main.tex#L2", "claim_text": None}
     _locate(client, **second).raise_for_status()
-    client.post("/api/evidence/confirm", json=_claim(**second)).raise_for_status()
+    _confirm(client, **second).raise_for_status()
     assert _gate(client)["submission_ok"]
 
 
@@ -429,7 +442,7 @@ def test_bib_edits_invalidate_verification_and_confirmations(evidence, paper_rep
     _verify(client).raise_for_status()
     claim = {"claim_span_id": "main.tex#L1", "claim_text": None}
     _locate(client, **claim).raise_for_status()
-    client.post("/api/evidence/confirm", json=_claim(**claim)).raise_for_status()
+    _confirm(client, **claim).raise_for_status()
     assert _gate(client)["submission_ok"]
 
     path.write_text(original.replace(old, new))
