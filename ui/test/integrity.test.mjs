@@ -73,6 +73,76 @@ test('Save keeps the proposal separator when editing an inserted sentence', () =
   }
 })
 
+test('indentation after a comment cannot replace its line break', () => {
+  for (const [old, context, inserted, text, expected] of [
+    ['% note', '% note\n', 'New assertion.', '  Edited assertion.', '% note\n  Edited assertion.'],
+    ['% note  ', '% note\r\n', '  Next.', '\tEdited.', '% note\r\n\tEdited.'],
+    ['% note', '% note\n', 'Next.', ' \t\r\nEdited.', '% note \t\r\nEdited.'],
+    ['Rate 5\\%.', 'Rate 5\\%.\n', 'Next.', '  Edited.', 'Rate 5\\%.  Edited.'],
+    ['Rate 5\\% % note', 'Rate 5\\% % note\n', 'Next.', '  Edited.', 'Rate 5\\% % note\n  Edited.'],
+    ['Line\\\\% note', 'Line\\\\% note\n', 'Next.', '\tEdited.', 'Line\\\\% note\n\tEdited.'],
+  ]) {
+    const ops = [
+      { id: 0, type: 'equal', old, new: context },
+      { id: 1, type: 'change', old: '', new: inserted },
+    ]
+    assert.deepEqual(saved(ops, { 1: { kind: 'rewrite', text } }), [expected])
+    assert.equal(applyOps(ops, new Set([1]), { 1: text }), expected)
+  }
+})
+
+test('a rewritten comment cannot swallow the unchanged sentence that follows', () => {
+  for (const [inserted, text, expected] of [
+    ['% note\n', '% revised', '% revised\nEnd.'],
+    ['% note\r\n', 'Text % revised  ', 'Text % revised  \r\nEnd.'],
+    ['% note\n', '% revised\r\n', '% revised\r\nEnd.'],
+    ['% note\r\n', '% revised\n  ', '% revised\n  End.'],
+    ['% note\n', 'Rate 5\\%. ', 'Rate 5\\%. End.'],
+    ['% note\n', 'Rate 5\\% % revised', 'Rate 5\\% % revised\nEnd.'],
+    ['% note\n', 'Line\\\\% revised', 'Line\\\\% revised\nEnd.'],
+    ['Next. ', '% revised', '% revised\nEnd.'],
+  ]) {
+    const ops = [
+      { id: 0, type: 'change', old: '', new: inserted },
+      { id: 1, type: 'equal', old: 'End.', new: 'End.' },
+    ]
+    assert.deepEqual(saved(ops, { 0: { kind: 'rewrite', text } }), [expected])
+    assert.equal(applyOps(ops, new Set([0]), { 0: text }), expected)
+    assert.deepEqual(saved(ops, { 0: { kind: 'rewrite', text: '' } }), [])
+  }
+})
+
+test('Save protects both boundaries of an indented comment between a comment and prose', () => {
+  for (const [eol, inserted, text] of [
+    ['\n', '% note\n', '  % revised'],
+    ['\r\n', '  % note\r\n', '\t% revised'],
+    ['\r\n', 'Next. ', '\t% revised'],
+  ]) {
+    const ops = [
+      { id: 0, type: 'equal', old: '% first' + eol, new: '% first' + eol },
+      { id: 1, type: 'change', old: '', new: inserted },
+      { id: 2, type: 'equal', old: 'End.', new: 'End.' },
+    ]
+    const rewrite = { 1: { kind: 'rewrite', text } }
+    assert.deepEqual(saved(ops, rewrite), ['% first' + eol + text + eol + 'End.'])
+    assert.deepEqual(saved(ops.slice(0, 2), rewrite), ['% first' + eol + text])
+    ops[0].old = '% first'
+    assert.deepEqual(saved(ops.slice(0, 2), rewrite), ['% first' + eol + text])
+  }
+})
+
+test('adjacent comment rewrites keep each terminator and use an existing break only once', () => {
+  const ops = [
+    { id: 0, type: 'change', old: '% one\n', new: '% first\r\n' },
+    { id: 1, type: 'change', old: '% two\n', new: '% second\n' },
+    { id: 2, type: 'equal', old: 'End.', new: 'End.' },
+  ]
+  const answers = { 0: { kind: 'rewrite', text: '% edited' }, 1: { kind: 'rewrite', text: '\t% revised' } }
+  assert.deepEqual(saved(ops, answers), ['% edited\r\n\t% revised\nEnd.'])
+  ops[2].old = '\nEnd.'
+  assert.deepEqual(saved(ops, answers), ['% edited\r\n\t% revised\nEnd.'])
+})
+
 test('accepting an insertion preserves unrelated equal text and line endings', () => {
   const reflowed = [
     { id: 0, type: 'equal', old: 'One  two\nthree. \t', new: 'One two three.\n\n' },

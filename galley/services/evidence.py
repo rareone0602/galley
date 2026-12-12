@@ -25,6 +25,7 @@ from .revision import contained_path, input_paths
 SourceOrigin = Literal["author", "ai"]
 Registry = Literal["crossref", "arxiv", "dblp", "manual"]
 NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+_MANUAL_CONFIRM_VERSION = 2
 
 
 class ClaimLink(BaseModel):
@@ -118,6 +119,13 @@ class CitationGateResponse(BaseModel):
 
 class _StoredEvidence(CitationEvidence):
     bib_fingerprint: str | None = None
+    manual_confirm_version: int | None = None
+
+    @property
+    def needs_manual_migration(self) -> bool:
+        return self.registry == "manual" and (
+            self.record_fingerprint is None or (self.manual_confirm_version or 0) < _MANUAL_CONFIRM_VERSION
+        )
 
 
 class _StoredLedger(BaseModel):
@@ -567,12 +575,16 @@ class EvidenceLedger:
             ):
                 _invalidate(entry)
                 changed = True
-            elif entry.record_fingerprint is None:
-                # A legacy manual ID and version could be reused for different
-                # BibTeX without invalidating passages from the previous source.
-                if entry.registry == "manual":
-                    for link in entry.claims:
-                        _reopen(link, clear_location=True)
+                continue
+            # Earlier migrations could fingerprint new manual BibTeX while
+            # retaining passages from the previous source. Reopen every link
+            # before advancing the migration version for the whole record.
+            if entry.needs_manual_migration:
+                for link in entry.claims:
+                    _reopen(link, clear_location=True)
+                entry.manual_confirm_version = _MANUAL_CONFIRM_VERSION
+                changed = True
+            if entry.record_fingerprint is None:
                 entry.record_fingerprint = fingerprint
                 changed = True
         return changed
@@ -709,9 +721,12 @@ class EvidenceLedger:
                 self._save(entries)
                 raise EvidenceConflict(mismatch)
             verified.record_fingerprint = _record_fingerprint(verified)
+            source_changed = verified.record_fingerprint != entry.record_fingerprint
             for link in verified.claims:
-                if verified.record_fingerprint != entry.record_fingerprint or link.version_label != version:
+                if source_changed or link.version_label != version:
                     _reopen(link, clear_location=True)
+            if source_changed:
+                verified.manual_confirm_version = _MANUAL_CONFIRM_VERSION if registry == "manual" else None
             entries[key] = verified
             self._save(entries)
             return verified
@@ -807,8 +822,8 @@ class EvidenceLedger:
             )
 
 
-def _submission_ready(entry: CitationEvidence | None, live: dict[str, CitedSpan]) -> bool:
-    if entry is None or not entry.record_verified or not entry.record_fingerprint:
+def _submission_ready(entry: _StoredEvidence | None, live: dict[str, CitedSpan]) -> bool:
+    if entry is None or not entry.record_verified or not entry.record_fingerprint or entry.needs_manual_migration:
         return False
     confirmed = {
         link.claim_span_id for link in entry.claims

@@ -352,7 +352,8 @@ def test_the_stored_registry_title_is_checked_even_when_the_bib_fingerprint_matc
     assert not gate["draft_ok"] and gate["blocking_draft_keys"] == ["measured"]
 
 
-def test_legacy_manual_confirmation_requires_a_new_location_and_confirmation(evidence, paper_repo):
+@pytest.mark.parametrize("migration", ["direct", "via-5a2e238", "version-1", "missing-fingerprint"])
+def test_legacy_manual_confirmation_requires_a_new_location_and_confirmation(evidence, paper_repo, migration):
     client, _ = evidence
     cited = {"cited_keys": ["measured"]}
     manual = {
@@ -369,22 +370,44 @@ def test_legacy_manual_confirmation_requires_a_new_location_and_confirmation(evi
     ledger = paper_repo / ".galley" / "evidence.json"
     data = json.loads(ledger.read_text())
     entry, = data["entries"]
-    del entry["record_fingerprint"]
+    entry.pop("manual_confirm_version", None)
+    original = entry.pop("record_fingerprint")
     entry["canonical_bib"] = "@book{measured,title={Different book}}"
+    # 5a2e238's first gate read wrote this exact digest for Different book
+    # while leaving Old book's passage and confirmation intact.
+    fingerprint = "3e3f797be9b52d75373fd5fcaef79585589f19526ac80630849befc3ccd08def"
+    if migration in ("via-5a2e238", "version-1"):
+        entry["record_fingerprint"] = fingerprint
+    if migration == "version-1":
+        entry["manual_confirm_version"] = 1
+    if migration == "missing-fingerprint":
+        entry["manual_confirm_version"] = 2
+    old_claim, = entry["claims"]
+    assert old_claim["passage_located"] and old_claim["author_confirmed"]
     ledger.write_text(json.dumps(data))
 
     # The gate can be the first reader after upgrading, before any listing.
     gate = _gate(client, **cited)
     assert not gate["submission_ok"] and gate["unresolved_submission_keys"] == ["measured"]
     migrated, = json.loads(ledger.read_text())["entries"]
-    assert migrated["record_verified"] and migrated["record_fingerprint"]
+    assert migrated["record_verified"] and migrated["record_fingerprint"] == fingerprint != original
     link, = migrated["claims"]
     assert link["reopened"] and not link["passage_located"] and not link["author_confirmed"]
     assert _confirm(client).status_code == 409
-    _locate(client).raise_for_status()
+    client.post("/api/evidence/passage", json={
+        **_claim(), "passage_quote": "The new book reports a positive result.", "page_or_section": "p. 9",
+    }).raise_for_status()
     assert not _gate(client, **cited)["submission_ok"]
     _confirm(client).raise_for_status()
+    fresh, = json.loads(ledger.read_text())["entries"]
+    assert fresh["manual_confirm_version"] == 2
+    assert fresh["record_fingerprint"] == migrated["record_fingerprint"]
     assert _gate(client, **cited)["submission_ok"]
+
+    # The migration version alone cannot authorize another source change.
+    fresh["canonical_bib"] = manual["canonical_bib"]
+    ledger.write_text(json.dumps({"entries": [fresh]}))
+    assert not _gate(client, **cited)["submission_ok"]
 
 
 def test_legacy_record_gets_a_fingerprint_and_detects_later_canonical_changes(evidence, paper_repo):

@@ -31,23 +31,58 @@ export function applyOps(
   accepted: Set<number>,
   edits: Record<number, string> = {},
 ): string {
-  return ops
-    .map((op, i) => {
-      const edit = edits[op.id]
-      if (edit !== undefined) {
-        return edit !== op.new && takesSeparator(op, accepted, edits) ? leadingGap(op.new) + edit : edit
-      }
-      if (accepted.has(op.id)) return op.new
-      const next = ops[i + 1]
-      if (op.type === 'equal' && next && takesSeparator(next, accepted, edits)) {
-        return op.old.slice(0, trailingBreakStart(op.old)) + op.new.slice(trailingBreakStart(op.new))
-      }
-      return op.old
-    })
-    .join('')
+  const parts: string[] = []
+  let previous: DiffOp | undefined
+  for (const [i, op] of ops.entries()) {
+    const edit = edits[op.id]
+    const next = ops[i + 1]
+    let text: string
+    if (edit !== undefined) {
+      text = edit !== op.new && takesSeparator(op, accepted, edits) ? leadingGap(op.new) + edit : edit
+    } else if (accepted.has(op.id)) {
+      text = op.new
+    } else if (op.type === 'equal' && next && takesSeparator(next, accepted, edits)) {
+      text = op.old.slice(0, trailingBreakStart(op.old)) + op.new.slice(trailingBreakStart(op.new))
+    } else {
+      text = op.old
+    }
+
+    if (!text) continue
+    // Check both edges of a rewrite against the text actually being saved.
+    // Indentation alone cannot terminate a LaTeX comment.
+    const left = parts.at(-1)
+    if (previous && left && (edits[previous.id] !== undefined || edit !== undefined) &&
+        openComment(left) && !/^[ \t]*[\r\n]/.test(text)) {
+      if (previous.type === 'equal') parts[parts.length - 1] = left.slice(0, trailingBreakStart(left))
+      parts.push(commentBreak(previous, op, parts.at(-2) ?? ''))
+    }
+    parts.push(text)
+    previous = op
+  }
+  return parts.join('')
 }
 
 const GAP = ' \t\r\n'
+
+/** An unescaped percent on the final line consumes whatever follows. */
+function openComment(text: string): boolean {
+  let i = Math.max(text.lastIndexOf('\r'), text.lastIndexOf('\n')) + 1
+  while (i < text.length) {
+    if (text[i] === '%') return true
+    // Skip escaped pairs, including a backslash escaping another one.
+    i += text[i] === '\\' ? 2 : 1
+  }
+  return false
+}
+
+/** Prefer the comment's own terminator, then the adjacent line ending. */
+function commentBreak(left: DiffOp, right: DiffOp, before: string): string {
+  for (const text of [left.new, before]) {
+    const i = Math.max(text.lastIndexOf('\r'), text.lastIndexOf('\n'))
+    if (i >= 0) return text.slice(i - 1, i + 1) === '\r\n' ? '\r\n' : text.charAt(i)
+  }
+  return /\r\n?|\n/.exec(right.new)?.[0] ?? '\n'
+}
 
 function isInsertion(op: DiffOp): boolean {
   return op.type === 'change' && op.old === '' && op.new !== ''
